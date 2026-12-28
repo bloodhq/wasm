@@ -22,6 +22,17 @@ if diff "$out/made.ours" "$out/made.compiled" >"$out/made.modes"; then echo "ok:
 alike() { sed -E 's/ overflow$/ conversion/; s/start .*data segment.*/start memory/' "$1"; }
 if diff <(alike "$out/made.ours") <(alike "$out/made.v8") >"$out/made.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/made.ours") calls do the same"; else echo "FAILED: see $out/made.diff"; failed=1; fi
 
+echo "600 modules with many branches, here and in V8"
+mkdir "$out/joins"
+seq $((seed * 600 + 1)) $((seed * 600 + 600)) | xargs -P 4 -I{} sh -c 'python3 tests/fuzz/joins.py "$1" | wasm-tools parse - -o "$0/$1.wasm"' "$out/joins" {}
+find "$out/joins" -name '*.wasm' | sort >"$out/joins.list"
+build/fuzz run "$out/joins.list" >"$out/joins.ours" & ours=$!
+build/fuzz --compile run "$out/joins.list" >"$out/joins.compiled" & compiled=$!
+node tests/fuzz/run.mjs "$out/joins.list" >"$out/joins.v8"
+wait $ours; wait $compiled
+# The memory isn't exported, so V8 doesn't show it.
+if cmp "$out/joins.ours" "$out/joins.compiled" && diff <(grep -v '^  memory' "$out/joins.ours") "$out/joins.v8" >"$out/joins.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/joins.ours") calls do the same"; else echo "FAILED: see $out/joins.diff"; failed=1; fi
+
 echo "300,000 damaged modules, in both modes"
 jobs=()
 for mode in "" --compile; do for k in 0 1 2; do
