@@ -1,4 +1,4 @@
-# blood-wasm
+# wasm
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
