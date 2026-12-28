@@ -77,6 +77,7 @@ priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u6
                 if s.memories.is_empty() { break .Trap { why: "the program has no memory", trace: [] } }
                 let r = sys.call(calls[func], mut s.memories[d].data, a)
                 if sys.status is .Some(status) { break .Exit(status) }
+                if sys.late { break .Trap { why: "the time is up", trace: s.trace(t) } }
                 t.stack[base] = r.to_u64()
             }
             .Memory(_) => break .Trap { why: "the memory is in use", trace: [] }

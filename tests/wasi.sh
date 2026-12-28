@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs programs compiled from C, Go and Rust with blood-wasm, and compares what they do with wasmtime. It needs zig, go,
-# rustc with the target wasm32-wasip1, and wasmtime. Everything it makes is in build/wasi.
+# rustc with the target wasm32-wasip1, wat2wasm and wasmtime. Everything it makes is in build/wasi.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
@@ -102,6 +102,14 @@ SECRET=1 $run "$out/bin/go.wasm" </dev/null >"$out/nothing" 2>&1 || true
 printf '[]  0\nnull\n' | same "no arguments, variables or folders without grants" - <(head -2 "$out/nothing")
 r=0; $run --timeout 1 "$out/bin/gofmt.wasm" 2>"$out/late" </dev/zero >/dev/null || r=$?
 if [ $r = 134 ]; then echo "ok: --timeout"; else echo "FAILED: --timeout (status $r)"; cat "$out/late"; failed=1; fi
+r=0; sleep 4 | $run --timeout 1 "$out/bin/gofmt.wasm" >"$out/late" 2>&1 || r=$?
+if [ $r = 134 ]; then echo "ok: --timeout while the program waits for input"; else echo "FAILED: --timeout while the program waits for input (status $r)"; failed=1; fi
+wat2wasm tests/programs/poll.wat -o "$out/bin/poll.wasm"
+for engine in "$run" "wasmtime run"; do
+    r=0; sleep 1 | $engine "$out/bin/poll.wasm" || r=$?; echo "nothing to read: $r"
+    r=0; echo hi | $engine "$out/bin/poll.wasm" || r=$?; echo "something to read: $r"
+done >"$out/poll"
+same "waiting for input or for a time" <(tail -2 "$out/poll") <(head -2 "$out/poll")
 r=0; $run --max-memory 16 "$out/bin/gofmt.wasm" 2>"$out/large" </dev/zero >/dev/null || r=$?
 if [ $r != 0 ] && [ $r != 134 ]; then echo "ok: --max-memory"; else echo "FAILED: --max-memory (status $r)"; failed=1; fi
 exit $failed

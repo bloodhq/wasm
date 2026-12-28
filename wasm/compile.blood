@@ -1090,11 +1090,11 @@ priv fn with_sum(store: bool, two: bool, kind: u8) -> u8 {
     let sum: [u8; 3] = if store { [OP_STORE32_SUM, OP_STORE64_SUM, OP_STORE8_SUM] } else { [OP_LOAD32_SUM, OP_LOAD64_SUM, OP_LOAD8_SUM] }
     if two { sum[kind - 1] } else { at[kind - 1] }
 }
-priv fn Translator.access(mut t: Translator, m: Module, op: u8, mut r: Reader, b: [u8]) fails { Bad } {
-    let (typ, most) = access_type(op)
+priv fn Translator.access(mut t: Translator, m: Module, given: u8, mut r: Reader, b: [u8]) fails { Bad } {
+    let (typ, most) = access_type(given)
     let offset = t.offset(m, mut r, b, most)?
     let far = offset > 0xffff
-    let (op, kind) = plain(op)
+    let (op, kind) = plain(given)
     let value: u32 = 0
     if op >= 0x36 {
         let v = t.pop(typ)?

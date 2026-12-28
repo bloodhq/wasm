@@ -12,6 +12,7 @@ const PAGES: u64 = 1000
 const ELEMENTS: u64 = 100_000
 
 /// xorshift, the same in run.mjs.
+@derive(Copy)
 struct Random { x: u32 }
 @overflow(wrap)
 fn Random.next(mut r: Random) -> u32 {
