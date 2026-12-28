@@ -11,6 +11,11 @@ const DIVIDE: str = "0061736d0100000001060160017f017f03020100070501016600000a0a0
 /// leave it. The answers in the test are V8's.
 const LOOPS: str = "0061736d01000000010b0260017e017e60017f017e03030200010503010001070501016600010acc01020700200042027e0bc10104037f017e017c017f44000000000000e03f210541c3843d2103024002400340200321062003417f41012001410370451b6d21032004200320066bac7c2104410021020340200241037420042002ad853703002005200120026cb7a02105200241016a22024109490d000b200141077145044041e40041034128fc0a00002004100041e8002903007c21040b20042005bd7c2104200141016a210120012000490d0020014103700e020201000b0b200442cd007c21040b2004200320026aac7c0b"
 
+/// (func (export "f") (param i32) (result i64): moves that many bytes by -20 to 20, fills as many, and calls functions
+/// whose arguments of all types change places, directly and through a table, and one with branches that leave different
+/// values in the registers. The answer in the test is V8's.
+const CALLS: str = "0061736d01000000011f0560067f7e7c7f7e7d017e60017c017c60027f7f017f6000017e60017f017e0307060000010203040404017000020503010001070501016600050908010041000b0200010ad602063900200045047e2001421f7e20042003ad20022005bba0fc067c7c7c054201200041016b2003ac2005bb2001a720042001852002b610007c0b0b17002003410f71200420029a20002001200541001100000b0e002000440000000000000040a30b3601017f200041056a210220014101710440200220016c2102410921000520014102710440200221010b0b200041076c20012002736a0b2a02017f017e0340200142b383808080207e20002903007c2101200041086a2200418004490d000b20010b900102027f017e416c210103404100210203402002200241a7016c3a0000200241016a2202418004490d000b41e40020016a41e4002000fc0a000041ac0220016a200141d1076a2000fc0b002003421f7e10047c21032003200041077120032001b71002200142cd00430000604041011100007c21032003200020011003ad852103200141016a220141144c0d000b20030b"
+
 fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8> needs { Machine } {
     let .Some(.Function(f)) = s.exported(inst, "f") else { return .Err(0) }
     let .Some(t) = s.begin(f) else { return .Err(1) }
@@ -70,5 +75,31 @@ test "native: loops with slots in registers" {
             assert answer(mut s, codes, inst, n) is .Ok(y) && y == x
             assert answer(mut s, Codes {}, inst, n) is .Ok(y) && y == x
         }
+    } }
+}
+
+test "native: copies, fills, arguments and results" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let b: Vec<u8> = []
+        let _ = b.push_hex_decoded(CALLS)?
+        let m = wasm.compile(b, 10)?
+        let .Some(code) = compile(m) { => true } else { assert false }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        let inst = s.instantiate(k, []).0
+        let all: u64 = 0
+        let plain: u64 = 0
+        for n in 0..130 {
+            let .Ok(x) = answer(mut s, codes, inst, n) else { assert false }
+            let .Ok(y) = answer(mut s, Codes {}, inst, n) else { assert false }
+            all = (all ^ x) << 1 | all >> 63
+            plain = (plain ^ y) << 1 | plain >> 63
+        }
+        assert plain == 2908727227237179701
+        assert all == 2908727227237179701
     } }
 }
