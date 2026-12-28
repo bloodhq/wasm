@@ -19,6 +19,8 @@ struct Live {
     /// Where the instructions start, and the state in progress.
     pcs: Vec<u32> = []
     now: Vec<u64> = []
+    /// Only the instructions themselves count, and not where they may go: for `look`.
+    alone: bool = false
 }
 
 /// Whether the slot is live before the instruction at pc.
@@ -36,7 +38,7 @@ priv fn Live.writes(mut l: Live, slot: u32) {
     if i < l.width { l.now[i] &= ~(1u64 << (slot & 63).to_u64()) }
 }
 /// Adds what is live at `to`.
-priv fn Live.joins(mut l: Live, to: u64) { for i in 0..l.width { l.now[i] |= l.bits[(to - l.start) * l.width + i] } }
+priv fn Live.joins(mut l: Live, to: u64) { if !l.alone { for i in 0..l.width { l.now[i] |= l.bits[(to - l.start) * l.width + i] } } }
 priv fn Live.nothing(mut l: Live) { for i in 0..l.width { l.now[i] = 0 } }
 
 /// Finds the live slots of the function from `start` to `end`.
@@ -79,6 +81,31 @@ fn Live.find(mut l: Live, m: Module, start: u64, end: u64) {
         if !again || !back { return }
     }
     l.width = 0
+}
+/// Finds the slots that the instructions from pc on read, up to the next call or place that jumps go to: see `soon`.
+fn Live.look(mut l: Live, m: Module, pc: u64, labels: [u32]) {
+    if l.width == 0 { return }
+    l.pcs.clear()
+    let at = pc
+    while at < l.end && l.pcs.len() < 32 && (at == pc || labels[at - l.start] == 0) {
+        l.pcs.push(lo(at))
+        let op = byte_of(m.code[at])
+        if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
+        at += length(m.code[at])
+    }
+    l.nothing()
+    l.alone = true
+    let k = l.pcs.len()
+    while k > 0 {
+        k -= 1
+        let _ = l.before(m, l.pcs[k].to_u64())
+    }
+    l.alone = false
+}
+/// Whether `look` found the slot.
+fn Live.soon(l: Live, slot: u32) -> bool {
+    let i = slot.to_u64() >> 6
+    i < l.width && l.now[i] >> (slot & 63).to_u64() & 1 != 0
 }
 /// Turns what is live after the instruction at pc into what is live before it. True for a jump back.
 priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
@@ -180,7 +207,7 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             return next & 0xffff_ffff <= pc
         }
         // The rest may read everything.
-        _ => for i in 0..l.width { l.now[i] = std.u64.MAX }
+        _ => for i in 0..l.width { l.now[i] = if l.alone { 0 } else { std.u64.MAX } }
     }
     false
 }

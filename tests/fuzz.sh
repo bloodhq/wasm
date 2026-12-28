@@ -22,9 +22,9 @@ if diff "$out/made.ours" "$out/made.compiled" >"$out/made.modes"; then echo "ok:
 alike() { sed -E 's/ overflow$/ conversion/; s/start .*data segment.*/start memory/' "$1"; }
 if diff <(alike "$out/made.ours") <(alike "$out/made.v8") >"$out/made.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/made.ours") calls do the same"; else echo "FAILED: see $out/made.diff"; failed=1; fi
 
-echo "600 modules with many branches, here and in V8"
+echo "3,000 modules with many branches and loops, here and in V8"
 mkdir "$out/joins"
-seq $((seed * 600 + 1)) $((seed * 600 + 600)) | xargs -P 4 -I{} sh -c 'python3 tests/fuzz/joins.py "$1" | wasm-tools parse - -o "$0/$1.wasm"' "$out/joins" {}
+seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/joins.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/joins"
 find "$out/joins" -name '*.wasm' | sort >"$out/joins.list"
 build/fuzz run "$out/joins.list" >"$out/joins.ours" & ours=$!
 build/fuzz --compile run "$out/joins.list" >"$out/joins.compiled" & compiled=$!
