@@ -1,0 +1,115 @@
+namespace blood_wasm
+
+const HELP: str = """
+    Usage: blood-wasm run [options] FILE.wasm [--] [arguments]
+
+    Runs a WASI preview 1 program. It has no files, folders or environment variables but those named here.
+
+      --dir PATH[::NAME]       a folder it may read and change; NAME is what the program calls it
+      --read-dir PATH[::NAME]  a folder it may only read
+      --env NAME[=VALUE]       a variable; without a value, the one of this shell
+      --max-memory MIB         the most memory it may have (default 4096)
+      --timeout SECONDS        how long it may run
+
+    The status is the program's own. It is 134 when the program is stopped, by a trap, --timeout or a fault, 126 when the
+    file can't be run, and 2 when the command line is wrong.
+    """
+
+struct Usage { msg: str }
+
+struct Job {
+    file: str = ""
+    o: wasi.Options = wasi.Options {}
+}
+
+priv fn folder(x: str, read_only: bool) -> wasi.Folder {
+    let at = x.find("::") catch { NotFound => return wasi.Folder { path: x.clone(), name: x.clone(), read_only } }
+    wasi.Folder { path: x[..at].clone(), name: x[at + 2..].clone(), read_only }
+}
+priv fn positive(name: str, x: str, most: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(x) ?? 0
+    if n == 0 || n > most { fail Usage { msg: "$name takes a number from 1 to $most" } }
+    n
+}
+
+/// Reads the arguments that follow "run".
+fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
+    let job = Job {}
+    let i: u64 = 0
+    while i < args.len && args[i].starts_with("-") {
+        let name = args[i].clone()
+        i += 1
+        if name == "--" { break }
+        let value = ""
+        let given = false
+        if name.starts_with("--") && name.contains("=") {
+            let at = name.find("=") ?? 0
+            value = name[at + 1..].clone()
+            name = name[..at].clone()
+            given = true
+        }
+        if name != "--dir" && name != "--read-dir" && name != "--env" && name != "--max-memory" && name != "--timeout" { fail Usage { msg: "unknown option $name" } }
+        if !given {
+            if i >= args.len { fail Usage { msg: "$name needs a value" } }
+            value = args[i].clone()
+            i += 1
+        }
+        match name {
+            "--dir" => job.o.folders.push(folder(value, false))
+            "--read-dir" => job.o.folders.push(folder(value, true))
+            "--env" => {
+                if value.contains("=") {
+                    job.o.env.push(value.clone())
+                } else if std.sys.Env.var(value) is .Some(x) {
+                    job.o.env.push("$value=$x")
+                }
+            }
+            "--max-memory" => job.o.memory = positive(name, value, 4096)? * 1_048_576
+            _ => job.o.time = .Some(positive(name, value, 1_000_000_000)? * 1_000_000_000)
+        }
+    }
+    if i >= args.len { fail Usage { msg: "no file is named" } }
+    job.file = args[i].clone()
+    i += 1
+    if i < args.len && args[i] == "--" { i += 1 }
+    let parts = job.file.split("/")
+    job.o.args.push(parts[parts.len() - 1].clone())
+    for k in i..args.len { job.o.args.push(args[k].clone()) }
+    job
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => { return 1 } }
+            return if args.is_empty() { 2 } else { 0 }
+        }
+        try {
+            if args[0] != "run" { fail Usage { msg: "unknown command ${args[0]}" } }
+            let job = parse(args[1..])?
+            let end = wasi.run(std.sys.Fs.read(job.file)?, job.o)?
+            match end {
+                .Exit(status) => (status & 0xff).to_u8()
+                .Trap { why, trace } => {
+                    std.sys.Stdio.eprintln("blood-wasm: ${job.file}: $why")
+                    for f in trace { std.sys.Stdio.eprintln("    at $f") }
+                    134
+                }
+            }
+        } catch {
+            Usage { msg } => {
+                std.sys.Stdio.eprintln("blood-wasm: $msg\nSee blood-wasm --help")
+                2
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("blood-wasm: $path: ${kind.message()}")
+                126
+            }
+            wasm.Bad { msg } => {
+                std.sys.Stdio.eprintln("blood-wasm: ${args[args.len() - 1]}: $msg")
+                126
+            }
+        }
+    }
+}

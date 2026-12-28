@@ -1,6 +1,6 @@
 /// The runtime is the package at the top, so that other projects can name this repository as its source. The command and
 /// the spec tests' runner are packages of their own, as a fetched package may not have a `main`.
 Workspace {
-    members: [".", "spec"]
+    members: [".", "wasi", "cmd", "spec"]
     toolchain: "0.0.25"
 }

@@ -2,7 +2,7 @@ namespace wasm
 
 // A WebAssembly runtime: a decoder and validator (decode.blood, compile.blood), an interpreter (exec.blood, simd.blood)
 // and the instances with what they share (store.blood). It knows nothing of the rest of the program: imported
-// functions, memory limits and time limits are its caller's. src/script_wasm.blood connects it to scripts.
+// functions, memory limits and time limits are its caller's.
 
 pub const I32: u8 = 0x7f
 pub const I64: u8 = 0x7e
@@ -185,7 +185,7 @@ fn widths(ts: [u8]) -> u32 {
 fn function_names(m: Module) -> Map<u32, str> {
     let out: Map<u32, str> = Map.new()
     for c in m.custom {
-        if c.name == "name" { let _ = try read_names(c.data, mut out) }
+        if c.name == "name" { if (try read_names(c.data, mut out)) is .Err(_) { break } }
     }
     out
 }

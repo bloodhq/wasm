@@ -1,0 +1,13 @@
+/// The command blood-wasm.
+Package {
+    name: "blood-wasm"
+    version: "0.1.0"
+    entry: "blood_wasm.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "wasm", caps: [] }
+        Dep { name: "wasi", caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

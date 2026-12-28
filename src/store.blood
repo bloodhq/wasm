@@ -406,7 +406,7 @@ pub fn Store.begin(mut s: Store, r: u64) -> Option<Task> {
     let m = s.modules[s.instances[inst].module].m
     let typ = m.funcs[f]
     let need = std.num.max(widths(m.types[typ].params), widths(m.types[typ].results)).to_u64() + 2
-    while stack.len() < need { stack.push(0) }
+    for _ in stack.len()..need { stack.push(0) }
     let t = Task { stack: move stack, inst }
     if f < m.imported_funcs {
         t.host = 1

@@ -42,6 +42,7 @@ pub fn trap_text(why: u8) -> str {
 }
 
 /// Where a call is, and what it stopped for.
+@derive(Copy)
 struct Place {
     pc: u64 = 0
     fp: u64 = 0

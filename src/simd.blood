@@ -176,6 +176,7 @@ priv fn takes_one(op: u32) -> bool {
 // ---- lanes ----
 
 @inline(always)
+@overflow(wrap)
 priv fn mask_of(bits: u64) -> u64 { if bits == 64 { std.u64.MAX } else { (1 << bits) - 1 } }
 
 /// `f` of each lane of x and the same lane of y.

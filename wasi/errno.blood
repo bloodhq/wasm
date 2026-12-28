@@ -1,0 +1,47 @@
+namespace wasi
+
+// The errors that WASI's functions answer with.
+
+/// A call failed with this number.
+@derive(Copy)
+struct Fault { n: u16 }
+
+const BADF: u16 = 8
+const EXIST: u16 = 20
+const FAULT: u16 = 21
+const ILSEQ: u16 = 25
+const INVAL: u16 = 28
+const IO: u16 = 29
+const ISDIR: u16 = 31
+const LOOP: u16 = 32
+const NAMETOOLONG: u16 = 37
+const NOENT: u16 = 44
+const NOTDIR: u16 = 54
+const NOTSUP: u16 = 58
+const PIPE: u16 = 64
+const ROFS: u16 = 69
+const SPIPE: u16 = 70
+/// The program wasn't given what it asks for.
+const NOTCAPABLE: u16 = 76
+
+/// WASI's number for one of the system.
+fn of_system(code: i32) -> u16 {
+    let table: [(i32, u16); 27] = [
+        (std.os.EACCES, 2), (std.os.EAGAIN, 6), (std.os.EBADF, BADF), (std.os.EBUSY, 10), (std.os.EEXIST, EXIST)
+        (std.os.EFBIG, 22), (std.os.EINTR, 27), (std.os.EINVAL, INVAL), (std.os.EIO, IO), (std.os.EISDIR, ISDIR)
+        (std.os.ELOOP, LOOP), (std.os.EMFILE, 33), (std.os.ENAMETOOLONG, NAMETOOLONG), (std.os.ENFILE, 41)
+        (std.os.ENOENT, NOENT), (std.os.ENOMEM, 48), (std.os.ENOSPC, 51), (std.os.ENOSYS, 52), (std.os.ENOTDIR, NOTDIR)
+        (std.os.ENOTEMPTY, 55), (std.os.ENOTSUP, NOTSUP), (std.os.ENOTTY, 59), (std.os.EPERM, 63), (std.os.EPIPE, PIPE)
+        (std.os.EROFS, ROFS), (std.os.ESPIPE, SPIPE), (std.os.EXDEV, 75)
+    ]
+    for (ours, theirs) in table { if ours == code { return theirs } }
+    IO
+}
+fn of_stream(k: std.sys.IoKind) -> u16 {
+    match k {
+        .BrokenPipe => PIPE
+        .WouldBlock => 6
+        .Other { code } => of_system(code)
+        _ => IO
+    }
+}

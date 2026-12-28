@@ -1,7 +1,7 @@
 namespace wasm
 
-// The interpreter's edge cases. WebAssembly's own tests are too large to keep here; the runtime passed those of
-// versions 1 and 2 with tail calls and extended constant expressions when it was written.
+// The interpreter's edge cases. WebAssembly's own tests are too large to keep here: tests/spec.sh fetches
+// and runs them.
 
 // wat2wasm --enable-tail-call gives MODULE for:
 //

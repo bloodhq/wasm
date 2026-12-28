@@ -879,11 +879,8 @@ priv fn with_number(op: u8) -> u8 {
     }
 }
 /// The constant as a signed number.
-@overflow(wrap)
 priv fn signed_constant(typ: u8, v: u64) -> i64 { if typ == I32 { v.to_u32().to_i32().to_i64() } else { v.to_i64() } }
-@overflow(wrap)
 priv fn half(x: i64) -> u32 { x.to_u64().to_u32() & 0xffff }
-@overflow(wrap)
 priv fn lower(x: i64) -> u32 { x.to_u64().to_u32() }
 
 priv fn Translator.numeric(mut t: Translator, op: u8) fails { Bad } {
