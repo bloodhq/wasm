@@ -1,6 +1,6 @@
 /// The runtime is in a subfolder because Blood accepts a fetched package's own dependencies only there, and `wasi` depends
 /// on it. The command and the spec tests' runner are packages of their own, as a fetched package may not have a `main`.
 Workspace {
-    members: ["wasm", "wasi", "cmd", "spec", "fuzz"]
+    members: ["wasm", "native", "wasi", "cmd", "spec", "fuzz"]
     toolchain: "0.0.25"
 }

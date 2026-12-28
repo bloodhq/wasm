@@ -16,6 +16,8 @@ const WHY_REF: u8 = 4
 const WHY_GROW: u8 = 5
 /// OP_SLOW, whose words are before pc.
 const WHY_SLOW: u8 = 6
+/// Machine code leaves the instruction at pc to the interpreter. See arm64.blood.
+pub const WHY_STEP: u8 = 7
 /// Traps: what the message is, see `trap_text`.
 pub const TRAP_UNREACHABLE: u8 = 20
 pub const TRAP_MEMORY: u8 = 21
@@ -110,10 +112,10 @@ priv fn fill(mut mem: [u8], at: u64, x: u8, n: u64) {
     }
 }
 
-/// Runs from `p`. `regs` is the stack, `globals` and `tables` are the store's.
+/// Runs from `p`, only one instruction if `single`. `regs` is the stack, `globals` and `tables` are the store's.
 @overflow(wrap)
 @inline(always)
-fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
+fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
     let code = m.code.view_of()
     let pc = p.pc
     let fp = p.fp
@@ -123,7 +125,15 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
     let why = WHY_DONE
     let size = mem.len
     let slots = regs.len
+    let ran = false
     loop {
+        if single {
+            if ran {
+                why = WHY_STEP
+                break
+            }
+            ran = true
+        }
         let w = code[pc]
         let a = fp + ((w >> 16) & 0xffff)
         let b = fp + ((w >> 32) & 0xffff)
@@ -1291,7 +1301,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
 /// The small number of an instruction, c with its sign.
 @inline(always)
 @overflow(wrap)
-priv fn number(w: u64) -> u64 { (w.to_i64() >> 48).to_u64() }
+fn number(w: u64) -> u64 { (w.to_i64() >> 48).to_u64() }
 
 /// The trap of a conversion to an integer of `bits` bits, 0 for none.
 @inline(always)

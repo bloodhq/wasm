@@ -1,5 +1,6 @@
 namespace fuzz
 
+// With --compile first, the modules run as machine code.
 // fuzz run LIST: runs every exported function of the modules that the file LIST names, and prints what each call does,
 // in the same words as tests/fuzz/run.mjs.
 // fuzz check LIST: prints whether each module is valid.
@@ -50,12 +51,12 @@ fn letter(why: u8) -> str {
 }
 
 /// Calls a function: its results, or a trap's name. None if it takes too long.
-fn call(mut s: wasm.Store, f: u64, args: [u64]) -> Option<Result<Vec<u64>, str>> {
+fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<Result<Vec<u64>, str>> needs { native.Machine } {
     let .Some(t) = s.begin(f) else { return .Some(.Err("closed")) }
     for i in 0..args.len { t.stack[i] = args[i] }
     let ticks: u64 = 0
     let out: Option<Result<Vec<u64>, str>> = loop {
-        match s.run(mut t) {
+        match s.run_with(mut t, { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }) {
             .Done => break .Some(.Ok(t.stack.clone()))
             .Trap(why) => break .Some(.Err(letter(why)))
             .Tick => {
@@ -98,7 +99,7 @@ fn hash(b: [u8]) -> u32 {
 }
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
-fn explore(move m: wasm.Module, mut out: std.bytes.Bytes) -> bool {
+fn explore(move m: wasm.Module, compile: bool, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
     if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
@@ -106,6 +107,15 @@ fn explore(move m: wasm.Module, mut out: std.bytes.Bytes) -> bool {
         given.push(.Host)
     }
     let s = wasm.Store { table_room: ELEMENTS }
+    let codes = native.Codes {}
+    defer codes.drop()
+    if compile {
+        let .Some(code) = native.compile(m) { => true } else {
+            out.push_str("  no machine code\n")
+            return true
+        }
+        codes.set(0, move code)
+    }
     let k = s.add_module(move m)
     let (inst, trap) = s.instantiate(k, given)
     if trap != 0 {
@@ -113,7 +123,7 @@ fn explore(move m: wasm.Module, mut out: std.bytes.Bytes) -> bool {
         return true
     }
     if s.module(k).start is .Some(f) {
-        let .Some(end) = call(mut s, s.reference(inst, f), []) else { return false }
+        let .Some(end) = call(mut s, codes, s.reference(inst, f), []) else { return false }
         if end is .Err(why) {
             out.push_str("  start $why\n")
             return true
@@ -140,7 +150,7 @@ fn explore(move m: wasm.Module, mut out: std.bytes.Bytes) -> bool {
                     _ => 0
                 })
             }
-            let .Some(end) = call(mut s, s.reference(inst, index), args) else { return false }
+            let .Some(end) = call(mut s, codes, s.reference(inst, index), args) else { return false }
             out.push_str("  $i.$round")
             match end {
                 .Ok(stack) => for j in 0..sig.results.len() { out.push_str(" ${show(sig.results[j], stack[j])}") }
@@ -192,8 +202,10 @@ fn damaged(b: [u8], n: u64) -> Vec<u8> {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    provide { std.sys.Host } {
+    provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
+        let compile = args[0] == "--compile"
+        if compile { let _ = args.try_remove(0) }
         let files = std.sys.Fs.read_text(args[1])?.trim().split("\n")
         let out = std.bytes.Bytes.new()
         if args[0] == "damage" {
@@ -209,7 +221,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 }
                 if (try wasm.compile(b, ELEMENTS)) is .Ok(m) {
                     valid += 1
-                    if !explore(move m, mut out) { long += 1 }
+                    if !explore(move m, compile, mut out) { long += 1 }
                     out.clear()
                 }
             }
@@ -225,7 +237,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                         continue
                     }
                     out.push_str("$f\n")
-                    if !explore(move m, mut out) { out.push_str("  long\n") }
+                    if !explore(move m, compile, mut out) { out.push_str("  long\n") }
                 }
             }
             std.sys.Stdio.write_out(out.view_of())?
@@ -233,5 +245,5 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         }
         std.sys.Stdio.write_out(out.view_of())?
         0
-    }
+    } }
 }

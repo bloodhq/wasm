@@ -39,6 +39,9 @@ struct Run {
     /// The stand-ins that every test may import.
     globals: Vec<(str, wasm.Item)> = []
     dir: str
+    /// Whether to make machine code, and that of the modules.
+    compile: bool = false
+    codes: native.Codes = native.Codes {}
 }
 
 const HOST: [(str, str); 7] = [("print", ""), ("print_i32", "i"), ("print_i64", "I"), ("print_f32", "f"), ("print_f64", "F"), ("print_i32_f32", "if"), ("print_f64_f64", "FF")]
@@ -99,10 +102,16 @@ fn Run.import(mut r: Run, m: u32, i: u64) -> wasm.Given fails { wasm.Bad } {
     fail wasm.Bad { msg: "unknown import $module.$name" }
 }
 
-fn Run.make(mut r: Run, file: str) -> Made needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Run.make(mut r: Run, file: str) -> Made needs { native.Machine, std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(std.path.join(r.dir, file))?
     let m = match try wasm.compile(bytes, 10_000_000) {
-        .Ok(m) => r.s.add_module(move m)
+        .Ok(m) => {
+            let code: Option<native.Code> = if r.compile { native.compile(m) { => true } } else { .None }
+            if r.compile && code is .None { return .Refused("there is no machine code") }
+            let k = r.s.add_module(move m)
+            if code is .Some(x) { r.codes.set(k, move x) }
+            k
+        }
         .Err(e) => return .Refused(e.msg.clone())
     }
     let given: Vec<wasm.Given> = []
@@ -124,13 +133,14 @@ fn Run.make(mut r: Run, file: str) -> Made needs { std.sys.Fs } fails { std.sys.
 }
 
 /// Runs a function. The answer is its stack, whose first slots have the results.
-fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> {
+fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> needs { native.Machine } {
     let .Some(t) = r.s.begin(f) else { return .Err("the instance is closed") }
     for _ in t.stack.len()..args.len { t.stack.push(0) }
     for i in 0..args.len { t.stack[i] = args[i] }
+    let codes = std.mem.replace(mut r.codes, native.Codes {})
     let ticks: u64 = 0
     let out: Result<Vec<u64>, str> = loop {
-        match r.s.run(mut t) {
+        match r.s.run_with(mut t, { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }) {
             .Done => break .Ok(t.stack.clone())
             .Trap(why) => break .Err(wasm.trap_text(why))
             .Tick => {
@@ -142,6 +152,7 @@ fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> {
             .Grow { memory, pages, to } => t.stack[to] = r.s.grow_memory(memory, pages) ?? 0xffff_ffff
         }
     }
+    r.codes = move codes
     r.s.finish(mut t)
     out
 }
@@ -227,7 +238,7 @@ fn same(want: std.json.Value, typ: u8, got: [u64], at: u64) -> bool {
 }
 
 /// What an action gives: its slots with their types, or the trap.
-fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u8>), str> {
+fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u8>), str> needs { native.Machine } {
     let name = text(a, "module")
     let found = if name == "" { r.last } else { r.names.lookup(name) }
     let .Some(inst) = found else { return .Err("no instance") }
@@ -277,7 +288,7 @@ fn same_trap(want: str, got: str) -> bool {
 }
 
 /// One command: "" when it passes, else what went wrong.
-fn Run.command(mut r: Run, c: std.json.Value) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Run.command(mut r: Run, c: std.json.Value) -> str needs { native.Machine, std.sys.Fs } fails { std.sys.IoError } {
     let kind = text(c, "type")
     match kind {
         "module" => {
@@ -340,10 +351,12 @@ fn Run.command(mut r: Run, c: std.json.Value) -> str needs { std.sys.Fs } fails 
     }
 }
 
-fn run_file(dir: str, name: str, mut failures: Vec<str>) -> Tally needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+fn run_file(dir: str, name: str, compile: bool, mut failures: Vec<str>) -> Tally needs { native.Machine, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let t = Tally {}
     let json = std.json.decode_value_bytes(std.sys.Fs.read(std.path.join(dir, name))?, 64)?
     let r = Run.new(dir)
+    defer r.codes.drop()
+    r.compile = compile
     let i: u64 = 0
     let .Some(all) = json.get_view("commands") else { return t }
     while all.at_view(i) is .Some(c) {
@@ -369,10 +382,12 @@ fn run_file(dir: str, name: str, mut failures: Vec<str>) -> Tally needs { std.sy
     t
 }
 
-/// The folder of the converted tests, then a set and a part of a file's name if only those are wanted.
+/// --compile to make machine code, the folder of the converted tests, then a set and a part of a file's name if only those are wanted.
 pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
-    provide { std.sys.Host } {
+    provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
+        let compile = args.len() > 0 && args[0] == "--compile"
+        if compile { let _ = args.try_remove(0) }
         let root = args[0]
         let failed = false
         for set in ["v1", "v2", "tail-call", "extended-const"] {
@@ -383,11 +398,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
             names.sort()
             let sum = Tally {}
             let failures: Vec<str> = []
-            for n in names { sum.add(run_file(dir, n, mut failures)?) }
+            for n in names { sum.add(run_file(dir, n, compile, mut failures)?) }
             std.sys.Stdio.write_out("$set: ${names.len()} files, ${sum.pass} passed, ${sum.fail} failed, ${sum.text} skipped (text format), ${sum.changed} changed by version 2\n")?
             for f in failures { std.sys.Stdio.write_out("  $f\n")? }
             if sum.fail > 0 { failed = true }
         }
         if failed { 1 } else { 0 }
-    }
+    } }
 }

@@ -29,14 +29,27 @@ const ELEMENTS: u64 = 10_000_000
 /// Runs the program in `file`, a WebAssembly module with a function `_start`. Fails with `wasm.Bad` when it can't be
 /// started, and with `IoError` when a folder can't be opened.
 pub fn run(file: [u8], o: Options) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
-    let until = if o.time is .Some(t) { std.sys.Clock.now().saturating_add(t) } else { std.u64.MAX }
-    let s = wasm.Store { table_room: ELEMENTS }
-    let compiled = wasm.compile_while(file, ELEMENTS) { => until == std.u64.MAX || std.sys.Clock.now() < until } catch {
+    let until = o.until()
+    let .Some(m) = load(file, until)? else { return late() }
+    run_module(move m, o, until) { _, _, _, _, _, _ => false }?
+}
+/// When a program that starts now has to end.
+pub fn Options.until(o: Options) -> u64 needs { std.sys.Clock } { if o.time is .Some(t) { std.sys.Clock.now().saturating_add(t) } else { std.u64.MAX } }
+/// The end of a program whose time is up before it runs.
+pub fn late() -> End { .Trap { why: "the time is up", trace: [] } }
+/// Reads and checks the module in `file`. None if the time is up before that is done.
+pub fn load(file: [u8], until: u64) -> Option<wasm.Module> needs { std.sys.Clock } fails { wasm.Bad } {
+    let m = wasm.compile_while(file, ELEMENTS) { => until == std.u64.MAX || std.sys.Clock.now() < until } catch {
         wasm.Bad { msg } => {
-            if until != std.u64.MAX && std.sys.Clock.now() >= until { return .Trap { why: "the time is up", trace: [] } }
+            if until != std.u64.MAX && std.sys.Clock.now() >= until { return .None }
             fail wasm.Bad { msg }
         }
     }
+    .Some(move m)
+}
+/// Runs a module of `load`. `native` is what `wasm.Store.run_with` takes: it may run the module as machine code.
+pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    let s = wasm.Store { table_room: ELEMENTS }
     let m = s.add_module(move compiled)
     let calls: Vec<u32> = []
     for im in s.module(m).imports {
@@ -56,17 +69,17 @@ pub fn run(file: [u8], o: Options) -> End needs { std.os.Libc, std.sys.Stdio, st
     defer sys.close()
     sys.until = until
     if s.module(m).start is .Some(f) {
-        let end = drive(mut s, mut sys, calls, s.reference(inst, f), o.memory)
+        let end = drive(mut s, mut sys, calls, s.reference(inst, f), o.memory, native)
         if !(end is .Exit(0)) || sys.status is .Some(_) { return end }
     }
-    drive(mut s, mut sys, calls, start, o.memory)
+    drive(mut s, mut sys, calls, start, o.memory, native)
 }
 
 /// Runs one function to its end.
-priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let .Some(t) = s.begin(f) else { return .Trap { why: "the instance is closed", trace: [] } }
     let end: End = loop {
-        match s.run(mut t) {
+        match s.run_with(mut t, native) {
             .Done => break .Exit(0)
             .Trap(why) => break .Trap { why: wasm.trap_text(why), trace: s.trace(t) }
             .Tick => if sys.until != std.u64.MAX && std.sys.Clock.now() >= sys.until { break .Trap { why: "the time is up", trace: s.trace(t) } }

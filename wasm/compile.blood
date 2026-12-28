@@ -1072,7 +1072,7 @@ priv fn access_type(op: u8) -> (u8, u32) {
 }
 /// The operation among those that do the same with a slot, and 1, 2 or 3 if it is one of 32, 64 or 8 bits for which
 /// there are more instructions.
-priv fn plain(op: u8) -> (u8, u8) {
+fn plain(op: u8) -> (u8, u8) {
     match op {
         0x28 | 0x2a | 0x35 => (0x28, 1)
         0x29 | 0x2b => (0x29, 2)

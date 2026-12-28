@@ -13,14 +13,22 @@ find "$spec"/{v2,tail-call,extended-const} -name '*.wasm' | sort >"$out/seeds"
 echo "1,500 generated modules, here and in V8"
 seq $((seed * 1500 + 1)) $((seed * 1500 + 1500)) | xargs -P 4 -n 50 bash tests/fuzz/generate.sh "$out/made"
 find "$out/made" -name '*.wasm' | sort >"$out/made.list"
-build/fuzz run "$out/made.list" >"$out/made.ours"
+build/fuzz run "$out/made.list" >"$out/made.ours" & ours=$!
+build/fuzz --compile run "$out/made.list" >"$out/made.compiled" & compiled=$!
 node tests/fuzz/run.mjs "$out/made.list" >"$out/made.v8"
+wait $ours; wait $compiled
+if diff "$out/made.ours" "$out/made.compiled" >"$out/made.modes"; then echo "ok: as machine code too"; else echo "FAILED: as machine code, see $out/made.modes"; failed=1; fi
 # V8 has one message for what the specification calls overflow and invalid conversion.
 alike() { sed -E 's/ overflow$/ conversion/; s/start .*data segment.*/start memory/' "$1"; }
 if diff <(alike "$out/made.ours") <(alike "$out/made.v8") >"$out/made.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/made.ours") calls do the same"; else echo "FAILED: see $out/made.diff"; failed=1; fi
 
-echo "300,000 damaged modules"
-build/fuzz damage "$out/seeds" $((seed * 300000)) $((seed * 300000 + 300000)) || { echo "FAILED: the runtime crashed"; failed=1; }
+echo "300,000 damaged modules, in both modes"
+jobs=()
+for mode in "" --compile; do for k in 0 1 2; do
+    from=$((seed * 300000 + k * 100000))
+    build/fuzz $mode damage "$out/seeds" $from $((from + 100000)) & jobs+=($!)
+done; done
+for j in "${jobs[@]}"; do wait "$j" || { echo "FAILED: the runtime crashed"; failed=1; }; done
 
 echo "2,000 damaged modules, here and in wasm-tools"
 build/fuzz damage "$out/seeds" $((seed * 300000)) $((seed * 300000 + 2000)) "$out/bent" >"$out/log"

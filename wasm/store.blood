@@ -431,7 +431,12 @@ pub fn Store.finish(mut s: Store, mut t: Task) {
     if stack.len() <= STACK_KEPT && s.spare.len() < 8 { s.spare.push(move stack) }
 }
 
-pub fn Store.run(mut s: Store, mut t: Task) -> Event {
+/// Runs until something of the caller is needed.
+pub fn Store.run(mut s: Store, mut t: Task) -> Event { s.run_with(mut t) { _, _, _, _, _, _ => false } }
+/// The same with machine code: `native` gets a module's number, the context that arm64.blood describes, the stack, the
+/// memory, the globals and table 0. It runs the module's `Machine` with them, or returns false if it has none.
+@inline(always)
+pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> Event {
     if t.host != 0 {
         if t.host == 2 { return .Done }
         t.host = 2
@@ -441,7 +446,7 @@ pub fn Store.run(mut s: Store, mut t: Task) -> Event {
         let i = t.inst
         let d = s.instances[i].memory
         if d != NONE && !s.memories[d].here { return .Memory(d) }
-        let why = s.go(mut t, d)
+        let why = s.go(mut t, d, native)
         match why {
             0 => {
                 let .Some(w) = t.waiting.try_pop() else { return .Done }
@@ -476,13 +481,37 @@ pub fn Store.run(mut s: Store, mut t: Task) -> Event {
         }
     }
 }
-priv fn Store.go(mut s: Store, mut t: Task, d: u32) -> u8 {
+@inline(always)
+priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> u8 {
     let module = s.instances[t.inst].module
     // The slices are this function's own, so that `exec`, which becomes a part of it, has them in registers.
     let mem: Vec<u8> = if d == NONE { [] } else { std.mem.take(mut s.memories[d].data) }
-    let why = exec(s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut t.place)
+    let why = WHY_STEP
+    let table = if s.instances[t.inst].tables.is_empty() { NONE } else { s.instances[t.inst].tables[0] }
+    while why == WHY_STEP {
+        // Its elements are taken out for a while, so all of the store isn't borrowed.
+        let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
+        let p = t.place
+        let c: [u64; 13] = [p.pc, p.fp, p.link, p.fuel, 0, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), 0, 0, 0]
+        let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
+        if table != NONE { s.tables[table].elems = move elements }
+        if !ran {
+            why = s.interpret(false, mut t, module, mut mem)
+            break
+        }
+        t.place.pc = c[CTX_PC]
+        t.place.fp = c[CTX_FP]
+        t.place.link = c[CTX_LINK]
+        t.place.fuel = c[CTX_FUEL]
+        why = byte_of(c[CTX_WHY])
+        if why == WHY_STEP { why = s.interpret(true, mut t, module, mut mem) }
+    }
     if d != NONE { s.memories[d].data = move mem }
     why
+}
+@inline(always)
+priv fn Store.interpret(mut s: Store, single: bool, mut t: Task, module: u32, mut mem: Vec<u8>) -> u8 {
+    exec(single, s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut t.place)
 }
 priv fn Store.more_stack(mut s: Store, mut t: Task) -> bool {
     let had = t.stack.len()

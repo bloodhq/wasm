@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the tests for WASI preview 1 of github.com/WebAssembly/wasi-testsuite.
-# tests/wasi-suite.sh [part of a name]. RUN is another command to try, such as "wasmtime run".
+# tests/wasi-suite.sh [part of a name]. RUN is another command to try, such as "wasmtime run". With COMPILE=1, as machine code.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
@@ -11,7 +11,7 @@ if [ "$(git -C "$out" rev-parse HEAD 2>/dev/null)" != $commit ] || [ "$(git -C "
     git -C "$out" checkout -q FETCH_HEAD
 fi
 "$blood" build blood_wasm.main -o build/blood-wasm
-exec python3 - "${1:-}" "${RUN:-build/blood-wasm run}" <<'P'
+exec python3 - "${1:-}" "${RUN:-build/blood-wasm run${COMPILE:+ --compile}}" <<'P'
 import glob, json, os, shutil, subprocess, sys, tempfile
 part, run = sys.argv[1], sys.argv[2].split()
 if "/" in run[0]: run[0] = os.path.abspath(run[0])

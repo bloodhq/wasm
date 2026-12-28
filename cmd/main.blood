@@ -10,6 +10,7 @@ const HELP: str = """
       --env NAME[=VALUE]       a variable; without a value, the one of this shell
       --max-memory MIB         the most memory it may have (default 4096)
       --timeout SECONDS        how long it may run
+      --compile                make machine code of the program first (arm64 Macs)
 
     The status is the program's own. It is 134 when the program is stopped, by a trap, --timeout or a fault, 126 when the
     file can't be run, and 2 when the command line is wrong.
@@ -20,6 +21,7 @@ struct Usage { msg: str }
 struct Job {
     file: str = ""
     o: wasi.Options = wasi.Options {}
+    compile: bool = false
 }
 
 priv fn folder(x: str, read_only: bool) -> wasi.Folder {
@@ -40,6 +42,10 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
         let name = args[i].clone()
         i += 1
         if name == "--" { break }
+        if name == "--compile" {
+            job.compile = true
+            continue
+        }
         let value = ""
         let given = false
         if name.starts_with("--") && name.contains("=") {
@@ -78,8 +84,19 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
     job
 }
 
+priv fn start(job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
+    let file = std.sys.Fs.read(job.file)?
+    if !job.compile { return wasi.run(file, job.o)? }
+    let until = job.o.until()
+    let .Some(m) = wasi.load(file, until)? else { return wasi.late() }
+    let codes = native.Codes {}
+    defer codes.drop()
+    if native.compile(m, { => until == std.u64.MAX || std.sys.Clock.now() < until }) is .Some(code) { codes.set(0, move code) }
+    wasi.run_module(move m, job.o, until) { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }?
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.os.Libc, native.Machine } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
             std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => { return 1 } }
@@ -88,7 +105,7 @@ pub fn main() -> u8 {
         try {
             if args[0] != "run" { fail Usage { msg: "unknown command ${args[0]}" } }
             let job = parse(args[1..])?
-            let end = wasi.run(std.sys.Fs.read(job.file)?, job.o)?
+            let end = start(job)?
             match end {
                 .Exit(status) => (status & 0xff).to_u8()
                 .Trap { why, trace } => {
@@ -111,5 +128,5 @@ pub fn main() -> u8 {
                 126
             }
         }
-    }
+    } }
 }

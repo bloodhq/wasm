@@ -1,0 +1,68 @@
+namespace native
+
+// Puts the machine code that `wasm.generate` makes in executable memory, and calls it.
+
+/// What the system and the machine code provide.
+pub extern service Machine {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn copy(to: u64, @ptr words: [u32], bytes: u64) -> u64 = "memmove";
+    fn protect(on: i32) = "pthread_jit_write_protect_np";
+    fn flush(at: u64, len: u64) = "sys_icache_invalidate";
+    @indirect fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr at: [u32], @ptr funcs: [u64]);
+}
+
+/// A module's machine code in executable memory. `drop` gives the memory back.
+pub struct Code {
+    at: u64 = 0
+    size: u64 = 0
+    entry: u64 = 0
+    places: Vec<u32> = []
+    funcs: Vec<u64> = []
+}
+
+/// Whether this system can run machine code of `wasm.generate`. Blood programs for macOS are always for 64-bit ARM.
+pub fn supported() -> bool { std.os.target_os() == 1 }
+
+/// Makes machine code for the module, as long as `go_on` says so. None if that isn't possible: use the interpreter.
+pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+    if !supported() { return .None }
+    let .Some(x) = wasm.generate(m, go_on) else { return .None }
+    let size = (x.code.len() * 4 + 16383) & ~16383
+    // Memory to read, write and execute, private, of no file, MAP_JIT. A thread may either write to it or execute it.
+    let at = Machine.map(0, size, 7, 0x1802, -1, 0)
+    if at == std.u64.MAX { return .None }
+    Machine.protect(0)
+    let _ = Machine.copy(at, x.code.view_of(), x.code.len() * 4)
+    Machine.protect(1)
+    Machine.flush(at, x.code.len() * 4)
+    .Some(Code { at, size, entry: x.entry, places: std.mem.take(mut x.at), funcs: std.mem.take(mut x.funcs) })
+}
+/// The code may not run any more.
+pub fn Code.drop(mut c: Code) needs { Machine } {
+    if c.size > 0 { let _ = Machine.unmap(c.at, c.size) }
+    c.size = 0
+    c.at = 0
+}
+
+/// The machine code of a store's modules, by their numbers.
+pub struct Codes {
+    list: Vec<Code> = []
+}
+/// Module `k` of the store has this code from now on. It replaces that of a module that had the number before.
+pub fn Codes.set(mut c: Codes, k: u32, move code: Code) needs { Machine } {
+    while c.list.len() <= k.to_u64() { c.list.push(Code {}) }
+    c.list[k].drop()
+    c.list[k] = move code
+}
+pub fn Codes.drop(mut c: Codes) needs { Machine } {
+    for i in 0..c.list.len() { c.list[i].drop() }
+    c.list.clear()
+}
+/// Runs module `k`, for `wasm.Store.run_with`: `{ k, c, s, m, g, t => codes.run(k, mut c, mut s, mut m, mut g, mut t) }`.
+@inline(always)
+pub fn Codes.run(c: Codes, k: u32, mut context: [u64], mut stack: [u64], mut memory: [u8], mut globals: [u64], mut table: [u64]) -> bool needs { Machine } {
+    if k.to_u64() >= c.list.len() || c.list[k].size == 0 { return false }
+    Machine.call(c.list[k].at + c.list[k].entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].places.view_of(), c.list[k].funcs.view_of())
+    true
+}

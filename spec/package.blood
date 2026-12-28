@@ -4,5 +4,6 @@ Package {
     version: "0.1.0"
     entry: "spec.main"
     caps: [.Env, .Fs, .Stdio]
-    deps: [Dep { name: "wasm", caps: [] }]
+    deps: [Dep { name: "wasm", caps: [] }, Dep { name: "native", caps: [], allow_ffi: true }]
+    ffi: Ffi {}
 }

@@ -4,7 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
-out=$PWD/build/wasi run="$PWD/build/blood-wasm run"
+# With COMPILE=1, as machine code.
+out=$PWD/build/wasi${COMPILE:+.compiled} run="$PWD/build/blood-wasm run${COMPILE:+ --compile}"
 mkdir -p "$out/bin"
 
 jobs=()
