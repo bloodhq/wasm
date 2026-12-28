@@ -37,7 +37,17 @@ and links can't leave a granted folder, even when another process swaps a folder
 ## The runtime as a package
 
 ```blood
-Dep { name: "wasm", caps: [], source: .Git { url: "https://github.com/benallfree/blood-wasm.git", rev: "<commit>", path: "wasm" } }
+deps: [
+    Dep {
+        name: "wasm"
+        source: .Git {
+            url: "https://github.com/benallfree/blood-wasm.git"
+            rev: "<commit>"
+            path: "wasm"
+        }
+        caps: []
+    }
+]
 ```
 
 It needs no capabilities: it reads no files and has no clock. The caller gives it the module's bytes and answers its events.
@@ -75,13 +85,30 @@ function does, writes its result to the task's stack, and calls `run` again. [wa
 `wasi` runs a whole program, as the command does:
 
 ```blood
-Dep { name: "wasi", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true, source: .Git { url: "https://github.com/benallfree/blood-wasm.git", rev: "<commit>", path: "wasi" } }
+deps: [
+    Dep {
+        name: "wasi"
+        source: .Git {
+            url: "https://github.com/benallfree/blood-wasm.git"
+            rev: "<commit>"
+            path: "wasi"
+        }
+        caps: [.Clock, .Fs, .Random, .Stdio]
+        allow_ffi: true
+    }
+]
 ```
 
 ```blood
-match wasi.run(std.sys.Fs.read("hello.wasm")?, wasi.Options { args: ["hello", "you"] })? {
+let file = std.sys.Fs.read("hello.wasm")?
+let options = wasi.Options { args: ["hello", "you"] }
+
+match wasi.run(file, options)? {
     .Exit(status) => status.to_u8()
-    .Trap { why, .. } => { std.sys.Stdio.eprintln(why); 134 }
+    .Trap { why, .. } => {
+        std.sys.Stdio.eprintln(why)
+        134
+    }
 }
 ```
 
