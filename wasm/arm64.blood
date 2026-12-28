@@ -8,8 +8,8 @@ namespace wasm
 // itself, it leaves to the interpreter for one instruction (WHY_STEP): rare operations, calls out of the instance, a
 // look at the time, and everything that traps. A trap is thus always the interpreter's finding.
 //
-// Every result is written to its slot of the frame at once. Within a stretch of code that nothing jumps into, the
-// registers also keep the last values, so they are seldom read back.
+// Every result is written to its slot of the frame at once. The registers also keep the last values, so they are seldom
+// read back. Where jumps forward come together, they keep those that all have in the same registers.
 //
 // Loops are different. The slots that a loop uses most have registers of their own in all of it, its pins, and the
 // frame gets their values only where the loop is left: at its end, at a call, and before an instruction for the
@@ -88,6 +88,15 @@ priv const IN_FLOAT: u8 = 2
 priv const ARGUMENT: u32 = 9
 priv const ARGUMENTS: u64 = 4
 
+/// The slots in registers, first those in the general ones: `ints` of them, and `floats` that start at `middle`.
+@derive(Copy)
+priv struct State {
+    first: u64
+    ints: u64
+    middle: u64
+    floats: u64
+}
+
 /// A place to fill in when the target's address is known.
 @derive(Copy)
 priv struct Fix {
@@ -100,6 +109,8 @@ priv struct Fix {
 priv const FAR_JUMP: u8 = 0
 priv const NEAR_JUMP: u8 = 1
 priv const ADDRESS: u8 = 2
+/// In `labels`, until its code has a place: a jump back goes there.
+priv const BACK: u32 = 2
 /// Added to the others for a jump into a region, where the pins have to be loaded.
 priv const INTO: u8 = 4
 /// The largest code of a function with regions, in words, so that the short branches reach.
@@ -142,6 +153,11 @@ struct Gen {
     /// Where the code of each word of the function is, in bytes, for the jumps in it. 0 for words that none goes to.
     labels: Vec<u32> = []
     start: u64 = 0
+    /// For each word of the function that jumps forward go to: which of `states` it has, and 1. A state is what the
+    /// registers have in every jump there so far, a part of `kept`.
+    waiting: Vec<u32> = []
+    states: Vec<State> = []
+    kept: Vec<Held> = []
     /// Whether uses are recorded, and whether as AS_EITHER.
     scan: bool = false
     either: bool = false
@@ -490,8 +506,54 @@ priv const DOWN_MASK: u32 = 0xffc0_03ff
 priv fn Gen.fix(mut g: Gen, how: u8, pc: u64, w: u32) {
     let r = g.region_at(pc)
     let into = r != 0 && r != g.zone && g.regions[r - 1].from == pc
+    g.remember(pc)
     g.fixes.push(Fix { at: g.code.len(), pc, how: if into { how + INTO } else { how } })
     g.put(w)
+}
+/// What the registers have now is what they have after a jump forward to pc, if that is so for the others there too.
+priv fn Gen.remember(mut g: Gen, pc: u64) {
+    if pc <= g.pc { return }
+    let k = g.waiting[pc - g.start]
+    if k == 0 {
+        let first = g.kept.len()
+        for h in g.held { g.kept.push(h) }
+        let middle = g.kept.len()
+        for h in g.floats { g.kept.push(h) }
+        g.states.push(State { first, ints: middle - first, middle, floats: g.kept.len() - middle })
+        g.waiting[pc - g.start] = lo(g.states.len())
+        return
+    }
+    let t = g.states[k.to_u64() - 1]
+    t.ints = common(mut g.kept, t.first, t.ints, g.held)
+    t.floats = common(mut g.kept, t.middle, t.floats, g.floats)
+    g.states[k.to_u64() - 1] = t
+}
+/// Leaves those of the `n` from `first` on that `other` has in the same registers. Returns how many.
+priv fn common(mut kept: Vec<Held>, first: u64, n: u64, other: [Held]) -> u64 {
+    let left: u64 = 0
+    for i in first..first + n {
+        let h = kept[i]
+        for o in other {
+            if o.slot != h.slot || o.reg != h.reg { continue }
+            // The upper half may be different in the frame if one has only the lower half.
+            if (h.kind == LOW && o.kind == FULL) || (h.kind == FULL && o.kind == LOW) { continue }
+            kept[first + left] = Held { slot: h.slot, reg: h.reg, kind: if h.kind == o.kind { h.kind } else if h.kind == LOW || o.kind == LOW { LOW } else { FULL } }
+            left += 1
+            break
+        }
+    }
+    left
+}
+/// Where jumps forward and maybe the instruction before (`falls`) come together at pc.
+priv fn Gen.meet(mut g: Gen, pc: u64, falls: bool) {
+    // The state gets this one's too, as if it jumped there. g.pc is still the last instruction's.
+    if falls { g.remember(pc) }
+    g.forget()
+    let k = g.waiting[pc - g.start]
+    if k == 0 { return }
+    let t = g.states[k.to_u64() - 1]
+    for i in t.first..t.first + t.ints { g.held.push(g.kept[i]) }
+    for i in t.middle..t.middle + t.floats { g.floats.push(g.kept[i]) }
 }
 /// Before a call and an instruction for the interpreter: the frame gets the pins, and control comes back from outside.
 priv fn Gen.away(mut g: Gen) {
@@ -1337,6 +1399,15 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
 /// The code of all instructions of the function from g.start to `end`, with the regions that it has.
 priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
     g.forget()
+    g.waiting.clear()
+    g.labels.clear()
+    for _ in g.start..end {
+        g.waiting.push(0)
+        g.labels.push(0)
+    }
+    for j in g.jumps { g.labels[j.to - g.start] = if j.to < j.end { BACK } else { std.num.max(g.labels[j.to - g.start], 1) } }
+    g.states.clear()
+    g.kept.clear()
     g.zone = 0
     g.pinned = 0
     g.pinned_floats = 0
@@ -1354,13 +1425,12 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         let label = g.labels[pc - g.start] != 0
         if g.zone != 0 && pc == g.regions[g.zone - 1].to {
             if falls && !g.outside { g.write_back(g.zone) }
-            g.forget()
             g.zone = 0
             g.pinned = 0
             g.pinned_floats = 0
         }
-        // Where control flow meets, nothing is known of the registers but the pins.
-        if label { g.forget() }
+        // At a loop's start nothing is known of the registers but the pins. Elsewhere all the jumps came before.
+        if g.labels[pc - g.start] == BACK { g.forget() } else if label { g.meet(pc, falls) }
         if r < g.regions.len() && g.regions[r].from == pc {
             g.forget()
             if !g.landed { g.at[pc] = lo(g.code.len() * 4) }
@@ -1415,8 +1485,6 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     g.near = end - start <= NEAR
     g.top = 0
     g.start = start
-    g.labels.clear()
-    for _ in start..end { g.labels.push(0) }
     g.jumps.clear()
     g.scan = false
     let pc = start
@@ -1463,7 +1531,6 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     g.top.to_u64() < m.code[start] >> 48
 }
 priv fn Gen.label(mut g: Gen, end: u64, to: u64) {
-    g.labels[to - g.start] = 1
     g.jumps.push(Jump { end, to })
     // Only a function with a loop has a second pass.
     if to < end { g.scan = true }
