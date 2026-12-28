@@ -6,6 +6,11 @@ const SUM: str = "0061736d0100000001060160017f017f030201000503010001070501016600
 /// (func (export "f") (param i32) (result i32) (i32.div_u (i32.const 100) (local.get 0)))
 const DIVIDE: str = "0061736d0100000001060160017f017f03020100070501016600000a0a01080041e40020006e0b"
 
+/// (func (export "f") (param i32) (result i64): a loop with another in it, on integers of both sizes and a double. In it are
+/// what the machine code leaves to the interpreter, a division by -1 and memory.copy, and a call. A br_table and a br_if
+/// leave it. The answers in the test are V8's.
+const LOOPS: str = "0061736d01000000010b0260017e017e60017f017e03030200010503010001070501016600010acc01020700200042027e0bc10104037f017e017c017f44000000000000e03f210541c3843d2103024002400340200321062003417f41012001410370451b6d21032004200320066bac7c2104410021020340200241037420042002ad853703002005200120026cb7a02105200241016a22024109490d000b200141077145044041e40041034128fc0a00002004100041e8002903007c21040b20042005bd7c2104200141016a210120012000490d0020014103700e020201000b0b200442cd007c21040b2004200320026aac7c0b"
+
 fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8> needs { Machine } {
     let .Some(.Function(f)) = s.exported(inst, "f") else { return .Err(0) }
     let .Some(t) = s.begin(f) else { return .Err(1) }
@@ -44,5 +49,26 @@ test "native: two modules of a store, with traps" {
         assert answer(mut s, codes, insts[1], 0) is .Err(wasm.TRAP_DIVIDE)
         // A module without machine code is interpreted.
         assert answer(mut s, Codes {}, insts[1], 7) is .Ok(x) && x == 14
+    } }
+}
+
+test "native: loops with slots in registers" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let b: Vec<u8> = []
+        let _ = b.push_hex_decoded(LOOPS)?
+        let m = wasm.compile(b, 0)?
+        let .Some(code) = compile(m) { => true } else { assert false }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        let inst = s.instantiate(k, []).0
+        let want: [(u64, u64); 5] = [(0, 4602678818655645958), (2, 13870347979970261177), (9, 4433312113924019630), (10, 9088153963745615623), (1000, 518422660279802580)]
+        for (n, x) in want {
+            assert answer(mut s, codes, inst, n) is .Ok(y) && y == x
+            assert answer(mut s, Codes {}, inst, n) is .Ok(y) && y == x
+        }
     } }
 }

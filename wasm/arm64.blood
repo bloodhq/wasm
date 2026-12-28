@@ -11,6 +11,10 @@ namespace wasm
 // Every result is written to its slot of the frame at once. Within a stretch of code that nothing jumps into, the
 // registers also keep the last values, so they are seldom read back.
 //
+// Loops are different. The slots that a loop uses most have registers of their own in all of it, its pins, and the
+// frame gets their values only where the loop is left: at its end, at a call, and before an instruction for the
+// interpreter. See loops.blood.
+//
 // Registers:
 //   x0       the context, `CTX_*`                 x8        the stack's end
 //   x1       the frame                            x9-x15    values
@@ -18,7 +22,7 @@ namespace wasm
 //   x3       the stack                            x19-x22   the memory's start less 1, 2, 4 and 8
 //   x4       the instance's globals               x23-x28   values
 //   x5       fuel                                 x30       as x16
-//   x6       where the code for each pc is        d0-d7, d16-d23  values, d24 for one instruction
+//   x6       where the code for each pc is        d0-d7, d16-d23, d25-d31  values, d24 for one instruction
 //   x7       this code
 
 /// The context's words.
@@ -79,10 +83,19 @@ priv struct Fix {
     at: u64
     pc: u64
     how: u8
+    /// Of an exit: the region it is in.
+    zone: u32 = 0
 }
 priv const FAR_JUMP: u8 = 0
 priv const NEAR_JUMP: u8 = 1
 priv const ADDRESS: u8 = 2
+/// Added to the others for a jump into a region, where the pins have to be loaded.
+priv const INTO: u8 = 4
+/// The largest code of a function with regions, in words, so that the short branches reach.
+priv const MOST_FUNCTION: u64 = 200_000
+
+const NO_SLOT: u32 = 0xffff_ffff
+priv const NO_PIN: u32 = 255
 
 struct Gen {
     code: Vec<u32> = []
@@ -106,6 +119,24 @@ struct Gen {
     leave_start: u64 = 0
     small: bool = false
     near: bool = false
+    /// Where the code of each word of the function is, in bytes, for the jumps in it. 0 for words that none goes to.
+    labels: Vec<u32> = []
+    start: u64 = 0
+    /// Whether uses are recorded, and whether as AS_EITHER.
+    scan: bool = false
+    either: bool = false
+    uses: Vec<Use> = []
+    jumps: Vec<Jump> = []
+    loops: Vec<Loop> = []
+    tally: Vec<Tally> = []
+    regions: Vec<Region> = []
+    pins: Vec<Pin> = []
+    /// The region in progress and 1, or 0, and the registers of its pins.
+    zone: u32 = 0
+    pinned: u32 = 0
+    pinned_floats: u32 = 0
+    /// Control comes only from outside: after a call, and after an instruction for the interpreter.
+    outside: bool = false
 }
 
 priv const INTS: [u32; 13] = [9, 10, 11, 12, 13, 14, 15, 23, 24, 25, 26, 27, 28]
@@ -224,12 +255,52 @@ priv fn drop_reg(mut list: Vec<Held>, r: u32) {
     let i: u64 = 0
     while i < list.len() { if list[i].reg == r { remove_at(mut list, i) } else { i += 1 } }
 }
+/// The register that the slot has in this region, 32 more for a floating-point one, or NO_PIN.
+priv fn Gen.pin(g: Gen, slot: u32) -> u32 {
+    if g.zone == 0 { return NO_PIN }
+    let e = g.regions[g.zone - 1]
+    for i in e.first..e.first + e.count { if g.pins[i].slot == slot { return g.pins[i].reg } }
+    NO_PIN
+}
+priv fn Gen.saw(mut g: Gen, slot: u32, write: bool, kind: u8) {
+    if g.scan { g.uses.push(Use { pc: lo(g.pc), slot, write, kind: if g.either { AS_EITHER } else { kind } }) }
+}
+/// Writes the pins back to the frame, those that the region changes. Leaves the flags and x16 alone.
+priv fn Gen.write_back(mut g: Gen, zone: u32) {
+    if zone == 0 { return }
+    let e = g.regions[zone - 1]
+    for i in e.first..e.first + e.count {
+        let p = g.pins[i]
+        if !p.written { continue }
+        if p.reg >= 32 { g.load_slot(0xfd00_0000, 8, p.reg - 32, p.slot) } else { g.write(p.reg, p.slot) }
+    }
+}
+priv fn Gen.load_pins(mut g: Gen, zone: u32) {
+    let e = g.regions[zone - 1]
+    for i in e.first..e.first + e.count {
+        let p = g.pins[i]
+        if p.reg >= 32 { g.load_slot(0xfd40_0000, 8, p.reg - 32, p.slot) } else { g.read(p.reg, p.slot) }
+    }
+}
+/// Whether pc is outside of the region in progress.
+priv fn Gen.leaves(g: Gen, pc: u64) -> bool { g.zone != 0 && (pc < g.regions[g.zone - 1].from || pc >= g.regions[g.zone - 1].to) }
+/// A register for the slot's new value, to be given to `set`. It may be the same as an operand's: nothing may leave the
+/// instruction or read an operand after it is written.
+priv fn Gen.dest(mut g: Gen, slot: u32) -> u32 {
+    let p = g.pin(slot)
+    if p < 32 { p } else { g.take() }
+}
+priv fn Gen.dest_float(mut g: Gen, slot: u32) -> u32 {
+    let p = g.pin(slot)
+    if p >= 32 && p != NO_PIN { p - 32 } else { g.take_float() }
+}
+
 /// A register for a new value.
 priv fn Gen.take(mut g: Gen) -> u32 {
     loop {
         let r = INTS[g.next]
         g.next = if g.next == 12 { 0 } else { g.next + 1 }
-        if g.busy >> r & 1 != 0 { continue }
+        if (g.busy | g.pinned) >> r & 1 != 0 { continue }
         g.busy |= 1 << r
         drop_reg(mut g.held, r)
         return r
@@ -238,12 +309,20 @@ priv fn Gen.take(mut g: Gen) -> u32 {
 /// The slot's value. Which of its bits count is `kind`: FULL, or LOW, when the upper half may be anything.
 priv fn Gen.get(mut g: Gen, slot: u32, kind: u8) -> u32 {
     g.top = std.num.max(g.top, slot)
+    let p = g.pin(slot)
+    if p < 32 { return p }
+    if p != NO_PIN {
+        let r = g.take()
+        g.r2(0x9e66_0000, r, p - 32)
+        return r
+    }
     for h in g.held {
         if h.slot == slot && (kind == LOW || h.kind != LOW) {
             g.busy |= 1 << h.reg
             return h.reg
         }
     }
+    g.saw(slot, false, AS_INT)
     let r = g.take()
     drop_slot(mut g.held, slot)
     if kind == LOW { g.load_slot(0xb940_0000, 4, r, slot) } else { g.read(r, slot) }
@@ -265,16 +344,29 @@ priv fn Gen.index(mut g: Gen, slot: u32) -> u32 {
 }
 /// Register r, from `take`, has the slot's new value.
 priv fn Gen.set(mut g: Gen, slot: u32, r: u32, kind: u8) {
-    g.write(r, slot)
+    let p = g.pin(slot)
+    if p < 32 {
+        if p != r { g.r3(0xaa00_0000, p, 31, r) }
+        return
+    }
+    if p != NO_PIN { return g.r2(0x9e67_0000, p - 32, r) }
+    g.saw(slot, true, AS_INT)
+    let own = r
+    if g.pinned >> r & 1 != 0 {
+        // The pin gets other values, so this one needs a register of its own.
+        own = g.take()
+        g.r3(0xaa00_0000, own, 31, r)
+    }
+    g.write(own, slot)
     drop_slot(mut g.held, slot)
     drop_slot(mut g.floats, slot)
-    g.held.push(Held { slot, reg: r, kind })
+    g.held.push(Held { slot, reg: own, kind })
 }
 priv fn Gen.take_float(mut g: Gen) -> u32 {
     loop {
         let r = FLOATS[g.next_float]
         g.next_float = (g.next_float + 1) & 15
-        if g.busy_floats >> r & 1 != 0 { continue }
+        if (g.busy_floats | g.pinned_floats) >> r & 1 != 0 { continue }
         g.busy_floats |= 1 << r
         drop_reg(mut g.floats, r)
         return r
@@ -282,39 +374,75 @@ priv fn Gen.take_float(mut g: Gen) -> u32 {
 }
 priv fn Gen.float(mut g: Gen, slot: u32) -> u32 {
     g.top = std.num.max(g.top, slot)
+    let p = g.pin(slot)
+    if p < 32 {
+        let r = g.take_float()
+        g.r2(0x9e67_0000, r, p)
+        return r
+    }
+    if p != NO_PIN { return p - 32 }
     for h in g.floats {
         if h.slot == slot {
             g.busy_floats |= 1 << h.reg
             return h.reg
         }
     }
+    g.saw(slot, false, AS_FLOAT)
     let r = g.take_float()
     g.load_slot(0xfd40_0000, 8, r, slot)
     g.floats.push(Held { slot, reg: r })
     r
 }
 priv fn Gen.set_float(mut g: Gen, slot: u32, r: u32) {
-    g.load_slot(0xfd00_0000, 8, r, slot)
+    let p = g.pin(slot)
+    if p < 32 { return g.r2(0x9e66_0000, p, r) }
+    if p != NO_PIN {
+        if p - 32 != r { g.r2(0x1e60_4000, p - 32, r) }
+        return
+    }
+    g.saw(slot, true, AS_FLOAT)
+    let own = r
+    if g.pinned_floats >> r & 1 != 0 {
+        own = g.take_float()
+        g.r2(0x1e60_4000, own, r)
+    }
+    g.load_slot(0xfd00_0000, 8, own, slot)
     drop_slot(mut g.held, slot)
     drop_slot(mut g.floats, slot)
-    g.floats.push(Held { slot, reg: r })
+    g.floats.push(Held { slot, reg: own })
+}
+/// Whether the slot's value is in a floating-point register.
+priv fn Gen.has_float(g: Gen, slot: u32) -> bool {
+    let p = g.pin(slot)
+    if p != NO_PIN { return p >= 32 }
+    for h in g.floats { if h.slot == slot { return true } }
+    false
 }
 
 // ---- branches and exits ----
 
 priv fn Gen.fix(mut g: Gen, how: u8, pc: u64, w: u32) {
-    g.fixes.push(Fix { at: g.code.len(), pc, how })
+    let r = g.region_at(pc)
+    let into = r != 0 && r != g.zone && g.regions[r - 1].from == pc
+    g.fixes.push(Fix { at: g.code.len(), pc, how: if into { how + INTO } else { how } })
     g.put(w)
+}
+/// Before a call and an instruction for the interpreter: the frame gets the pins, and control comes back from outside.
+priv fn Gen.away(mut g: Gen) {
+    g.write_back(g.zone)
+    g.saw(NO_SLOT, false, AS_EITHER)
+    g.outside = true
 }
 /// Leaves the instruction to the interpreter if the condition holds.
 priv fn Gen.leave_if(mut g: Gen, cond: u32) { g.leave_with(0x5400_0000 | cond) }
 /// The same with a conditional branch of any kind.
 priv fn Gen.leave_with(mut g: Gen, w: u32) {
-    g.exits.push(Fix { at: g.code.len(), pc: g.pc, how: 0 })
+    g.exits.push(Fix { at: g.code.len(), pc: g.pc, how: 0, zone: g.zone })
     g.put(w)
 }
 /// Leaves the instruction to the interpreter. The next one can be entered.
 priv fn Gen.step(mut g: Gen) {
+    g.away()
     g.constant(16, g.pc)
     g.put(0x1400_0000 | far_by(g.code.len(), g.leave))
     g.forget()
@@ -326,6 +454,13 @@ priv fn near_by(from: u64, to: u64) -> u32 { (lo(to - from) & 0x7_ffff) << 5 }
 
 /// Places what the branches of `exits` go to.
 priv fn Gen.place_exits(mut g: Gen) {
+    for i in 0..g.exits.len() {
+        let k = g.exits[i].zone
+        if k == 0 || g.regions[k - 1].leave != 0 { continue }
+        g.regions[k - 1].leave = g.code.len()
+        g.write_back(k)
+        g.put(0x1400_0000 | far_by(g.code.len(), g.leave))
+    }
     let last: u64 = std.u64.MAX
     let start: u64 = 0
     for i in 0..g.exits.len() {
@@ -334,7 +469,7 @@ priv fn Gen.place_exits(mut g: Gen) {
             last = e.pc
             start = g.code.len()
             g.constant(16, e.pc)
-            g.put(0x1400_0000 | far_by(g.code.len(), if e.how == 1 { g.leave_start } else { g.leave }))
+            g.put(0x1400_0000 | far_by(g.code.len(), if e.how == 1 { g.leave_start } else if e.zone != 0 { g.regions[e.zone - 1].leave } else { g.leave }))
         }
         g.code[e.at] |= near_by(e.at, start)
     }
@@ -345,6 +480,7 @@ priv fn Gen.place_exits(mut g: Gen) {
 priv fn Gen.costs(g: Gen, to: u64) -> bool { to <= g.pc || !g.small }
 
 priv fn Gen.jump(mut g: Gen, to: u64) {
+    if g.leaves(to) { g.write_back(g.zone) }
     if g.costs(to) {
         g.put(0xf100_04a5)
         g.leave_if(LT)
@@ -354,9 +490,11 @@ priv fn Gen.jump(mut g: Gen, to: u64) {
 /// A branch with `w`, whose opposite is `not`: both have their distance in bits 5 to 23.
 priv fn Gen.branch(mut g: Gen, w: u32, not: u32, to: u64) {
     let costs = g.costs(to)
-    if !costs && g.near { return g.fix(NEAR_JUMP, to, w) }
+    let leaves = g.leaves(to)
+    if !costs && g.near && !leaves { return g.fix(NEAR_JUMP, to, w) }
     let at = g.code.len()
     g.put(not)
+    if leaves { g.write_back(g.zone) }
     if costs {
         g.put(0xf100_04a5)
         g.leave_if(LT)
@@ -424,7 +562,7 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, offset: u64, a: u32, value: u32) 
         return g.r3(w, value, base, 16)
     }
     if value == 1 {
-        let d = g.take_float()
+        let d = g.dest_float(a)
         g.r3(if size == 8 { 0xfc60_6800 } else { 0xbc60_6800 }, d, base, 16)
         return g.set_float(a, d)
     }
@@ -439,13 +577,15 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, offset: u64, a: u32, value: u32) 
         0x32 => 0x78a0_6800
         _ => 0xb8a0_6800
     }
-    let d = g.take()
+    let d = g.dest(a)
     g.r3(w, d, base, 16)
     g.set(a, d, if op == 0x29 || op == 0x30 || op == 0x32 || op == 0x34 { FULL } else { CLEAN })
 }
 /// The register with a value to store.
 priv fn Gen.stored(mut g: Gen, op: u8, a: u32) -> u32 {
     if op == 0x36 || op == 0x37 {
+        let p = g.pin(a)
+        if p >= 32 && p != NO_PIN { return p }
         for h in g.floats {
             if h.slot == a {
                 g.busy_floats |= 1 << h.reg
@@ -454,6 +594,11 @@ priv fn Gen.stored(mut g: Gen, op: u8, a: u32) -> u32 {
         }
     }
     g.of(a, op == 0x37)
+}
+/// Whether a load to slot a is better to a floating-point register.
+priv fn Gen.for_float(g: Gen, code: [u64], end: u64, a: u32) -> bool {
+    let p = g.pin(a)
+    if p != NO_PIN { p >= 32 } else { wants_float(code, g.pc + 1, end, a) }
 }
 /// Whether an instruction soon after `pc` has slot a as a floating-point operand.
 priv fn wants_float(code: [u64], from: u64, end: u64, a: u32) -> bool {
@@ -513,7 +658,7 @@ priv fn Gen.integer(mut g: Gen, op: u8, a: u32, b: u32, c: u32) {
             g.leave_if(EQ)
         }
     }
-    let d = g.take()
+    let d = g.dest(a)
     match k {
         0x6a => g.r3(sf(0x0b00_0000, wide), d, x, y)
         0x6b => g.r3(sf(0x4b00_0000, wide), d, x, y)
@@ -543,14 +688,14 @@ priv fn Gen.is_clean(g: Gen, slot: u32, r: u32) -> bool {
     false
 }
 priv fn Gen.flag(mut g: Gen, a: u32, cond: u32) {
-    let d = g.take()
+    let d = g.dest(a)
     g.put(0x1a9f_07e0 | (cond ^ 1) << 12 | d)
     g.set(a, d, CLEAN)
 }
 /// a = b op the number n, for OP_IMM32 and OP_IMM64: `k` is which of the eight.
 priv fn Gen.with_number(mut g: Gen, k: u8, wide: bool, a: u32, b: u32, n: i64) {
     let x = g.of(b, wide)
-    let d = g.take()
+    let d = g.dest(a)
     let kind = if wide { FULL } else { CLEAN }
     let bits: u32 = if wide { 64 } else { 32 }
     let s = lo(ul(n)) & (bits - 1)
@@ -586,7 +731,7 @@ priv fn Gen.unary(mut g: Gen, op: u8, a: u32, b: u32) {
         g.compare(x, 0, wide)
         return g.flag(a, EQ)
     }
-    let d = g.take()
+    let d = g.dest(a)
     let kind = CLEAN
     match op {
         0x67 | 0x79 => g.r2(sf(0x5ac0_1000, wide), d, x)
@@ -635,21 +780,21 @@ priv fn Gen.floating(mut g: Gen, op: u8, a: u32, b: u32, c: u32) {
     if op >= 0xb2 && op != 0xb6 && op != 0xbb {
         let wide = op == 0xb4 || op == 0xb5 || op == 0xb9 || op == 0xba
         let x = g.of(b, wide)
-        let d = g.take_float()
+        let d = g.dest_float(a)
         let unsigned: u32 = if op == 0xb3 || op == 0xb5 || op == 0xb8 || op == 0xba { 0x1_0000 } else { 0 }
         g.r2(sf(0x1e22_0000, wide) + unsigned | (if op >= 0xb7 { 0x40_0000 } else { 0 }), d, x)
         return g.set_float(a, d)
     }
     let x = g.float(b)
     if op == 0xb6 || op == 0xbb {
-        let d = g.take_float()
+        let d = g.dest_float(a)
         g.r2(if op == 0xb6 { 0x1e62_4000 } else { 0x1e22_c000 }, d, x)
         return g.set_float(a, d)
     }
     let double: u32 = if op >= 0x99 { 0x40_0000 } else { 0 }
     let k = if op >= 0x99 { op - 0x99 } else { op - 0x8b }
     let y = if k >= 7 { g.float(c) } else { 0 }
-    let d = g.take_float()
+    let d = g.dest_float(a)
     match k {
         2 => g.r2(0x1e24_c000 | double, d, x)
         3 => g.r2(0x1e25_4000 | double, d, x)
@@ -704,6 +849,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
     let next = if g.pc + 1 < end { m.code[g.pc + 1] } else { 0 }
     g.busy = 0
     g.busy_floats = 0
+    g.either = false
     match op {
         OP_ENTER => {
             g.add(16, 1, c.to_i64() * 8, true)
@@ -726,14 +872,11 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             }
         }
         OP_MOVE => {
-            let float = false
-            for h in g.floats { if h.slot == b { float = true } }
-            if float {
+            g.either = true
+            let p = g.pin(a)
+            if g.has_float(b) || (p >= 32 && p != NO_PIN && g.pin(b) == NO_PIN) {
                 let r = g.float(b)
-                g.load_slot(0xfd00_0000, 8, r, a)
-                drop_slot(mut g.held, a)
-                drop_slot(mut g.floats, a)
-                g.floats.push(Held { slot: a, reg: r })
+                g.set_float(a, r)
             } else {
                 let r = g.full(b)
                 let clean = g.is_clean(b, r)
@@ -743,12 +886,17 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         OP_MOVE2 => {
             let x = g.full(b)
             let y = g.full(b + 1)
+            if y == g.pin(a) {
+                let own = g.take()
+                g.r3(0xaa00_0000, own, 31, y)
+                y = own
+            }
             g.set(a, x, FULL)
             g.set(a + 1, y, FULL)
         }
         OP_CONST32 | OP_CONST64 => {
             let v = if op == OP_CONST32 { n.to_u64() } else { next }
-            let r = g.take()
+            let r = g.dest(a)
             g.constant(r, v)
             g.set(a, r, if v >> 32 == 0 { CLEAN } else { FULL })
         }
@@ -760,6 +908,9 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         }
         OP_BR_TABLE => {
             if n > 20_000 { return g.step() }
+            let leaves = false
+            for i in 0..n.to_u64() { if g.leaves(m.code[g.pc + 1 + i] & 0xffff_ffff) { leaves = true } }
+            if leaves { g.write_back(g.zone) }
             let r = g.index(a)
             g.put(0xf100_04a5)
             g.leave_if(LT)
@@ -773,6 +924,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             for i in 0..n.to_u64() { g.fix(ADDRESS, m.code[g.pc + 1 + i] & 0xffff_ffff, 0) }
         }
         OP_CALL => {
+            g.away()
             g.link(g.pc + 1)
             g.add(1, 1, a.to_i64() * 8, true)
             g.calls.push(Fix { at: g.code.len(), pc: n.to_u64(), how: FAR_JUMP })
@@ -782,6 +934,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         OP_CALL_INDIRECT => {
             let typ = lo(next)
             if c != 0 { return g.step() }
+            g.away()
             let i = g.index(b)
             g.context(0xf940_0000, 17, CTX_ELEMENTS)
             g.r3(0xeb00_0000, 31, i, 17)
@@ -810,9 +963,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.give_back()
         }
         OP_RET1 => {
-            let float = false
-            for h in g.floats { if h.slot == a { float = true } }
-            if float {
+            if g.has_float(a) {
                 let r = g.float(a)
                 g.read(16, b)
                 g.r2(0xfd00_0000, r, 1)
@@ -825,6 +976,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         }
         OP_RETN => {
             if c > 16 { return g.step() }
+            g.write_back(g.zone)
             // x17 is the link until all are moved: far slots need x16.
             g.read(17, b)
             for k in 0..c {
@@ -839,7 +991,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             let y = g.full(lo(next))
             let r = g.low(b)
             let clean = g.is_clean(c, x) && g.is_clean(lo(next), y)
-            let d = g.take()
+            let d = g.dest(a)
             g.compare(r, 0, false)
             g.r3(0x9a80_0000 | NE << 12, d, x, y)
             g.set(a, d, if clean { CLEAN } else { FULL })
@@ -847,7 +999,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         OP_GLOBAL_GET | OP_GLOBAL_SET | OP_GLOBAL_GET_REF | OP_GLOBAL_SET_REF => {
             if n >= 4096 { return g.step() }
             let get = op == OP_GLOBAL_GET || op == OP_GLOBAL_GET_REF
-            let r = if get { g.take() } else { g.full(a) }
+            let r = if get { g.dest(a) } else { g.full(a) }
             if op <= OP_GLOBAL_SET {
                 g.r2((if get { 0xf940_0000 } else { 0xf900_0000 }) | n << 10, r, 4)
             } else {
@@ -858,14 +1010,14 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             if get { g.set(a, r, FULL) }
         }
         OP_MEMORY_SIZE => {
-            let d = g.take()
+            let d = g.dest(a)
             g.r2(0xd350_fc00, d, 2)
             g.set(a, d, CLEAN)
         }
         OP_TRUNC_SAT => {
             if c > 7 { return g.step() }
             let x = g.float(b)
-            let d = g.take()
+            let d = g.dest(a)
             g.r2(sf(0x1e38_0000 | (c & 1) << 16 | (c >> 1 & 1) << 22, c >= 4), d, x)
             g.set(a, d, if c >= 4 { FULL } else { CLEAN })
         }
@@ -878,7 +1030,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
                 OP_STORE64_AT | OP_STORE64_SUM => 0x37
                 _ => 0x3a
             }
-            let value = if kind >= 0x36 { g.stored(kind, a) } else if kind != 0x2d && wants_float(m.code, g.pc + 1, end, a) { 1 } else { 0 }
+            let value = if kind >= 0x36 { g.stored(kind, a) } else if kind != 0x2d && g.for_float(m.code, end, a) { 1 } else { 0 }
             let x = g.low(b)
             if op == OP_LOAD32_AT || op == OP_LOAD64_AT || op == OP_LOAD8_AT || op == OP_STORE32_AT || op == OP_STORE64_AT || op == OP_STORE8_AT {
                 g.add(16, x, sl(number(w)), false)
@@ -905,21 +1057,21 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.access(kind, r, next, a, value)
         }
         0x28 | 0x29 | 0x2c | 0x2d | 0x2e | 0x2f | 0x30 | 0x32 | 0x34 | 0x36 | 0x37 | 0x3a | 0x3b => {
-            let value = if op >= 0x36 { g.stored(op, a) } else if op <= 0x29 && wants_float(m.code, g.pc + 1, end, a) { 1 } else { 0 }
+            let value = if op >= 0x36 { g.stored(op, a) } else if op <= 0x29 && g.for_float(m.code, end, a) { 1 } else { 0 }
             let r = g.index(b)
             g.access(op, r, c.to_u64(), a, value)
         }
         OP_ROTL32_N | OP_ROTL64_N => {
             let wide = op == OP_ROTL64_N
             let x = g.of(b, wide)
-            let d = g.take()
+            let d = g.dest(a)
             let bits: u32 = if wide { 64 } else { 32 }
             g.r3((if wide { 0x93c0_0000 } else { 0x1380_0000 }) | ((bits - (c & (bits - 1))) & (bits - 1)) << 10, d, x, x)
             g.set(a, d, if wide { FULL } else { CLEAN })
         }
         OP_ADD32_WIDE => {
             let x = g.low(b)
-            let d = g.take()
+            let d = g.dest(a)
             g.add(d, x, si(next).to_i64(), false)
             g.set(a, d, CLEAN)
         }
@@ -1014,32 +1166,62 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     entry * 4
 }
 
-/// One function, whose code starts at `start` and ends before `end`.
-priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
-    g.small = end - start <= SMALL
-    g.near = end - start <= NEAR
-    g.top = 0
-    // Where control flow meets, nothing is known of the registers.
-    let pc = start
-    while pc < end {
-        let w = m.code[pc]
-        match byte_of(w) {
-            OP_JUMP | OP_BR_IF | OP_BR_UNLESS => g.at[w >> 32] = 1
-            OP_BR_TABLE => for i in 0..w >> 32 { g.at[m.code[pc + 1 + i] & 0xffff_ffff] = 1 }
-            x if x >= OP_BR32 => g.at[m.code[pc + 1] & 0xffff_ffff] = 1
-            _ => {}
-        }
-        pc += length(w)
-    }
+/// The code of all instructions of the function from g.start to `end`, with the regions that it has.
+priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
     g.forget()
-    pc = start
+    g.zone = 0
+    g.pinned = 0
+    g.pinned_floats = 0
+    g.outside = false
+    // The next region and the next loop, and the loops that are entered from outside too.
+    let r: u64 = 0
+    let l: u64 = 0
+    let again: Vec<Fix> = []
+    // Whether the last instruction goes on to the next.
+    let falls = true
+    let pc = g.start
     while pc < end {
         let w = m.code[pc]
-        if g.at[pc] != 0 { g.forget() }
-        // Fresh from a call, a jump or a step, too.
-        if g.held.is_empty() && g.floats.is_empty() { g.at[pc] = lo(g.code.len() * 4) }
+        let label = g.labels[pc - g.start] != 0
+        if g.zone != 0 && pc == g.regions[g.zone - 1].to {
+            if falls && !g.outside { g.write_back(g.zone) }
+            g.forget()
+            g.zone = 0
+            g.pinned = 0
+            g.pinned_floats = 0
+        }
+        // Where control flow meets, nothing is known of the registers but the pins.
+        if label { g.forget() }
+        if r < g.regions.len() && g.regions[r].from == pc {
+            g.forget()
+            g.at[pc] = lo(g.code.len() * 4)
+            let e = g.regions[r]
+            r += 1
+            g.zone = lo(r)
+            for i in e.first..e.first + e.count {
+                let x = g.pins[i].reg
+                if x >= 32 { g.pinned_floats |= 1 << (x - 32) } else { g.pinned |= 1 << x }
+            }
+            g.load_pins(g.zone)
+        } else if g.zone != 0 {
+            while l < g.loops.len() && g.loops[l].from < pc { l += 1 }
+            if g.outside {
+                g.at[pc] = lo(g.code.len() * 4)
+                g.load_pins(g.zone)
+            } else if l < g.loops.len() && g.loops[l].from == pc {
+                again.push(Fix { at: 0, pc, how: 0, zone: g.zone })
+            }
+        } else if g.held.is_empty() && g.floats.is_empty() {
+            // Fresh from a call, a jump or a step, too.
+            g.at[pc] = lo(g.code.len() * 4)
+        }
+        if label { g.labels[pc - g.start] = lo(g.code.len() * 4) }
+        g.outside = false
         g.pc = pc
         g.instruction(m, w, end)
+        let op = byte_of(w)
+        // A jump to the next instruction may be left out.
+        falls = !((op == OP_JUMP && w >> 32 != pc + 1) || op == OP_BR_TABLE || (op >= OP_TAIL_CALL && op <= OP_RETN))
         pc += length(w)
         if !g.exits.is_empty() && g.code.len() - g.exits[0].at > EXITS {
             let over = g.code.len()
@@ -1050,9 +1232,57 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
         }
     }
     g.place_exits()
+    // After a stop in a region the machine code goes on at the next loop.
+    for f in again {
+        g.at[f.pc] = lo(g.code.len() * 4)
+        g.load_pins(f.zone)
+        g.put(0x1400_0000 | far_by(g.code.len(), g.labels[f.pc - g.start].to_u64() / 4))
+    }
+}
+/// One function, whose code starts at `start` and ends before `end`.
+priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
+    g.small = end - start <= SMALL
+    g.near = end - start <= NEAR
+    g.top = 0
+    g.start = start
+    g.labels.clear()
+    for _ in start..end { g.labels.push(0) }
+    g.jumps.clear()
+    g.scan = false
+    let pc = start
+    while pc < end {
+        let w = m.code[pc]
+        let next = pc + length(w)
+        match byte_of(w) {
+            OP_JUMP | OP_BR_IF | OP_BR_UNLESS => g.label(next, w >> 32)
+            OP_BR_TABLE => for i in 0..w >> 32 { g.label(next, m.code[pc + 1 + i] & 0xffff_ffff) }
+            x if x >= OP_BR32 => g.label(next, m.code[pc + 1] & 0xffff_ffff)
+            _ => {}
+        }
+        pc = next
+    }
+    g.uses.clear()
+    g.loops.clear()
+    g.regions.clear()
+    g.pins.clear()
+    let code = g.code.len()
+    let calls = g.calls.len()
+    g.pass(m, end)
+    if g.scan {
+        g.scan = false
+        if g.choose() {
+            g.undo(code, calls, end)
+            g.pass(m, end)
+            if g.code.len() - code > MOST_FUNCTION {
+                g.regions.clear()
+                g.undo(code, calls, end)
+                g.pass(m, end)
+            }
+        }
+    }
     for f in g.fixes {
-        let to = g.at[f.pc]
-        g.code[f.at] |= match f.how {
+        let to = if f.how >= INTO { g.at[f.pc] } else { g.labels[f.pc - start] }
+        g.code[f.at] |= match f.how % INTO {
             FAR_JUMP => far_by(f.at, to.to_u64() / 4)
             NEAR_JUMP => near_by(f.at, to.to_u64() / 4)
             _ => to
@@ -1061,6 +1291,20 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     g.fixes.clear()
     // The frame has room for every slot that the code uses, as the validator counted it.
     g.top.to_u64() < m.code[start] >> 48
+}
+priv fn Gen.label(mut g: Gen, end: u64, to: u64) {
+    g.labels[to - g.start] = 1
+    g.jumps.push(Jump { end, to })
+    // Only a function with a loop has a second pass.
+    if to < end { g.scan = true }
+}
+/// Forgets the machine code of the function, which starts at `code`.
+priv fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
+    g.code.truncate(code)
+    g.calls.truncate(calls)
+    g.fixes.clear()
+    g.exits.clear()
+    for pc in g.start..end { g.at[pc] = 0 }
 }
 
 /// Makes machine code for the module, as long as `go_on` says so. None if it was stopped, or if the module is too large.

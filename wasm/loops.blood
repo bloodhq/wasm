@@ -1,0 +1,223 @@
+namespace wasm
+
+// Which slots of a function's frame stay in registers during its loops, for arm64.blood.
+//
+// Loops are stretches of the interpreter's code: from the target of a jump back to the last such jump. The function is
+// first turned into machine code without this, which records each load and store of a slot. From that follows what
+// registers would save in a loop, and what the calls in it would cost, as every call needs the slots in the frame.
+// A loop is taken with the loops in it, or they are taken separately, whichever saves more.
+
+/// A load or a store of a slot by the machine code. `kind`: for an integer, for a floating-point number, or for either.
+@derive(Copy)
+struct Use {
+    pc: u32
+    slot: u32
+    write: bool = false
+    kind: u8 = 0
+}
+const AS_INT: u8 = 0
+const AS_FLOAT: u8 = 1
+const AS_EITHER: u8 = 2
+
+/// A jump, and the place after it.
+@derive(Copy)
+struct Jump {
+    end: u64
+    to: u64
+}
+@derive(Copy)
+struct Loop {
+    from: u64
+    to: u64
+    /// How many loops it is in, and the number of the innermost of them and 1, or 0.
+    depth: u32 = 0
+    parent: u32 = 0
+    /// What registers save if this loop is taken, and if those in it are.
+    own: i64 = 0
+    inner: i64 = 0
+}
+/// A loop that has slots in registers: `count` of the pins from `first`.
+@derive(Copy)
+struct Region {
+    from: u64
+    to: u64
+    first: u64
+    count: u64
+    /// Where the code is that writes them back and leaves, in words, or 0.
+    leave: u64 = 0
+}
+/// `reg` is 32 more for a floating-point register.
+@derive(Copy)
+struct Pin {
+    slot: u32
+    reg: u32
+    written: bool
+}
+/// What a slot's loads and stores cost, by the kind of value.
+@derive(Copy)
+struct Tally {
+    all: i64 = 0
+    ints: i64 = 0
+    floats: i64 = 0
+    written: bool = false
+}
+
+/// Farther slots need more than one instruction.
+priv const SLOTS: u32 = 4096
+/// Loops in more loops than this aren't looked at separately.
+priv const DEEPEST: u32 = 6
+/// Five more are for the instructions between, as INTS and FLOATS list them all.
+priv const PIN_INTS: [u32; 8] = [28, 27, 26, 25, 24, 23, 15, 14]
+priv const PIN_FLOATS: [u32; 12] = [31, 30, 29, 28, 27, 26, 25, 23, 22, 21, 20, 19]
+/// What a load costs. A store costs 1.
+priv const LOAD: i64 = 3
+priv const MOST: i64 = 0x2_0000_0000_0000
+
+/// How often something in `depth` loops is done, as a guess.
+priv fn weight(depth: u32) -> i64 { 1i64 << (3 * std.num.min(depth, 7)).to_i64() }
+
+/// The loops of the function, from its jumps, in the order of their starts.
+priv fn find_loops(jumps: [Jump], mut loops: Vec<Loop>) {
+    let back: Vec<u64> = []
+    for j in jumps { if j.to < j.end { back.push(j.to << 32 | j.end) } }
+    back.sort_u64()
+    loops.clear()
+    // The loops that contain the one in progress.
+    let open: Vec<u64> = []
+    for i in 0..back.len() {
+        let from = back[i] >> 32
+        if i + 1 < back.len() && back[i + 1] >> 32 == from { continue }
+        let to = back[i] & 0xffff_ffff
+        while !open.is_empty() && loops[open[open.len() - 1]].to <= from { let _ = open.try_pop() }
+        // The last jump to an outer loop may be in an inner one.
+        let k = open.len()
+        while k > 0 && loops[open[k - 1]].to < to {
+            loops[open[k - 1]].to = to
+            k -= 1
+        }
+        let parent: u32 = if open.is_empty() { 0 } else { lo(open[open.len() - 1]) + 1 }
+        open.push(loops.len())
+        loops.push(Loop { from, to, depth: lo(open.len()) - 1, parent })
+    }
+}
+/// The first of the uses at or after pc.
+priv fn first_use(uses: [Use], pc: u64) -> u64 {
+    let low: u64 = 0
+    let high = uses.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if uses[mid].pc.to_u64() < pc { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+/// What registers save in loop k, and which they are if `pins` is to have them.
+priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
+    let l = g.loops[k]
+    // Every call and every instruction for the interpreter: a load of each, and a store of those that are written.
+    let breaks: i64 = 0
+    let touched: Vec<u32> = []
+    let i = first_use(g.uses.view_of(), l.from)
+    while i < g.uses.len() && g.uses[i].pc.to_u64() < l.to {
+        let u = g.uses[i]
+        let w = weight(depths[i])
+        i += 1
+        if u.slot == NO_SLOT {
+            breaks += w
+            continue
+        }
+        if u.slot >= SLOTS { continue }
+        let t = g.tally[u.slot]
+        if t.all == 0 { touched.push(u.slot) }
+        let cost = if u.write { w } else { w * LOAD }
+        t.all += cost
+        if u.kind == AS_FLOAT { t.floats += cost } else if u.kind == AS_INT { t.ints += cost }
+        t.written = t.written || u.write
+        g.tally[u.slot] = t
+    }
+    let ints: Vec<u64> = []
+    let floats: Vec<u64> = []
+    let once = weight(l.depth)
+    for s in touched {
+        let t = g.tally[s]
+        // A use as the other kind saves nothing, and moves the value between two registers.
+        let float = t.floats > t.ints
+        let left = t.all - 2 * (if float { t.ints } else { t.floats }) - (breaks + once) * (if t.written { LOAD + 1 } else { LOAD })
+        if left <= 0 { continue }
+        // The one that saves most comes first.
+        let key = (MOST - std.num.min(left, MOST)).to_u64() << 13 | s.to_u64()
+        if float { floats.push(key) } else { ints.push(key) }
+    }
+    ints.sort_u64()
+    floats.sort_u64()
+    ints.truncate(PIN_INTS.len())
+    floats.truncate(PIN_FLOATS.len())
+    let total: i64 = 0
+    for key in ints { total += MOST - (key >> 13).to_i64() }
+    for key in floats { total += MOST - (key >> 13).to_i64() }
+    if keep {
+        let first = g.pins.len()
+        for n in 0..ints.len() {
+            let slot = lo(ints[n] & 0x1fff)
+            g.pins.push(Pin { slot, reg: PIN_INTS[n], written: g.tally[slot].written })
+        }
+        for n in 0..floats.len() {
+            let slot = lo(floats[n] & 0x1fff)
+            g.pins.push(Pin { slot, reg: PIN_FLOATS[n] + 32, written: g.tally[slot].written })
+        }
+        g.regions.push(Region { from: l.from, to: l.to, first, count: g.pins.len() - first })
+    }
+    for s in touched { g.tally[s] = Tally {} }
+    total
+}
+/// Finds the regions of a function from its jumps and uses. False if there are none.
+fn Gen.choose(mut g: Gen) -> bool {
+    find_loops(g.jumps.view_of(), mut g.loops)
+    if g.tally.is_empty() { g.tally = Vec.filled<Tally>(SLOTS.to_u64(), Tally {}) }
+    // In how many loops each use is.
+    let depths: Vec<u32> = []
+    let open: Vec<u64> = []
+    let next: u64 = 0
+    for u in g.uses {
+        let pc = u.pc.to_u64()
+        while next < g.loops.len() && g.loops[next].from <= pc {
+            while !open.is_empty() && g.loops[open[open.len() - 1]].to <= g.loops[next].from { let _ = open.try_pop() }
+            open.push(next)
+            next += 1
+        }
+        while !open.is_empty() && g.loops[open[open.len() - 1]].to <= pc { let _ = open.try_pop() }
+        depths.push(lo(open.len()))
+    }
+    let k = g.loops.len()
+    while k > 0 {
+        k -= 1
+        if g.loops[k].depth < DEEPEST { g.loops[k].own = g.weigh(k, depths, false) }
+        let l = g.loops[k]
+        if l.parent > 0 { g.loops[l.parent - 1].inner += std.num.max(l.own, l.inner) }
+    }
+    let done: u64 = 0
+    for k in 0..g.loops.len() {
+        let l = g.loops[k]
+        if l.from < done || l.own <= 0 || l.own < l.inner { continue }
+        let _ = g.weigh(k, depths, true)
+        done = l.to
+    }
+    // WebAssembly's jumps enter a loop only at its start. If one didn't, there would be no registers.
+    for j in g.jumps {
+        let to = g.region_at(j.to)
+        if to != 0 && g.regions[to - 1].from != j.to && g.region_at(j.end - 1) != to {
+            g.regions.clear()
+            break
+        }
+    }
+    !g.regions.is_empty()
+}
+/// The number of the region that pc is in, and 1; 0 if it is in none.
+fn Gen.region_at(g: Gen, pc: u64) -> u32 {
+    let low: u64 = 0
+    let high = g.regions.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if g.regions[mid].from <= pc { low = mid + 1 } else { high = mid }
+    }
+    if low > 0 && pc < g.regions[low - 1].to { lo(low) } else { 0 }
+}
