@@ -6,36 +6,22 @@ The runtime is an interpreter, with a compiler to machine code for arm64 Macs as
 expressions. It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
-## The command
+## Install
+
+There are two packages: `wasm` is the runtime, and `wasi` runs whole programs. Install the ones you use.
+
+### Command line
 
 ```bash
-blood build blood_wasm.main -o build/blood-wasm
+blood pkg add github:benallfree/blood-wasm@v0.1.0 --name wasm --path wasm
+blood pkg add github:benallfree/blood-wasm@v0.1.0 --name wasi --path wasi --caps Clock,Fs,Random,Stdio --allow-ffi
 ```
 
-```bash
-build/blood-wasm run --dir ./data::/data --env LANG program.wasm -- first second
-```
+This adds the packages to `package.blood` and records the exact commits in `package.lock`.
 
-It runs programs compiled for WASI preview 1, such as those of `zig cc -target wasm32-wasi` and
-`GOOS=wasip1 GOARCH=wasm go build`. A program gets no files, folders or environment variables unless these options name them:
+### By hand
 
-| Option | |
-|---|---|
-| `--dir PATH[::NAME]` | a folder it may read and change; `NAME` is what the program calls it |
-| `--read-dir PATH[::NAME]` | a folder it may only read |
-| `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
-| `--max-memory MIB` | the most memory it may have (default 4096) |
-| `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
-| `--compile` | make machine code of the program first, on arm64 Macs; elsewhere it is interpreted |
-
-It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
-134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
-
-A path is opened one part at a time without following links, and links are followed by the runtime, so `..`, absolute paths
-and links can't leave a granted folder, even when another process swaps a folder for a link meanwhile. There are no
-sockets, and `proc_raise` and `fd_fdstat_set_rights` answer "not supported".
-
-## The runtime as a package
+Add this to `package.blood`:
 
 ```blood
 deps: [
@@ -43,13 +29,28 @@ deps: [
         name: "wasm"
         source: .Git {
             url: "https://github.com/benallfree/blood-wasm.git"
-            rev: "<commit>"
+            tag: "v0.1.0"
             path: "wasm"
         }
-        caps: []
+    }
+    Dep {
+        name: "wasi"
+        source: .Git {
+            url: "https://github.com/benallfree/blood-wasm.git"
+            tag: "v0.1.0"
+            path: "wasi"
+        }
+        caps: [.Clock, .Fs, .Random, .Stdio]
+        allow_ffi: true
     }
 ]
 ```
+
+Then run `blood pkg lock`.
+
+## Use
+
+### The package `wasm`
 
 It needs no capabilities: it reads no files and has no clock. The caller gives it the module's bytes and answers its events.
 
@@ -84,14 +85,17 @@ function does, writes its result to the task's stack, and calls `run` again. [wa
 `wasm.compile_while` takes a function as its last argument and gives up when that returns false, for example when a time limit
 has passed. It is asked every few thousand instructions.
 
-## Machine code
+### The package `native`
 
 The package `native` compiles a module to machine code for arm64 Macs. It works on the same stack as the interpreter, and leaves
 SIMD, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
 time limits are the same.
 
+Blood 0.0.25 refuses its unsafe code in a package fetched from another repository, so `native` only works for packages in this
+repository's workspace, as in [cmd/package.blood](cmd/package.blood):
+
 ```blood
-Dep { name: "native", caps: [], allow_ffi: true, source: .Git { url: "https://github.com/benallfree/blood-wasm.git", rev: "<commit>", path: "native" } }
+Dep { name: "native", caps: [], allow_ffi: true }
 ```
 
 ```blood
@@ -108,24 +112,9 @@ part of what is generated, so a mistake in the compiler could let a module reach
 
 `wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
 
-## WASI as a package
+### The package `wasi`
 
 `wasi` runs a whole program, as the command does:
-
-```blood
-deps: [
-    Dep {
-        name: "wasi"
-        source: .Git {
-            url: "https://github.com/benallfree/blood-wasm.git"
-            rev: "<commit>"
-            path: "wasi"
-        }
-        caps: [.Clock, .Fs, .Random, .Stdio]
-        allow_ffi: true
-    }
-]
-```
 
 ```blood
 let file = std.sys.Fs.read("hello.wasm")?
@@ -143,6 +132,35 @@ match wasi.run(file, options)? {
 `wasi.Options` also has the variables, the folders, and the limits for memory and time. The caller provides `std.sys.Host` and
 `std.os.Libc`, and its own package needs `ffi: Ffi {}`. For a local clone with a `file://` address, set
 `BLOOD_PKG_ALLOW_LOCAL=1`, as `wasi` depends on `wasm` from the same place.
+
+### The command
+
+```bash
+blood build blood_wasm.main -o build/blood-wasm
+```
+
+```bash
+build/blood-wasm run --dir ./data::/data --env LANG program.wasm -- first second
+```
+
+It runs programs compiled for WASI preview 1, such as those of `zig cc -target wasm32-wasi` and
+`GOOS=wasip1 GOARCH=wasm go build`. A program gets no files, folders or environment variables unless these options name them:
+
+| Option | |
+|---|---|
+| `--dir PATH[::NAME]` | a folder it may read and change; `NAME` is what the program calls it |
+| `--read-dir PATH[::NAME]` | a folder it may only read |
+| `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
+| `--max-memory MIB` | the most memory it may have (default 4096) |
+| `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
+| `--compile` | make machine code of the program first, on arm64 Macs; elsewhere it is interpreted |
+
+It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
+134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
+
+A path is opened one part at a time without following links, and links are followed by the runtime, so `..`, absolute paths
+and links can't leave a granted folder, even when another process swaps a folder for a link meanwhile. There are no
+sockets, and `proc_raise` and `fd_fdstat_set_rights` answer "not supported".
 
 ## Tests
 
