@@ -13,8 +13,8 @@ There are two packages: `wasm` is the runtime, and `wasi` runs whole programs. I
 ### Command line
 
 ```bash
-blood pkg add github:benallfree/blood-wasm@v0.1.0 --name wasm --path wasm
-blood pkg add github:benallfree/blood-wasm@v0.1.0 --name wasi --path wasi --caps Clock,Fs,Random,Stdio --allow-ffi
+blood pkg add github:bloodhq/wasm@v0.1.0 --path wasm
+blood pkg add github:bloodhq/wasm@v0.1.0 --name wasi --path wasi --caps Clock,Fs,Random,Stdio --allow-ffi
 ```
 
 This adds the packages to `package.blood` and records the exact commits in `package.lock`.
@@ -28,7 +28,7 @@ deps: [
     Dep {
         name: "wasm"
         source: .Git {
-            url: "https://github.com/benallfree/blood-wasm.git"
+            url: "https://github.com/bloodhq/wasm.git"
             tag: "v0.1.0"
             path: "wasm"
         }
@@ -36,7 +36,7 @@ deps: [
     Dep {
         name: "wasi"
         source: .Git {
-            url: "https://github.com/benallfree/blood-wasm.git"
+            url: "https://github.com/bloodhq/wasm.git"
             tag: "v0.1.0"
             path: "wasi"
         }
