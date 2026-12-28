@@ -617,7 +617,7 @@ pub fn Store.trace(s: Store, t: Task) -> Vec<str> {
         let saved = link ?? t.stack[fp + widths(m.types[m.funcs[f]].params).to_u64()]
         link = .None
         pc = saved & 0xffff_ffff
-        fp = saved >> 32
+        fp -= saved >> 32
         if pc != 0 { continue }
         if w == 0 { break }
         w -= 1
@@ -636,7 +636,7 @@ priv fn export_name(m: Module, f: u32) -> str {
     "$$$f"
 }
 /// The function whose code has the word at `pc`.
-priv fn function_at(m: Module, pc: u64) -> u32 {
+fn function_at(m: Module, pc: u64) -> u32 {
     let low = m.imported_funcs.to_u64()
     let high = m.entries.len()
     while high - low > 1 {

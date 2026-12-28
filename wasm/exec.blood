@@ -198,7 +198,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                 fuel -= 1
             }
             11 => { // call, and the function's enter
-                link = pc | fp << 32
+                link = pc | (a - fp) << 32
                 fp = a
                 pc = w >> 32
                 let e = code[pc]
@@ -253,7 +253,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                     link = regs[fp + (next >> 48)]
                     for k in 0..n { regs[fp + k] = regs[a + k] }
                 } else {
-                    link = pc | fp << 32
+                    link = pc | (a - fp) << 32
                     fp = a
                 }
                 pc = m.entries[f].to_u64()
@@ -267,19 +267,19 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
             16 => {
                 let s = regs[b]
                 pc = s & 0xffff_ffff
-                fp = s >> 32
+                fp -= s >> 32
             }
             17 => {
                 let s = regs[b]
                 regs[fp] = regs[a]
                 pc = s & 0xffff_ffff
-                fp = s >> 32
+                fp -= s >> 32
             }
             18 => {
                 let s = regs[b]
                 for k in 0..c { regs[fp + k] = regs[a + k] }
                 pc = s & 0xffff_ffff
-                fp = s >> 32
+                fp -= s >> 32
             }
             19 => {
                 regs[a] = if lo(regs[b]) != 0 { regs[fp + c] } else { regs[fp + code[pc]] }

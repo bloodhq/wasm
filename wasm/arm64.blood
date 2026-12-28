@@ -15,6 +15,9 @@ namespace wasm
 // frame gets their values only where the loop is left: at its end, at a call, and before an instruction for the
 // interpreter. See loops.blood.
 //
+// A call has the first arguments in x9 to x12 as well as in the frame, if they are integers, and its result in x9 or d0.
+// The caller takes its frame back itself, so nothing after a call waits for the link, which only the jump needs.
+//
 // Registers:
 //   x0       the context, `CTX_*`                 x8        the stack's end
 //   x1       the frame                            x9-x15    values
@@ -77,6 +80,14 @@ priv struct Held {
     kind: u8 = 0
 }
 
+/// Where a value goes in a call: nowhere special, x9 or d0.
+priv const IN_FRAME: u8 = 0
+priv const IN_INT: u8 = 1
+priv const IN_FLOAT: u8 = 2
+/// The first of the registers for arguments, and how many there are.
+priv const ARGUMENT: u32 = 9
+priv const ARGUMENTS: u64 = 4
+
 /// A place to fill in when the target's address is known.
 @derive(Copy)
 priv struct Fix {
@@ -117,6 +128,15 @@ struct Gen {
     pc: u64 = 0
     leave: u64 = 0
     leave_start: u64 = 0
+    /// For each function: where a call goes, in words. That is behind the loads of the arguments at its `at`.
+    natives: Vec<u32> = []
+    /// The function in progress.
+    f: u32 = 0
+    /// The last instruction was a call, whose landing has set `at` for the next one.
+    landed: bool = false
+    /// Where COPY and FILL are.
+    copy: u64 = 0
+    fill: u64 = 0
     small: bool = false
     near: bool = false
     /// Where the code of each word of the function is, in bytes, for the jumps in it. 0 for words that none goes to.
@@ -153,6 +173,38 @@ priv const GE: u32 = 10
 priv const LT: u32 = 11
 /// WebAssembly's ten comparisons, in its order.
 priv const CONDITIONS: [u32; 10] = [0, 1, 11, 3, 12, 8, 13, 9, 10, 2]
+
+// ---- routines ----
+
+/// memory.copy of up to 4096 bytes, to x9, from x10, x11 bytes. For more, and out of bounds, it returns with HI and has done
+/// nothing. Changes x9 to x13, x16, x17, v0 and v1. From 16 bytes on it copies 16 at a time, downwards if the target
+/// starts in the source; the last ones, which it reads first, may overlap others. Fewer bytes are all read, then written.
+/// tests/routines.s is the source.
+const COPY: [u32; 63] = [
+    0x8b0b_0130, 0xeb02_021f, 0x5400_0788, 0x8b0b_0150, 0xeb02_021f, 0x5400_0728, 0xf140_057f, 0x5400_06e8,
+    0xcb4b_20a5, 0x8b13_0129, 0x9100_0529, 0x8b13_014a, 0x9100_054a, 0xf100_417f, 0x5400_0303, 0xcb0a_0130,
+    0xeb0b_021f, 0x5400_0163, 0x8b0b_0151, 0x3cdf_0221, 0x8b0b_0131, 0xf100_416b, 0x5400_0089, 0x3cc1_0540,
+    0x3c81_0520, 0x17ff_fffc, 0x3c9f_0221, 0x1400_0022, 0x3dc0_0141, 0x8b0b_014a, 0x8b0b_0131, 0xf100_416b,
+    0x5400_0089, 0x3cdf_0d40, 0x3c9f_0e20, 0x17ff_fffc, 0x3d80_0121, 0x1400_0018, 0x3618_00eb, 0xd100_216b,
+    0xf940_0150, 0xf86b_6951, 0xf900_0130, 0xf82b_6931, 0x1400_0011, 0x3610_00eb, 0xd100_116b, 0xb940_0150,
+    0xb86b_6951, 0xb900_0130, 0xb82b_6931, 0x1400_000a, 0xb400_012b, 0xd100_056b, 0xd341_fd6c, 0x3940_0150,
+    0x386b_6951, 0x386c_694d, 0x3900_0130, 0x382c_692d, 0x382b_6931, 0xeb1f_03ff, 0xd65f_03c0
+]
+/// memory.fill in the same way, with the byte in w10.
+const FILL: [u32; 36] = [
+    0x8b0b_0130, 0xeb02_021f, 0x5400_0428, 0xf140_057f, 0x5400_03e8, 0xcb4b_20a5, 0x8b13_0129, 0x9100_0529,
+    0x4e01_0d40, 0xf100_417f, 0x5400_0103, 0x8b0b_0131, 0xf100_416b, 0x5400_0069, 0x3c81_0520, 0x17ff_fffd,
+    0x3c9f_0220, 0x1400_0011, 0x3618_00ab, 0xd100_216b, 0xfd00_0120, 0xfc2b_6920, 0x1400_000c, 0x3610_00ab,
+    0xd100_116b, 0xbd00_0120, 0xbc2b_6920, 0x1400_0007, 0xb400_00cb, 0xd100_056b, 0xd341_fd6c, 0x3900_012a,
+    0x382c_692a, 0x382b_692a, 0xeb1f_03ff, 0xd65f_03c0
+]
+
+/// The end of the way in: to the code at x16, which may be a landing. tests/routines.s is the source.
+const LANDING: [u32; 20] = [
+    0xb940_020b, 0x120a_4d6a, 0x5280_0429, 0x72ba_2009, 0x6b09_015f, 0x5400_01c1, 0xd34a_556a, 0x8b0a_0021,
+    0xb940_060b, 0x120a_4d6a, 0x72ba_2809, 0x6b09_015f, 0x5400_0061, 0xd34a_556a, 0x8b0a_3021, 0xeb08_003f,
+    0x5400_0062, 0xf940_0029, 0xfd40_0020, 0xd61f_0200
+]
 
 // ---- words out ----
 
@@ -329,6 +381,15 @@ priv fn Gen.get(mut g: Gen, slot: u32, kind: u8) -> u32 {
     g.held.push(Held { slot, reg: r, kind })
     r
 }
+/// r = the slot's lower half with 0 above it, for a routine: the registers that aren't pins are forgotten after it.
+priv fn Gen.operand(mut g: Gen, r: u32, slot: u32) {
+    g.top = std.num.max(g.top, slot)
+    let p = g.pin(slot)
+    if p < 32 { return g.r3(0x2a00_0000, r, 31, p) }
+    if p != NO_PIN { return g.r2(0x1e26_0000, r, p - 32) }
+    g.saw(slot, false, AS_INT)
+    g.load_slot(0xb940_0000, 4, r, slot)
+}
 @inline(always)
 priv fn Gen.full(mut g: Gen, slot: u32) -> u32 { g.get(slot, FULL) }
 @inline(always)
@@ -421,6 +482,11 @@ priv fn Gen.has_float(g: Gen, slot: u32) -> bool {
 
 // ---- branches and exits ----
 
+/// sub x1, x1, and the same with the number shifted by 12, without the number.
+priv const DOWN: u32 = 0xd100_0021
+priv const DOWN_FAR: u32 = 0xd140_0021
+priv const DOWN_MASK: u32 = 0xffc0_03ff
+
 priv fn Gen.fix(mut g: Gen, how: u8, pc: u64, w: u32) {
     let r = g.region_at(pc)
     let into = r != 0 && r != g.zone && g.regions[r - 1].from == pc
@@ -510,15 +576,92 @@ priv fn Gen.branch_zero(mut g: Gen, r: u32, zero: bool, wide: bool, to: u64) {
     if zero { g.branch(z, n, to) } else { g.branch(n, z, to) }
 }
 
-/// x17 = the place to return to: `pc`, and the frame's number in the upper half. Uses x16.
-priv fn Gen.link(mut g: Gen, pc: u64) {
-    g.r3(0xcb00_0000, 16, 1, 3)
-    g.constant(17, pc)
-    g.r3(0x8b00_0000 | 29 << 10, 17, 17, 16)
+/// x17 = the place to return to: `pc`, and in the upper half how far the caller's frame is below that of the function.
+/// The frame goes up to slot a.
+priv fn Gen.link(mut g: Gen, pc: u64, a: u32) {
+    g.constant(17, pc | a.to_u64() << 32)
+    g.add(1, 1, a.to_i64() * 8, true)
+}
+/// What a call returns to, right behind it: the caller's frame is `a` slots down. The result may be in a register. The
+/// code from outside in recognizes this by its first instruction, which no other code has.
+priv fn Gen.land(mut g: Gen, pc: u64, a: u32, result: u8) {
+    g.forget()
+    g.at[pc] = lo(g.code.len() * 4)
+    g.landed = true
+    g.put(DOWN | (a * 8 & 0xfff) << 10)
+    if a * 8 >> 12 != 0 { g.put(DOWN_FAR | a * 8 >> 12 << 10) }
+    if g.pin(a) != NO_PIN { return }
+    if result == IN_INT { g.held.push(Held { slot: a, reg: 9 }) }
+    if result == IN_FLOAT { g.floats.push(Held { slot: a, reg: 0 }) }
+}
+/// Where the code at `at` goes on after a landing, in words.
+priv fn Gen.landed_at(g: Gen, at: u32) -> u64 {
+    let i = at.to_u64() / 4
+    if g.code[i] & DOWN_MASK != DOWN { return i }
+    if g.code[i + 1] & DOWN_MASK != DOWN_FAR { i + 1 } else { i + 2 }
+}
+/// Puts the arguments that start at slot a in their registers.
+priv fn Gen.arguments(mut g: Gen, t: Sig, a: u32) {
+    let which = in_registers(t)
+    // For each: the register that has it, or one of these.
+    let done: u32 = 100
+    let frame: u32 = 101
+    let from: [u32; 4] = [done, done, done, done]
+    for i in 0..ARGUMENTS {
+        if which >> lo(i) & 1 == 0 { continue }
+        let slot = a + lo(i)
+        from[i] = frame
+        let p = g.pin(slot)
+        if p < 32 { from[i] = p }
+        for h in g.held { if h.slot == slot && (h.kind != LOW || t.params[i] == I32) { from[i] = h.reg } }
+    }
+    loop {
+        let left = false
+        let moved = false
+        for i in 0..ARGUMENTS {
+            let r = ARGUMENT + lo(i)
+            if from[i] == r { from[i] = done }
+            if from[i] == done { continue }
+            let needed = false
+            for k in 0..ARGUMENTS { if k != i && from[k] == r { needed = true } }
+            if needed {
+                left = true
+                continue
+            }
+            if from[i] == frame {
+                g.saw(a + lo(i), false, AS_INT)
+                g.read(r, a + lo(i))
+            } else { g.r3(0xaa00_0000, r, 31, from[i]) }
+            from[i] = done
+            moved = true
+        }
+        if !left { return }
+        // They go around in a circle: the frame has one of them too.
+        if !moved {
+            for i in 0..ARGUMENTS {
+                if from[i] != done {
+                    from[i] = frame
+                    break
+                }
+            }
+        }
+    }
+}
+/// A bit for each of the first parameters that is in a register when the function is called.
+priv fn in_registers(t: Sig) -> u32 {
+    let which: u32 = 0
+    for i in 0..std.num.min(t.params.len(), ARGUMENTS) {
+        if t.params[i] == V128 { break }
+        if t.params[i] != F32 && t.params[i] != F64 { which |= 1 << lo(i) }
+    }
+    which
+}
+priv fn result_of(t: Sig) -> u8 {
+    if t.results.len() != 1 || t.results[0] == V128 { return IN_FRAME }
+    if t.results[0] == F32 || t.results[0] == F64 { IN_FLOAT } else { IN_INT }
 }
 /// Goes back to the caller, whose place is in x16.
 priv fn Gen.give_back(mut g: Gen) {
-    g.r3(0x8b40_0000 | 29 << 10, 1, 3, 16)
     g.r3(0xb860_5800, 17, 6, 16)
     g.r3(0x8b00_0000, 17, 17, 7)
     g.r2(0xd65f_0000, 0, 17)
@@ -852,6 +995,9 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
     g.either = false
     match op {
         OP_ENTER => {
+            let which = in_registers(m.types[m.funcs[g.f]])
+            for i in 0..lo(ARGUMENTS) { if which >> i & 1 != 0 { g.read(ARGUMENT + i, i) } }
+            g.natives[g.f] = lo(g.code.len())
             g.add(16, 1, c.to_i64() * 8, true)
             g.r3(0xeb00_0000, 31, 16, 8)
             g.exits.push(Fix { at: g.code.len(), pc: g.pc, how: 1 })
@@ -870,6 +1016,8 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
                     g.put(0x54ff_ffc1)
                 }
             }
+            for i in 0..lo(ARGUMENTS) { if which >> i & 1 != 0 { g.held.push(Held { slot: i, reg: ARGUMENT + i }) } }
+            g.next = ARGUMENTS
         }
         OP_MOVE => {
             g.either = true
@@ -924,16 +1072,20 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             for i in 0..n.to_u64() { g.fix(ADDRESS, m.code[g.pc + 1 + i] & 0xffff_ffff, 0) }
         }
         OP_CALL => {
+            let f = function_at(m, n.to_u64())
             g.away()
-            g.link(g.pc + 1)
-            g.add(1, 1, a.to_i64() * 8, true)
-            g.calls.push(Fix { at: g.code.len(), pc: n.to_u64(), how: FAR_JUMP })
+            g.arguments(m.types[m.funcs[f]], a)
+            g.link(g.pc + 1, a)
+            g.calls.push(Fix { at: g.code.len(), pc: f.to_u64(), how: FAR_JUMP })
             g.put(0x9400_0000)
-            g.forget()
+            g.land(g.pc + 1, a, result_of(m.types[m.funcs[f]]))
         }
         OP_CALL_INDIRECT => {
             let typ = lo(next)
-            if c != 0 { return g.step() }
+            if c != 0 {
+                g.step()
+                return g.land(g.pc + 2, a, IN_FRAME)
+            }
             g.away()
             let i = g.index(b)
             g.context(0xf940_0000, 17, CTX_ELEMENTS)
@@ -953,9 +1105,15 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.r2(0xd340_0000 | 32 << 16 | 63 << 10, 30, 30)
             g.leave_with(0xb400_0000 | 30)
             g.r3(0x8b00_0000, 30, 30, 7)
-            g.link(g.pc + 2)
-            g.add(1, 1, a.to_i64() * 8, true)
+            g.arguments(m.types[typ], a)
+            g.link(g.pc + 2, a)
             g.r2(0xd63f_0000, 0, 30)
+            g.land(g.pc + 2, a, result_of(m.types[typ]))
+        }
+        OP_MEMORY_COPY | OP_MEMORY_FILL => {
+            for i in 0..3 { g.operand(9 + lo(i), a + lo(i)) }
+            g.put(0x9400_0000 | far_by(g.code.len(), if op == OP_MEMORY_COPY { g.copy } else { g.fill }))
+            g.leave_if(HI)
             g.forget()
         }
         OP_RET0 => {
@@ -963,14 +1121,17 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.give_back()
         }
         OP_RET1 => {
-            if g.has_float(a) {
+            // The caller has it in a register, and the interpreter in the frame.
+            if result_of(m.types[m.funcs[g.f]]) == IN_FLOAT {
                 let r = g.float(a)
                 g.read(16, b)
                 g.r2(0xfd00_0000, r, 1)
+                if r != 0 { g.r2(0x1e60_4000, 0, r) }
             } else {
                 let r = g.full(a)
                 g.read(16, b)
                 g.r2(0xf900_0000, r, 1)
+                if r != 9 { g.r3(0xaa00_0000, 9, 31, r) }
             }
             g.give_back()
         }
@@ -1137,6 +1298,11 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     let restore: [u32; 7] = [0xf940_2bfe, 0xa944_73fb, 0xa943_6bf9, 0xa942_63f7, 0xa941_5bf5, 0xa8c6_53f3, 0xd65f_03c0]
     for w in restore { g.put(w) }
 
+    g.copy = g.code.len()
+    for w in COPY { g.put(w) }
+    g.fill = g.code.len()
+    for w in FILL { g.put(w) }
+
     let entry = g.code.len()
     let save: [u32; 6] = [0xa9ba_53f3, 0xa901_5bf5, 0xa902_63f7, 0xa903_6bf9, 0xa904_73fb, 0xf900_2bfe]
     for w in save { g.put(w) }
@@ -1162,7 +1328,9 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     g.context(0xf940_0000, 16, CTX_PC)
     g.r3(0xb860_7800, 16, 6, 16)
     g.r3(0x8b00_0000, 16, 16, 7)
-    g.r2(0xd61f_0000, 0, 16)
+    // x17 stays, as a function that starts needs it. At a landing the frame has to be the function's that returned, and the result in both registers. The function may
+    // have been the host's, which has no frame, so this looks whether the stack has its first slot.
+    for w in LANDING { g.put(w) }
     entry * 4
 }
 
@@ -1173,6 +1341,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
     g.pinned = 0
     g.pinned_floats = 0
     g.outside = false
+    g.landed = false
     // The next region and the next loop, and the loops that are entered from outside too.
     let r: u64 = 0
     let l: u64 = 0
@@ -1194,7 +1363,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         if label { g.forget() }
         if r < g.regions.len() && g.regions[r].from == pc {
             g.forget()
-            g.at[pc] = lo(g.code.len() * 4)
+            if !g.landed { g.at[pc] = lo(g.code.len() * 4) }
             let e = g.regions[r]
             r += 1
             g.zone = lo(r)
@@ -1206,17 +1375,18 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         } else if g.zone != 0 {
             while l < g.loops.len() && g.loops[l].from < pc { l += 1 }
             if g.outside {
-                g.at[pc] = lo(g.code.len() * 4)
+                if !g.landed { g.at[pc] = lo(g.code.len() * 4) }
                 g.load_pins(g.zone)
             } else if l < g.loops.len() && g.loops[l].from == pc {
                 again.push(Fix { at: 0, pc, how: 0, zone: g.zone })
             }
-        } else if g.held.is_empty() && g.floats.is_empty() {
+        } else if !g.landed && g.held.is_empty() && g.floats.is_empty() {
             // Fresh from a call, a jump or a step, too.
             g.at[pc] = lo(g.code.len() * 4)
         }
         if label { g.labels[pc - g.start] = lo(g.code.len() * 4) }
         g.outside = false
+        g.landed = false
         g.pc = pc
         g.instruction(m, w, end)
         let op = byte_of(w)
@@ -1281,7 +1451,7 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
         }
     }
     for f in g.fixes {
-        let to = if f.how >= INTO { g.at[f.pc] } else { g.labels[f.pc - start] }
+        let to = if f.how >= INTO { lo(g.landed_at(g.at[f.pc]) * 4) } else { g.labels[f.pc - start] }
         g.code[f.at] |= match f.how % INTO {
             FAR_JUMP => far_by(f.at, to.to_u64() / 4)
             NEAR_JUMP => near_by(f.at, to.to_u64() / 4)
@@ -1316,10 +1486,12 @@ pub fn generate(m: Module, go_on: () -> bool from { go_on }) -> Option<Machine> 
     let entry = g.frame()
     // The word at 0 is where the first function returns to.
     g.at[0] = lo(g.code.len() * 4)
+    g.put(DOWN)
     g.constant(16, 1)
     g.constant(17, WHY_DONE.to_u64())
     g.put(0x1400_0000 | far_by(g.code.len(), g.leave + 1))
     let first = m.imported_funcs.to_u64()
+    g.natives = Vec.filled<u32>(m.funcs.len(), 0)
     let since: u64 = 0
     for f in first..m.entries.len() {
         let start = m.entries[f].to_u64()
@@ -1329,13 +1501,13 @@ pub fn generate(m: Module, go_on: () -> bool from { go_on }) -> Option<Machine> 
             since = 0
             if !go_on() { return .None }
         }
+        g.f = f.to_u32()
         if !g.function(m, start, end) || g.code.len() > MOST_CODE { return .None }
     }
     for f in g.calls {
-        let to = g.at[f.pc].to_u64() / 4
-        g.code[f.at] |= far_by(f.at, to)
+        g.code[f.at] |= far_by(f.at, g.natives[f.pc].to_u64())
     }
     let funcs: Vec<u64> = []
-    for f in 0..m.funcs.len() { funcs.push(m.same[m.funcs[f]].to_u64() | (if f < first { 0 } else { g.at[m.entries[f]].to_u64() << 32 })) }
+    for f in 0..m.funcs.len() { funcs.push(m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() * 4 << 32)) }
     .Some(Machine { code: std.mem.take(mut g.code), at: std.mem.take(mut g.at), funcs: move funcs, entry })
 }
