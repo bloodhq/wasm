@@ -1,0 +1,647 @@
+namespace wasm
+
+// Instances, and the memories, tables and globals that they share. Those are numbers here: places in the store's lists.
+// Who may still use one is the caller's to know: it closes an instance when nothing can reach it any more, and what
+// the instance made goes with it. A memory, table or global of its own is an instance without a module.
+
+pub struct TableData {
+    pub elems: Vec<u64> = []
+    pub typ: u8 = FUNCREF
+    pub limits: Limits = Limits {}
+}
+pub struct MemoryData {
+    pub data: Vec<u8> = []
+    pub limits: Limits = Limits {}
+    /// Its bytes are here. While they aren't, code that needs them stops with `Event.Memory`.
+    pub here: bool = true
+    /// The instance that made it.
+    pub owner: u32 = NONE
+}
+
+const NONE: u32 = 0xffff_ffff
+
+/// A reference to a function is a number: the instance's generation (16 bits), its place (24) and the function's
+/// index (24). 0 is null. A function has one reference, that of the instance that has its code or that imports it from
+/// the host.
+pub struct Instance {
+    used: bool = false
+    pub module: u32 = NONE
+    /// The reference to its function 0.
+    first: u64 = 0
+    /// References to the functions that it imports.
+    imported: Vec<u64> = []
+    pub tables: Vec<u32> = []
+    pub memory: u32 = NONE
+    /// Where its globals start, and how many words they are.
+    pub globals: u32 = 0
+    global_words: u32 = 0
+    own_memory: bool = false
+    own_tables: Vec<u32> = []
+    dropped_data: Vec<bool> = []
+    dropped_elements: Vec<bool> = []
+}
+
+priv struct ModuleSlot {
+    users: u32 = 0
+    m: Module = Module {}
+}
+
+pub struct Store {
+    modules: Vec<ModuleSlot> = []
+    pub instances: Vec<Instance> = []
+    pub memories: Vec<MemoryData> = []
+    pub tables: Vec<TableData> = []
+    pub globals: Vec<u64> = []
+    /// Free places of the lists above; those of globals with their lengths.
+    free_modules: Vec<u32> = []
+    free_instances: Vec<u32> = []
+    free_memories: Vec<u32> = []
+    free_tables: Vec<u32> = []
+    free_globals: Vec<(u32, u32)> = []
+    generation: u64 = 0
+    /// How many elements all tables may grow by, and how many bytes they take.
+    pub table_room: u64 = std.u64.MAX
+    pub table_bytes: u64 = 0
+    /// How many bytes the modules take, about.
+    pub module_bytes: u64 = 0
+    /// Slots of the stacks in use, and stacks to use again.
+    stack_slots: u64 = 0
+    spare: Vec<Vec<u64>> = []
+}
+
+/// What an import is given: a function of the host, or something of the store.
+@derive(Copy)
+pub enum Given {
+    Host
+    Function(u64)
+    Table(u32)
+    Memory(u32)
+    /// A global's place, for a mutable one.
+    Global(u32)
+    /// A global's value.
+    Value(u64, u64)
+}
+
+priv const STACK_FIRST: u64 = 1024
+/// Slots that all calls in progress may take together: 8 MB.
+priv const STACK_MOST: u64 = 1_048_576
+/// A larger stack isn't kept for the next call.
+priv const STACK_KEPT: u64 = 8192
+
+// ---- making and closing ----
+
+pub fn Store.add_module(mut s: Store, move m: Module) -> u32 {
+    s.module_bytes += m.size()
+    let slot = ModuleSlot { users: 1, m: move m }
+    if s.free_modules.try_pop() is .Some(i) {
+        s.modules[i] = move slot
+        return i
+    }
+    s.modules.push(move slot)
+    (s.modules.len() - 1).to_u32()
+}
+pub fn Store.module(s: Store, i: u32) -> view Module { s.modules[i].m }
+/// One user less: the caller or an instance.
+pub fn Store.drop_module(mut s: Store, i: u32) {
+    s.modules[i].users -= 1
+    if s.modules[i].users > 0 { return }
+    s.module_bytes -= s.modules[i].m.size()
+    s.modules[i].m = Module {}
+    s.free_modules.push(i)
+}
+
+priv fn Store.new_instance(mut s: Store) -> u32 {
+    s.generation = if s.generation >= 0xffff { 1 } else { s.generation + 1 }
+    let i = if s.free_instances.try_pop() is .Some(i) { i } else {
+        s.instances.push(Instance {})
+        (s.instances.len() - 1).to_u32()
+    }
+    s.instances[i] = Instance { used: true, first: s.generation << 48 | i.to_u64() << 24 }
+    i
+}
+priv fn Store.new_globals(mut s: Store, words: u32) -> u32 {
+    if words == 0 { return 0 }
+    for k in 0..s.free_globals.len() {
+        let (at, n) = s.free_globals[k]
+        if n < words { continue }
+        if n == words { let _ = s.free_globals.try_remove(k) } else { s.free_globals[k] = (at + words, n - words) }
+        return at
+    }
+    let at = s.globals.len().to_u32()
+    for _ in 0..words { s.globals.push(0) }
+    at
+}
+priv fn Store.free_global(mut s: Store, at: u32, words: u32) {
+    if words == 0 { return }
+    for i in at..at + words { s.globals[i] = 0 }
+    // One free stretch with those next to it.
+    let from = at
+    let n = words
+    let k: u64 = 0
+    while k < s.free_globals.len() {
+        let (a, m) = s.free_globals[k]
+        if a + m == from || from + n == a {
+            if a < from { from = a }
+            n += m
+            let _ = s.free_globals.try_remove(k)
+        } else {
+            k += 1
+        }
+    }
+    s.free_globals.push((from, n))
+}
+priv fn Store.new_table(mut s: Store, typ: u8, limits: Limits) -> u32 {
+    let t = TableData { elems: Vec.filled<u64>(limits.min, 0), typ, limits }
+    s.table_bytes += limits.min * 8
+    if s.free_tables.try_pop() is .Some(i) {
+        s.tables[i] = move t
+        return i
+    }
+    s.tables.push(move t)
+    (s.tables.len() - 1).to_u32()
+}
+priv fn Store.new_memory(mut s: Store, limits: Limits, owner: u32) -> u32 {
+    let d = MemoryData { data: Vec.zeroed_u8(limits.min * PAGE), limits, owner }
+    if s.free_memories.try_pop() is .Some(i) {
+        s.memories[i] = move d
+        return i
+    }
+    s.memories.push(move d)
+    (s.memories.len() - 1).to_u32()
+}
+
+/// An instance of nothing but a memory.
+pub fn Store.memory_alone(mut s: Store, limits: Limits) -> u32 {
+    let i = s.new_instance()
+    s.instances[i].memory = s.new_memory(limits, i)
+    s.instances[i].own_memory = true
+    i
+}
+pub fn Store.table_alone(mut s: Store, typ: u8, limits: Limits) -> u32 {
+    let i = s.new_instance()
+    let t = s.new_table(typ, limits)
+    s.instances[i].tables.push(t)
+    s.instances[i].own_tables.push(t)
+    i
+}
+pub fn Store.global_alone(mut s: Store, typ: u8) -> u32 {
+    let i = s.new_instance()
+    let words = width(typ)
+    s.instances[i].globals = s.new_globals(words)
+    s.instances[i].global_words = words
+    i
+}
+
+pub fn Store.close(mut s: Store, i: u32) {
+    if !s.instances[i].used { return }
+    let inst = std.mem.replace(mut s.instances[i], Instance {})
+    if inst.own_memory {
+        s.memories[inst.memory] = MemoryData {}
+        s.free_memories.push(inst.memory)
+    }
+    for t in inst.own_tables {
+        s.table_bytes -= s.tables[t].elems.len() * 8
+        s.tables[t] = TableData {}
+        s.free_tables.push(t)
+    }
+    s.free_global(inst.globals, inst.global_words)
+    if inst.module != NONE { s.drop_module(inst.module) }
+    s.free_instances.push(i)
+}
+
+/// Makes an instance of a module. `given` has what each import is, checked with `import_error`; memories must be here.
+/// Then the active segments are copied: a trap there leaves the instance, as other tables may have its functions already.
+pub fn Store.instantiate(mut s: Store, module: u32, given: [Given]) -> (u32, u8) {
+    let i = s.new_instance()
+    s.modules[module].users += 1
+    s.instances[i].module = module
+    let own_globals = s.new_globals(s.modules[module].m.global_words)
+    s.instances[i].globals = own_globals
+    s.instances[i].global_words = s.modules[module].m.global_words
+    let first = s.instances[i].first
+    let globals: u64 = 0
+    for g in given {
+        match g {
+            .Host => {
+                let f = s.instances[i].imported.len()
+                s.instances[i].imported.push(first | f)
+            }
+            .Function(f) => s.instances[i].imported.push(f)
+            .Table(t) => s.instances[i].tables.push(t)
+            .Memory(d) => s.instances[i].memory = d
+            .Global(at) => {
+                s.globals[own_globals + s.modules[module].m.places[globals]] = at.to_u64()
+                globals += 1
+            }
+            .Value(lo, hi) => {
+                let at = own_globals + s.modules[module].m.places[globals]
+                s.globals[at] = lo
+                if s.modules[module].m.globals[globals].typ == V128 { s.globals[at + 1] = hi }
+                globals += 1
+            }
+        }
+    }
+    for k in s.instances[i].tables.len()..s.modules[module].m.tables.len() {
+        let e = s.modules[module].m.tables[k]
+        let t = s.new_table(e.typ, e.limits)
+        s.instances[i].tables.push(t)
+        s.instances[i].own_tables.push(t)
+    }
+    if s.instances[i].memory == NONE && !s.modules[module].m.memories.is_empty() {
+        s.instances[i].memory = s.new_memory(s.modules[module].m.memories[0].limits, i)
+        s.instances[i].own_memory = true
+    }
+    for k in 0..s.modules[module].m.inits.len() {
+        let g = s.modules[module].m.imported_globals.to_u64() + k
+        let (lo, hi) = s.constant(i, s.modules[module].m.inits[k])
+        let at = own_globals + s.modules[module].m.places[g]
+        s.globals[at] = lo
+        if s.modules[module].m.globals[g].typ == V128 { s.globals[at + 1] = hi }
+    }
+    (i, s.fill_segments(i, module))
+}
+priv fn Store.fill_segments(mut s: Store, i: u32, module: u32) -> u8 {
+    for k in 0..s.modules[module].m.elements.len() {
+        let e = s.modules[module].m.elements[k]
+        let mode = e.mode
+        let n = e.items.len()
+        s.instances[i].dropped_elements.push(mode != PASSIVE)
+        if mode != ACTIVE { continue }
+        let at = s.constant(i, s.modules[module].m.elements[k].offset).0 & 0xffff_ffff
+        let t = s.instances[i].tables[s.modules[module].m.elements[k].table]
+        if at + n > s.tables[t].elems.len() { return TRAP_TABLE }
+        for x in 0..n { s.tables[t].elems[at + x] = s.element(i, s.modules[module].m.elements[k].items[x]) }
+    }
+    for k in 0..s.modules[module].m.data.len() {
+        let mode = s.modules[module].m.data[k].mode
+        s.instances[i].dropped_data.push(mode != PASSIVE)
+        if mode != ACTIVE { continue }
+        let at = s.constant(i, s.modules[module].m.data[k].offset).0 & 0xffff_ffff
+        let n = s.modules[module].m.data[k].bytes.len()
+        let d = s.instances[i].memory
+        if at + n > s.memories[d].data.len() { return TRAP_MEMORY }
+        s.memories[d].data.copy_from_slice(at, s.modules[module].m.data[k].bytes, 0, n)
+    }
+    0
+}
+priv fn Store.element(s: Store, i: u32, x: u64) -> u64 {
+    if x == ITEM_NULL { return 0 }
+    if x & ITEM_GLOBAL != 0 { return s.globals[s.instances[i].globals + s.modules[s.instances[i].module].m.places[x & 0xffff_ffff]] }
+    s.reference(i, x.to_u32())
+}
+/// The reference to an instance's function.
+pub fn Store.reference(s: Store, i: u32, f: u32) -> u64 {
+    if f.to_u64() < s.instances[i].imported.len() { s.instances[i].imported[f] } else { s.instances[i].first | f.to_u64() }
+}
+/// The instance and the index of the function that a reference is to, or none if its instance is closed.
+pub fn Store.resolve(s: Store, r: u64) -> Option<(u32, u32)> {
+    let i = (r >> 24) & 0xff_ffff
+    if i >= s.instances.len() || !s.instances[i].used || (s.instances[i].first ^ r) >> 24 != 0 { return .None }
+    .Some((i.to_u32(), (r & 0xff_ffff).to_u32()))
+}
+/// Whether the function is the host's: the instance imports it.
+pub fn Store.is_host(s: Store, i: u32, f: u32) -> bool { f.to_u64() < s.instances[i].imported.len() }
+
+@overflow(wrap)
+priv fn Store.constant(s: Store, i: u32, ops: [ConstOp]) -> (u64, u64) {
+    let st: Vec<u64> = []
+    let hi: u64 = 0
+    for x in ops {
+        match x.op {
+            0x23 => {
+                let m = s.modules[s.instances[i].module].m
+                let at = s.instances[i].globals + m.places[x.lo]
+                st.push(s.globals[at])
+                if m.globals[x.lo].typ == V128 { hi = s.globals[at + 1] }
+            }
+            0xd0 => st.push(0)
+            0xd2 => st.push(s.reference(i, x.lo.to_u32()))
+            0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e => {
+                let b = st.try_pop() ?? 0
+                let a = st.try_pop() ?? 0
+                let r = match x.op {
+                    0x6a | 0x7c => a + b
+                    0x6b | 0x7d => a - b
+                    _ => a * b
+                }
+                st.push(if x.op < 0x70 { r & 0xffff_ffff } else { r })
+            }
+            _ => {
+                st.push(x.lo)
+                hi = x.hi
+            }
+        }
+    }
+    (st.try_pop() ?? 0, hi)
+}
+
+// ---- growing ----
+
+/// The most pages a memory may have.
+pub fn Store.most_pages(s: Store, d: u32) -> u64 {
+    let l = s.memories[d].limits
+    if l.has_max { l.max } else { MAX_PAGES }
+}
+/// Grows a memory that is here, unless that passes its maximum. Returns the pages it had.
+pub fn Store.grow_memory(mut s: Store, d: u32, pages: u64) -> Option<u64> {
+    let had = s.memories[d].data.len() / PAGE
+    if had + pages > s.most_pages(d) { return .None }
+    s.memories[d].data.resize_u8((had + pages) * PAGE, 0)
+    .Some(had)
+}
+pub fn Store.grow_table(mut s: Store, t: u32, n: u64, x: u64) -> Option<u64> {
+    let had = s.tables[t].elems.len()
+    let l = s.tables[t].limits
+    let most = if l.has_max { l.max } else { std.u32.MAX.to_u64() }
+    if had + n > most || n > s.table_room { return .None }
+    s.tables[t].elems.reserve(n)
+    for _ in 0..n { s.tables[t].elems.push(x) }
+    s.table_bytes += n * 8
+    if s.table_room != std.u64.MAX { s.table_room -= n }
+    .Some(had)
+}
+
+// ---- running ----
+
+/// Another instance's call, that waits for one to return.
+@derive(Copy)
+priv struct Waiting {
+    inst: u32
+    pc: u64
+    fp: u64
+}
+
+/// A call from outside.
+pub struct Task {
+    /// Its first slots have the arguments, later the results.
+    pub stack: Vec<u64> = []
+    /// The instance whose code runs.
+    pub inst: u32 = 0
+    place: Place = Place {}
+    waiting: Vec<Waiting> = []
+    /// The function is the host's: it is to be called, or was.
+    host: u8 = 0
+}
+
+/// Why `run` returned. All but `Done` and `Trap` go on with the next `run`.
+@derive(Copy)
+pub enum Event {
+    Done
+    Trap(u8)
+    /// A while has passed.
+    Tick
+    /// The host has to call function `func` that instance `inst` imports. The arguments are in the stack from `base`
+    /// on, and the results go there.
+    Host { inst: u32, func: u32, base: u64 }
+    /// The bytes of this memory have to be here.
+    Memory(u32)
+    /// `grow_memory` is asked for; slot `to` gets what it returns, or 0xffffffff.
+    Grow { memory: u32, pages: u64, to: u64 }
+}
+
+/// Prepares a call of the function that a reference is to, or none if its instance is closed.
+pub fn Store.begin(mut s: Store, r: u64) -> Option<Task> {
+    let .Some((inst, f)) = s.resolve(r) else { return .None }
+    let stack = if s.spare.try_pop() is .Some(x) { move x } else { Vec.filled<u64>(STACK_FIRST, 0) }
+    let m = s.modules[s.instances[inst].module].m
+    let typ = m.funcs[f]
+    let need = std.num.max(widths(m.types[typ].params), widths(m.types[typ].results)).to_u64() + 2
+    while stack.len() < need { stack.push(0) }
+    let t = Task { stack: move stack, inst }
+    if f < m.imported_funcs {
+        t.host = 1
+        t.place.b = f.to_u64()
+    } else {
+        t.place.pc = m.entries[f].to_u64()
+    }
+    s.stack_slots += t.stack.len()
+    t.place.fuel = FUEL
+    .Some(move t)
+}
+/// The call is over, one way or another.
+pub fn Store.finish(mut s: Store, mut t: Task) {
+    s.stack_slots -= t.stack.len()
+    let stack = std.mem.take(mut t.stack)
+    if stack.len() <= STACK_KEPT && s.spare.len() < 8 { s.spare.push(move stack) }
+}
+
+pub fn Store.run(mut s: Store, mut t: Task) -> Event {
+    if t.host != 0 {
+        if t.host == 2 { return .Done }
+        t.host = 2
+        return .Host { inst: t.inst, func: t.place.b.to_u32(), base: 0 }
+    }
+    if t.place.fuel == 0 { t.place.fuel = FUEL }
+    loop {
+        let i = t.inst
+        let d = s.instances[i].memory
+        if d != NONE && !s.memories[d].here { return .Memory(d) }
+        let why = s.go(mut t, d)
+        match why {
+            0 => {
+                let .Some(w) = t.waiting.try_pop() else { return .Done }
+                t.inst = w.inst
+                t.place.pc = w.pc
+                t.place.fp = w.fp
+            }
+            1 => return .Tick
+            2 => { if !s.more_stack(mut t) { return .Trap(TRAP_STACK) } }
+            3 | 4 => {
+                let r = if why == WHY_IMPORT { s.instances[i].imported[t.place.b] } else { t.place.b }
+                let .Some((to, f)) = s.resolve(r) else { return .Trap(TRAP_ELEMENT) }
+                if why == WHY_REF && !s.has_type(to, f, i, t.place.typ) { return .Trap(TRAP_SIGNATURE) }
+                if s.is_host(to, f) { return .Host { inst: to, func: f, base: t.place.a } }
+                t.waiting.push(Waiting { inst: i, pc: t.place.pc, fp: t.place.fp })
+                if t.waiting.len() > STACK_MOST / 16 { return .Trap(TRAP_STACK) }
+                t.inst = to
+                t.place.fp = t.place.a
+                t.place.link = 0
+                t.place.pc = s.modules[s.instances[to].module].m.entries[f].to_u64()
+            }
+            5 => return .Grow { memory: d, pages: t.place.b, to: t.place.a }
+            6 => {
+                let trap = s.slow(mut t, i, d)
+                if trap != 0 { return .Trap(trap) }
+            }
+            _ => return .Trap(why)
+        }
+    }
+}
+priv fn Store.go(mut s: Store, mut t: Task, d: u32) -> u8 {
+    let module = s.instances[t.inst].module
+    if d == NONE {
+        let none: Vec<u8> = []
+        return exec(s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack, mut none, mut s.globals, mut t.place)
+    }
+    exec(s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack, mut s.memories[d].data, mut s.globals, mut t.place)
+}
+priv fn Store.more_stack(mut s: Store, mut t: Task) -> bool {
+    let had = t.stack.len()
+    let want = std.num.max(had * 2, t.place.b + 1)
+    let room = STACK_MOST - std.num.min(STACK_MOST, s.stack_slots)
+    if want - had > room { want = had + room }
+    if want < t.place.b { return false }
+    t.stack.reserve(want - had)
+    for _ in had..want { t.stack.push(0) }
+    s.stack_slots += want - had
+    true
+}
+/// Whether function `f` of instance `to` has type `typ` of instance `from`.
+priv fn Store.has_type(s: Store, to: u32, f: u32, from: u32, typ: u32) -> bool {
+    let m = s.modules[s.instances[to].module].m
+    sig_equal(m.types[m.funcs[f]], s.modules[s.instances[from].module].m.types[typ])
+}
+
+/// OP_SLOW. Returns a trap or 0.
+priv fn Store.slow(mut s: Store, mut t: Task, i: u32, d: u32) -> u8 {
+    let module = s.instances[i].module
+    let w = s.modules[module].m.code[t.place.pc - 2]
+    let y = s.modules[module].m.code[t.place.pc - 1]
+    let x = w >> 48
+    let a = t.place.a
+    if a + 2 < t.stack.len() { t.place.fuel -= std.num.min(t.place.fuel, lo(t.stack[a + 2]).to_u64() >> 5) }
+    match ((w >> 32) & 0xffff).to_u32() {
+        SLOW_DATA_DROP => s.instances[i].dropped_data[y] = true
+        SLOW_ELEM_DROP => s.instances[i].dropped_elements[y] = true
+        SLOW_TABLE_SIZE => t.stack[a] = s.tables[s.instances[i].tables[x]].elems.len()
+        SLOW_TABLE_GROW => {
+            let n = lo(t.stack[a + 1]).to_u64()
+            t.stack[a] = s.grow_table(s.instances[i].tables[x], n, t.stack[a]) ?? 0xffff_ffff
+        }
+        SLOW_TABLE_FILL => {
+            let at = lo(t.stack[a]).to_u64()
+            let n = lo(t.stack[a + 2]).to_u64()
+            let table = s.instances[i].tables[x]
+            if at + n > s.tables[table].elems.len() { return TRAP_TABLE }
+            for k in at..at + n { s.tables[table].elems[k] = t.stack[a + 1] }
+        }
+        SLOW_TABLE_COPY => {
+            let to = lo(t.stack[a]).to_u64()
+            let from = lo(t.stack[a + 1]).to_u64()
+            let n = lo(t.stack[a + 2]).to_u64()
+            let p = s.instances[i].tables[x]
+            let q = s.instances[i].tables[y]
+            if to + n > s.tables[p].elems.len() || from + n > s.tables[q].elems.len() { return TRAP_TABLE }
+            if p == q {
+                s.tables[p].elems.copy_within(to, from, n)
+            } else {
+                for k in 0..n { s.tables[p].elems[to + k] = s.tables[q].elems[from + k] }
+            }
+        }
+        SLOW_TABLE_INIT => {
+            let to = lo(t.stack[a]).to_u64()
+            let from = lo(t.stack[a + 1]).to_u64()
+            let n = lo(t.stack[a + 2]).to_u64()
+            let p = s.instances[i].tables[x]
+            let have = if s.instances[i].dropped_elements[y] { 0 } else { s.modules[module].m.elements[y].items.len() }
+            if to + n > s.tables[p].elems.len() || from + n > have { return TRAP_TABLE }
+            for k in 0..n { s.tables[p].elems[to + k] = s.element(i, s.modules[module].m.elements[y].items[from + k]) }
+        }
+        _ => { // memory.init
+            let to = lo(t.stack[a]).to_u64()
+            let from = lo(t.stack[a + 1]).to_u64()
+            let n = lo(t.stack[a + 2]).to_u64()
+            let have = if s.instances[i].dropped_data[y] { 0 } else { s.modules[module].m.data[y].bytes.len() }
+            if to + n > s.memories[d].data.len() || from + n > have { return TRAP_MEMORY }
+            s.memories[d].data.copy_from_slice(to, s.modules[module].m.data[y].bytes, from, n)
+        }
+    }
+    0
+}
+
+// ---- stack traces ----
+
+/// The calls in progress, the last first: ".name(i32) i32" for each, 30 at most.
+pub fn Store.trace(s: Store, t: Task) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.host != 0 { return out }
+    let names: Map<u32, Map<u32, str>> = Map.new()
+    let inst = t.inst
+    let pc = t.place.pc
+    let fp = t.place.fp
+    let w = t.waiting.len()
+    // A call that found no room for its frame hasn't saved who called it.
+    let link: Option<u64> = if pc < s.modules[s.instances[inst].module].m.code.len() && byte_of(s.modules[s.instances[inst].module].m.code[pc]) == OP_ENTER { .Some(t.place.link) } else { .None }
+    while out.len() < 30 {
+        let module = s.instances[inst].module
+        let m = s.modules[module].m
+        let f = function_at(m, if link is .Some(_) { pc } else { pc - 1 })
+        if !names.contains(module) { names.insert(module, function_names(m)) }
+        let name = function_name(names, module, f) ?? export_name(m, f)
+        out.push(".$name${sig_text(m.types[m.funcs[f]])}")
+        let saved = link ?? t.stack[fp + widths(m.types[m.funcs[f]].params).to_u64()]
+        link = .None
+        pc = saved & 0xffff_ffff
+        fp = saved >> 32
+        if pc != 0 { continue }
+        if w == 0 { break }
+        w -= 1
+        inst = t.waiting[w].inst
+        pc = t.waiting[w].pc
+        fp = t.waiting[w].fp
+    }
+    out
+}
+priv fn function_name(names: Map<u32, Map<u32, str>>, module: u32, f: u32) -> Option<str> {
+    let .Some(all) = names.get_view(module) else { return .None }
+    all.lookup(f)
+}
+priv fn export_name(m: Module, f: u32) -> str {
+    for e in m.exports { if e.kind == FUNCTION && e.index == f { return e.name.clone() } }
+    "$$$f"
+}
+/// The function whose code has the word at `pc`.
+priv fn function_at(m: Module, pc: u64) -> u32 {
+    let low = m.imported_funcs.to_u64()
+    let high = m.entries.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if m.entries[mid].to_u64() <= pc { low = mid } else { high = mid }
+    }
+    low.to_u32()
+}
+priv fn sig_text(g: Sig) -> str {
+    let one = g.params.map(type_name)
+    let two = g.results.map(type_name)
+    let r = std.text.join(two, ",")
+    if two.is_empty() { "(${std.text.join(one, ",")})" } else if two.len() == 1 { "(${std.text.join(one, ",")}) $r" } else { "(${std.text.join(one, ",")}) ($r)" }
+}
+
+// ---- linking ----
+
+/// What is wrong with giving `g` for an import, or "". `typ` and `mutable` are those of a global that is given.
+pub fn Store.import_fault(s: Store, m: Module, im: Extern, g: Given, typ: u8, mutable: bool) -> str {
+    match g {
+        .Function(r) => {
+            let .Some((i, f)) = s.resolve(r) else { return "imported function does not match the expected type" }
+            let other = s.modules[s.instances[i].module].m
+            if sig_equal(other.types[other.funcs[f]], m.types[im.sig]) { "" } else { "imported function does not match the expected type" }
+        }
+        .Table(t) => {
+            if s.tables[t].typ != im.typ { return "imported table does not match the expected type" }
+            let n = s.tables[t].elems.len()
+            if n < im.limits.min { return "table import has $n elements, which is less than the required minimum ${im.limits.min}" }
+            maximum_fault("table", s.tables[t].limits, im.limits)
+        }
+        .Memory(d) => {
+            // The bytes of a memory in use may be with the host: its size is asked there. See `pages_fault`.
+            maximum_fault("memory", s.memories[d].limits, im.limits)
+        }
+        .Global(_) => global_fault(im, typ, mutable)
+        .Value(_, _) => global_fault(im, typ, mutable)
+        .Host => ""
+    }
+}
+priv fn global_fault(im: Extern, typ: u8, mutable: bool) -> str {
+    if im.mutable != mutable { return "imported global does not match the expected mutability" }
+    if im.typ != typ { "imported global does not match the expected type" } else { "" }
+}
+priv fn maximum_fault(kind: str, have: Limits, want: Limits) -> str {
+    if !want.has_max { return "" }
+    if !have.has_max { return "$kind import has no maximum limit, expected at most ${want.max}" }
+    if have.max > want.max { return "$kind import has a larger maximum size ${have.max} than the module's declared maximum ${want.max}" }
+    ""
+}
+pub fn pages_fault(have: u64, want: Limits) -> str {
+    if have < want.min { "memory import has $have pages which is smaller than the declared initial of ${want.min}" } else { "" }
+}

@@ -1,0 +1,8 @@
+/// Runs WebAssembly's own tests, which tests/spec.sh fetches.
+Package {
+    name: "spec"
+    version: "0.1.0"
+    entry: "spec.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "wasm", caps: [] }]
+}

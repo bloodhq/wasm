@@ -1,0 +1,392 @@
+namespace spec
+
+// Runs the commands that wast2json writes: one JSON file for each .wast file, next to the modules it names.
+
+struct Tally {
+    pass: u64 = 0
+    fail: u64 = 0
+    /// Modules in the text format, which this runtime doesn't read.
+    text: u64 = 0
+    /// Commands of version 1 that version 2 made wrong.
+    changed: u64 = 0
+}
+
+/// Version 2 allows several results and tables, types unreachable code more loosely, and keeps what the segments before
+/// a failing one wrote. These commands of version 1 say otherwise.
+const CHANGED: [str; 12] = [
+    "func:493", "func:497", "type:53", "type:57"
+    "imports:310", "imports:314", "imports:318"
+    "linking:236", "linking:248", "linking:342", "linking:354"
+    "unreached-invalid:539"
+]
+fn changed(place: str) -> bool {
+    for x in CHANGED { if x == place { return true } }
+    false
+}
+fn Tally.add(mut t: Tally, x: Tally) {
+    t.pass += x.pass
+    t.fail += x.fail
+    t.text += x.text
+    t.changed += x.changed
+}
+
+/// A file's state: the store, and the instances by name.
+struct Run {
+    s: wasm.Store = wasm.Store {}
+    names: Map<str, u32> = Map.new()
+    last: Option<u32> = .None
+    /// The stand-ins that every test may import.
+    globals: Vec<(str, wasm.Item)> = []
+    dir: str
+}
+
+const HOST: [(str, str); 7] = [("print", ""), ("print_i32", "i"), ("print_i64", "I"), ("print_f32", "f"), ("print_f64", "F"), ("print_i32_f32", "if"), ("print_f64_f64", "FF")]
+
+fn Run.new(dir: str) -> Run {
+    let r = Run { dir: dir.clone() }
+    let numbers: [(str, u8, u64); 4] = [("global_i32", wasm.I32, 666), ("global_i64", wasm.I64, 666), ("global_f32", wasm.F32, 0x4426_a666), ("global_f64", wasm.F64, 0x4084_d4cc_cccc_cccd)]
+    for (name, typ, bits) in numbers {
+        let i = r.s.global_alone(typ)
+        let place = r.s.instances[i].globals
+        r.s.globals[place] = bits
+        r.globals.push((name.clone(), wasm.Item.Global { place, typ, mutable: false }))
+    }
+    let t = r.s.table_alone(wasm.FUNCREF, wasm.Limits { min: 10, max: 20, has_max: true })
+    r.globals.push(("table", wasm.Item.Table(r.s.instances[t].tables[0])))
+    let m = r.s.memory_alone(wasm.Limits { min: 1, max: 2, has_max: true })
+    r.globals.push(("memory", wasm.Item.Memory(r.s.instances[m].memory)))
+    r
+}
+
+fn letter(t: u8) -> str {
+    match t {
+        wasm.I32 => "i"
+        wasm.I64 => "I"
+        wasm.F32 => "f"
+        wasm.F64 => "F"
+        _ => "?"
+    }
+}
+
+/// How a module ended up.
+enum Made {
+    Instance(u32)
+    /// It can't be decoded or validated.
+    Refused(str)
+    Unlinkable(str)
+    Trapped(str)
+}
+
+fn Run.import(mut r: Run, m: u32, i: u64) -> wasm.Given fails { wasm.Bad } {
+    let module = r.s.module(m).imports[i].module.clone()
+    let name = r.s.module(m).imports[i].name.clone()
+    let ext = r.s.module(m).imports[i].ext
+    if module == "spectest" {
+        for (n, sig) in HOST {
+            if n != name { continue }
+            if ext.kind != wasm.FUNCTION { fail wasm.Bad { msg: "$name is a function" } }
+            let want = std.text.join(r.s.module(m).types[ext.sig].params.map(letter), "")
+            if want != sig || !r.s.module(m).types[ext.sig].results.is_empty() { fail wasm.Bad { msg: "$name has another type" } }
+            return .Host
+        }
+        for (n, item) in r.globals {
+            if n == name { return r.s.give(m, i, item)? }
+        }
+    } else if r.names.lookup(module) is .Some(inst) {
+        if r.s.exported(inst, name) is .Some(item) { return r.s.give(m, i, item)? }
+    }
+    fail wasm.Bad { msg: "unknown import $module.$name" }
+}
+
+fn Run.make(mut r: Run, file: str) -> Made needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(std.path.join(r.dir, file))?
+    let m = match try wasm.compile(bytes, 10_000_000) {
+        .Ok(m) => r.s.add_module(move m)
+        .Err(e) => return .Refused(e.msg.clone())
+    }
+    let given: Vec<wasm.Given> = []
+    for i in 0..r.s.module(m).imports.len() {
+        match try r.import(m, i) {
+            .Ok(g) => given.push(g)
+            .Err(e) => return .Unlinkable(e.msg.clone())
+        }
+    }
+    let (inst, trap) = r.s.instantiate(m, given)
+    if trap != 0 { return .Trapped(wasm.trap_text(trap)) }
+    if r.s.module(m).start is .Some(f) {
+        match r.call(r.s.reference(inst, f), []) {
+            .Ok(_) => {}
+            .Err(why) => return .Trapped(why)
+        }
+    }
+    .Instance(inst)
+}
+
+/// Runs a function. The answer is its stack, whose first slots have the results.
+fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> {
+    let .Some(t) = r.s.begin(f) else { return .Err("the instance is closed") }
+    while t.stack.len() < args.len { t.stack.push(0) }
+    for i in 0..args.len { t.stack[i] = args[i] }
+    let ticks: u64 = 0
+    let out: Result<Vec<u64>, str> = loop {
+        match r.s.run(mut t) {
+            .Done => break .Ok(t.stack.clone())
+            .Trap(why) => break .Err(wasm.trap_text(why))
+            .Tick => {
+                ticks += 1
+                if ticks > 20_000 { break .Err("it takes too long") }
+            }
+            .Host { .. } => {}
+            .Memory(_) => break .Err("no memory")
+            .Grow { memory, pages, to } => t.stack[to] = r.s.grow_memory(memory, pages) ?? 0xffff_ffff
+        }
+    }
+    r.s.finish(mut t)
+    out
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// A constant's slots. A reference to the host's thing n is n + 1.
+fn slots(v: std.json.Value, mut out: Vec<u64>) {
+    let typ = text(v, "type")
+    let value = text(v, "value")
+    if typ == "externref" || typ == "funcref" {
+        out.push(if value == "null" { 0 } else { number(value) + 1 })
+        return
+    }
+    if typ != "v128" {
+        out.push(number(value))
+        return
+    }
+    let two: [u64; 2] = [0, 0]
+    let bits = lane_bits(text(v, "lane_type"))
+    let all = lanes(v)
+    for i in 0..all.len() { two[i * bits / 64] |= number(all[i]) << (i * bits % 64) }
+    out.push(two[0])
+    out.push(two[1])
+}
+fn lane_bits(t: str) -> u64 {
+    match t {
+        "i8" => 8
+        "i16" => 16
+        "i32" | "f32" => 32
+        _ => 64
+    }
+}
+fn lanes(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    if v.get_view("value") is .Some(list) {
+        while list.at_view(i) is .Some(x) {
+            out.push(x.as_str() ?? "")
+            i += 1
+        }
+    }
+    out
+}
+
+/// Whether `bits` are what the test wants of a number of 32 or 64 bits.
+fn fits(want: str, bits: u64, size: u64) -> bool {
+    let quiet: u64 = if size == 32 { 0x7fc0_0000 } else { 0x7ff8_0000_0000_0000 }
+    let sign: u64 = if size == 32 { 0x8000_0000 } else { 0x8000_0000_0000_0000 }
+    match want {
+        "nan:canonical" => bits & ~sign == quiet
+        "nan:arithmetic" => bits & quiet == quiet
+        _ => number(want) == bits
+    }
+}
+/// Compares a result that starts at slot `at`. `typ` is the type that the function declares.
+fn same(want: std.json.Value, typ: u8, got: [u64], at: u64) -> bool {
+    let low = got[at] & 0xffff_ffff
+    let value = text(want, "value")
+    match typ {
+        wasm.I32 | wasm.F32 => fits(value, low, 32)
+        wasm.I64 | wasm.F64 => fits(value, got[at], 64)
+        wasm.V128 => {
+            let kind = text(want, "lane_type")
+            let bits = lane_bits(kind)
+            let mask = std.u64.MAX >> (64 - bits)
+            let all = lanes(want)
+            for i in 0..all.len() {
+                let lane = (got[at + i * bits / 64] >> (i * bits % 64)) & mask
+                if !fits(all[i], lane, bits) { return false }
+            }
+            true
+        }
+        _ => {
+            // A test that says only "a reference" has no value.
+            if value == "null" { got[at] == 0 } else if value == "" { got[at] != 0 } else { got[at] == number(value) + 1 }
+        }
+    }
+}
+
+/// What an action gives: its slots with their types, or the trap.
+fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u8>), str> {
+    let name = text(a, "module")
+    let found = if name == "" { r.last } else { r.names.lookup(name) }
+    let .Some(inst) = found else { return .Err("no instance") }
+    let field = text(a, "field")
+    let .Some(item) = r.s.exported(inst, field) else { return .Err("no export $field") }
+    match item {
+        .Global { place, typ, .. } => {
+            let g: Vec<u64> = [r.s.globals[place]]
+            if typ == wasm.V128 { g.push(r.s.globals[place + 1]) }
+            .Ok((move g, [typ]))
+        }
+        .Function(f) => {
+            let args: Vec<u64> = []
+            let i: u64 = 0
+            if a.get_view("args") is .Some(list) {
+                while list.at_view(i) is .Some(x) {
+                    slots(x, mut args)
+                    i += 1
+                }
+            }
+            let types: Vec<u8> = []
+            if r.s.resolve(f) is .Some((to, k)) { types = r.s.module(r.s.instances[to].module).sig(k).results.clone() }
+            match r.call(f, args) {
+                .Ok(got) => .Ok((move got, move types))
+                .Err(why) => .Err(why.clone())
+            }
+        }
+        _ => .Err("$field can't be called")
+    }
+}
+
+/// Whether this runtime's text for a trap is the test's.
+fn same_trap(want: str, got: str) -> bool {
+    let ours = match got {
+        "divide by zero" => "integer divide by zero"
+        "integer overflow" => "integer overflow"
+        "memory access out of bounds" => "out of bounds memory access|data segment does not fit|out of bounds"
+        "float unrepresentable in integer range" => "invalid conversion to integer|integer overflow"
+        "null function or table index is out of bounds" => "undefined element|uninitialized element|uninitialized|undefined|out of bounds table access|elements segment does not fit|out of bounds"
+        "null function or function signature mismatch" => "indirect call type mismatch|indirect call"
+        "Maximum call stack size exceeded" => "call stack exhausted"
+        _ => got
+    }
+    // "uninitialized element 2" names the element.
+    for x in ours.split("|") { if want == x || want.starts_with("$x ") { return true } }
+    false
+}
+
+/// One command: "" when it passes, else what went wrong.
+fn Run.command(mut r: Run, c: std.json.Value) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = text(c, "type")
+    match kind {
+        "module" => {
+            r.last = .None
+            match r.make(text(c, "filename"))? {
+                .Instance(i) => {
+                    r.last = .Some(i)
+                    if text(c, "name") != "" { r.names.insert(text(c, "name"), i) }
+                    ""
+                }
+                .Refused(m) => "refused: $m"
+                .Unlinkable(m) => "unlinkable: $m"
+                .Trapped(m) => "trap: $m"
+            }
+        }
+        "register" => {
+            let name = text(c, "name")
+            let found = if name == "" { r.last } else { r.names.lookup(name) }
+            let .Some(i) = found else { return "no instance" }
+            r.names.insert(text(c, "as"), i)
+            ""
+        }
+        "action" | "assert_return" | "assert_trap" | "assert_exhaustion" => {
+            let .Some(a) = c.get_view("action") else { return "no action" }
+            let traps = kind == "assert_trap" || kind == "assert_exhaustion"
+            match r.act(a) {
+                .Err(why) => {
+                    if !traps { return "trap: $why" }
+                    if same_trap(text(c, "text"), why) { "" } else { "trap: $why, wanted: ${text(c, "text")}" }
+                }
+                .Ok((got, types)) => {
+                    if traps { return "no trap, wanted: ${text(c, "text")}" }
+                    if kind == "action" { return "" }
+                    let .Some(want) = c.get_view("expected") else { return "nothing expected" }
+                    let at: u64 = 0
+                    for i in 0..types.len() {
+                        let t = types[i]
+                        let .Some(w) = want.at_view(i) else { return "more results than expected" }
+                        if !same(w, t, got, at) { return "result $i is ${got[at]}, wanted ${w.encode()}" }
+                        at += if t == wasm.V128 { 2 } else { 1 }
+                    }
+                    if want.at_view(types.len()) is .Some(_) { "fewer results than expected" } else { "" }
+                }
+            }
+        }
+        "assert_invalid" | "assert_malformed" => match r.make(text(c, "filename"))? {
+            .Refused(_) => ""
+            _ => "accepted, wanted: ${text(c, "text")}"
+        }
+        "assert_unlinkable" => match r.make(text(c, "filename"))? {
+            .Unlinkable(_) => ""
+            .Trapped(m) => if same_trap(text(c, "text"), m) { "" } else { "trap: $m, wanted: ${text(c, "text")}" }
+            _ => "linked or refused, wanted: ${text(c, "text")}"
+        }
+        "assert_uninstantiable" => match r.make(text(c, "filename"))? {
+            .Trapped(m) => if same_trap(text(c, "text"), m) { "" } else { "trap: $m, wanted: ${text(c, "text")}" }
+            _ => "no trap, wanted: ${text(c, "text")}"
+        }
+        _ => "unknown command $kind"
+    }
+}
+
+fn run_file(dir: str, name: str, mut failures: Vec<str>) -> Tally needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let t = Tally {}
+    let json = std.json.decode_value_bytes(std.sys.Fs.read(std.path.join(dir, name))?, 64)?
+    let r = Run.new(dir)
+    let i: u64 = 0
+    let .Some(all) = json.get_view("commands") else { return t }
+    while all.at_view(i) is .Some(c) {
+        i += 1
+        if text(c, "module_type") == "text" {
+            t.text += 1
+            continue
+        }
+        let why = r.command(c)?
+        if why == "" {
+            t.pass += 1
+            continue
+        }
+        let line = if c.get_view("line") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+        let place = "${name.replace(".json", "")}:$line"
+        if dir.ends_with("/v1") && changed(place) {
+            t.changed += 1
+            continue
+        }
+        t.fail += 1
+        failures.push("$place ${text(c, "type")}: $why")
+    }
+    t
+}
+
+/// The folder of the converted tests, then a set and a part of a file's name if only those are wanted.
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let root = args[0]
+        let failed = false
+        for set in ["v1", "v2", "tail-call", "extended-const"] {
+            if args.len() > 1 && args[1] != set { continue }
+            let dir = std.path.join(root, set)
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".json") && (args.len() < 3 || e.name.contains(args[2])) { names.push(e.name.clone()) } }
+            names.sort()
+            let sum = Tally {}
+            let failures: Vec<str> = []
+            for n in names { sum.add(run_file(dir, n, mut failures)?) }
+            std.sys.Stdio.write_out("$set: ${names.len()} files, ${sum.pass} passed, ${sum.fail} failed, ${sum.text} skipped (text format), ${sum.changed} changed by version 2\n")?
+            for f in failures { std.sys.Stdio.write_out("  $f\n")? }
+            if sum.fail > 0 { failed = true }
+        }
+        if failed { 1 } else { 0 }
+    }
+}
