@@ -187,10 +187,22 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 }
                 fuel -= 1
             }
-            11 => {
+            11 => { // call, and the function's enter
                 link = pc | fp << 32
                 fp = a
                 pc = w >> 32
+                let e = code[pc]
+                if fp + (e >> 48) > slots || fuel == 0 {
+                    why = if fuel == 0 { WHY_TICK } else { WHY_STACK }
+                    p.b = fp + (e >> 48)
+                    break
+                }
+                pc += 1
+                let at = fp + ((e >> 16) & 0xffff)
+                regs[at] = link
+                let n = (e >> 32) & 0xffff
+                fuel -= std.num.min(fuel, 1 + (n >> 5))
+                for i in at + 1..at + 1 + n { regs[i] = 0 }
             }
             12 => {
                 p.a = a
@@ -364,22 +376,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 }
                 regs[a] = std.bytes.load_u64_le(mem, at)
             }
-            0x2a => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 4 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                regs[a] = std.bytes.load_u32_le(mem, at).to_u64()
-            }
-            0x2b => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 8 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                regs[a] = std.bytes.load_u64_le(mem, at)
-            }
             0x2c => {
                 let at = lo(regs[b]).to_u64() + c
                 if at + 1 > size {
@@ -420,14 +416,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 }
                 regs[a] = extend(mem[at].to_u64(), 8)
             }
-            0x31 => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 1 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                regs[a] = mem[at].to_u64()
-            }
             0x32 => {
                 let at = lo(regs[b]).to_u64() + c
                 if at + 2 > size {
@@ -436,14 +424,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 }
                 regs[a] = extend(std.bytes.load_u16_le(mem, at).to_u64(), 16)
             }
-            0x33 => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 2 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                regs[a] = std.bytes.load_u16_le(mem, at).to_u64()
-            }
             0x34 => {
                 let at = lo(regs[b]).to_u64() + c
                 if at + 4 > size {
@@ -451,14 +431,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                     break
                 }
                 regs[a] = extend(std.bytes.load_u32_le(mem, at).to_u64(), 32)
-            }
-            0x35 => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 4 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                regs[a] = std.bytes.load_u32_le(mem, at).to_u64()
             }
             0x36 => {
                 let at = lo(regs[b]).to_u64() + c
@@ -469,22 +441,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 std.bytes.store_u32_le_slice(mut mem, at, lo(regs[a]))
             }
             0x37 => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 8 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                std.bytes.store_u64_le_slice(mut mem, at, regs[a])
-            }
-            0x38 => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 4 > size {
-                    why = TRAP_MEMORY
-                    break
-                }
-                std.bytes.store_u32_le_slice(mut mem, at, lo(regs[a]))
-            }
-            0x39 => {
                 let at = lo(regs[b]).to_u64() + c
                 if at + 8 > size {
                     why = TRAP_MEMORY
@@ -508,29 +464,131 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 }
                 std.bytes.store_u16_le_slice(mut mem, at, short_of(regs[a]))
             }
+            0x2a => {
+                let at = lo(regs[b] + number(w)).to_u64() + ((w >> 8) & 0xff)
+                if at + 4 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                regs[a] = std.bytes.load_u32_le(mem, at).to_u64()
+            }
+            0x2b => {
+                let at = lo(regs[b] + number(w)).to_u64() + ((w >> 8) & 0xff)
+                if at + 8 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                regs[a] = std.bytes.load_u64_le(mem, at)
+            }
+            0x31 => {
+                let at = lo(regs[b] + number(w)).to_u64() + ((w >> 8) & 0xff)
+                if at + 1 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                regs[a] = mem[at].to_u64()
+            }
+            0x39 => {
+                let at = lo(regs[b] + number(w)).to_u64() + ((w >> 8) & 0xff)
+                if at + 4 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u32_le_slice(mut mem, at, lo(regs[a]))
+            }
             0x3c => {
-                let at = lo(regs[b]).to_u64() + c
+                let at = lo(regs[b] + number(w)).to_u64() + ((w >> 8) & 0xff)
+                if at + 8 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u64_le_slice(mut mem, at, regs[a])
+            }
+            0x3d => {
+                let at = lo(regs[b] + number(w)).to_u64() + ((w >> 8) & 0xff)
                 if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
                 mem[at] = byte_of(regs[a])
             }
-            0x3d => {
-                let at = lo(regs[b]).to_u64() + c
-                if at + 2 > size {
+            0x33 => {
+                let at = lo(regs[b] + regs[fp + c]).to_u64() + ((w >> 8) & 0xff)
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
-                std.bytes.store_u16_le_slice(mut mem, at, short_of(regs[a]))
+                regs[a] = std.bytes.load_u32_le(mem, at).to_u64()
+            }
+            0x35 => {
+                let at = lo(regs[b] + regs[fp + c]).to_u64() + ((w >> 8) & 0xff)
+                if at + 8 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                regs[a] = std.bytes.load_u64_le(mem, at)
+            }
+            0x38 => {
+                let at = lo(regs[b] + regs[fp + c]).to_u64() + ((w >> 8) & 0xff)
+                if at + 1 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                regs[a] = mem[at].to_u64()
             }
             0x3e => {
-                let at = lo(regs[b]).to_u64() + c
+                let at = lo(regs[b] + regs[fp + c]).to_u64() + ((w >> 8) & 0xff)
                 if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
                 std.bytes.store_u32_le_slice(mut mem, at, lo(regs[a]))
+            }
+            0x40 => {
+                let at = lo(regs[b] + regs[fp + c]).to_u64() + ((w >> 8) & 0xff)
+                if at + 8 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u64_le_slice(mut mem, at, regs[a])
+            }
+            0x41 => {
+                let at = lo(regs[b] + regs[fp + c]).to_u64() + ((w >> 8) & 0xff)
+                if at + 1 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                mem[at] = byte_of(regs[a])
+            }
+            0x42 => {
+                let at = lo(regs[b]).to_u64() + c
+                if at + 4 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u32_le_slice(mut mem, at, lo(number(w << 32)))
+            }
+            0x43 => {
+                let at = lo(regs[b]).to_u64() + c
+                if at + 8 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u64_le_slice(mut mem, at, number(w << 32))
+            }
+            0x44 => {
+                let at = lo(regs[b]).to_u64() + c
+                if at + 1 > size {
+                    why = TRAP_MEMORY
+                    break
+                }
+                mem[at] = byte_of(number(w << 32))
+            }
+            0x83 => regs[a] = lo(regs[b]).rotate_left(lo(c) & 31).to_u64()
+            0x84 => regs[a] = regs[b].rotate_left(c & 63)
+            0x85 => {
+                regs[a] = lo(regs[b] + code[pc]).to_u64()
+                pc += 1
             }
             0x45 => regs[a] = flag(lo(regs[b]) == 0)
             0x46 => regs[a] = flag(lo(regs[b]) == lo(regs[fp + c]))
@@ -662,9 +720,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 }
                 regs[a] = regs[b] % y
             }
-            0x83 => regs[a] = regs[b] & regs[fp + c]
-            0x84 => regs[a] = regs[b] | regs[fp + c]
-            0x85 => regs[a] = regs[b] ^ regs[fp + c]
             0x86 => regs[a] = regs[b] << (regs[fp + c] & 63)
             0x87 => regs[a] = ul(sl(regs[b]) >> (sl(regs[fp + c]) & 63))
             0x88 => regs[a] = regs[b] >> (regs[fp + c] & 63)
@@ -709,7 +764,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 if bits == 32 { regs[a] &= 0xffff_ffff }
             }
             0xac => regs[a] = extend(regs[b], 32)
-            0xad => regs[a] = regs[b]
             0xb2 => regs[a] = of_f32(si(regs[b]).to_f32())
             0xb3 => regs[a] = of_f32(lo(regs[b]).to_f32())
             0xb4 => regs[a] = of_f32(sl(regs[b]).to_f32())
@@ -720,10 +774,6 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             0xb9 => regs[a] = of_f64(sl(regs[b]).to_f64())
             0xba => regs[a] = of_f64(regs[b].to_f64())
             0xbb => regs[a] = of_f64(f32_of(regs[b]).to_f64())
-            0xbc => regs[a] = regs[b]
-            0xbd => regs[a] = regs[b]
-            0xbe => regs[a] = regs[b]
-            0xbf => regs[a] = regs[b]
             0xc0 => regs[a] = extend(regs[b], 8) & 0xffff_ffff
             0xc1 => regs[a] = extend(regs[b], 16) & 0xffff_ffff
             0xc2 => regs[a] = extend(regs[b], 8)

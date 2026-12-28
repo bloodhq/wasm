@@ -86,6 +86,8 @@ struct Translator {
     /// The last instruction, if it has a result: where it starts and ends.
     def: u64 = 0
     def_end: u64 = 0
+    /// The one before it, if that has a result too.
+    prior: u64 = NO_PATCH
     /// Branches come here, so instructions before it stay.
     label: u64 = 0
     /// The comparison that has a constant on the right, where that constant's instruction starts, and the constant.
@@ -95,6 +97,8 @@ struct Translator {
     /// Where the code since the last jump of `rest` starts, and the work since `go_on` was last asked.
     rested: u64 = 0
     work: u64 = 0
+    /// Jumps to a table of targets at the start of a loop, with a constant index: the jump, the table and the index.
+    known: Vec<(u64, u64, u64)> = []
 }
 
 const MAX_SLOTS: u32 = 65000
@@ -190,6 +194,12 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
         t.instruction(m, mut r, b)?
     }
     if r.at != r.end { fail bad("operators remaining after the end of the function") }
+    // The tables are complete now, so these jumps can go where the table would send them.
+    for (jump, table, i) in t.known {
+        let last = (t.code[table] >> 32) - 1
+        t.patch(jump << 1, t.code[table + 1 + std.num.min(i, last)].to_u32())
+    }
+    t.known.clear()
     t.code[enter] = word(OP_ENTER, t.saved, slot - t.saved - 1, t.most + 2)
 }
 
@@ -292,6 +302,7 @@ fn Translator.emit(mut t: Translator, w: u64) { if !t.dead { t.code.push(w) } }
 @inline(always)
 fn Translator.define(mut t: Translator, w: u64) {
     if t.dead { return }
+    t.prior = if t.def_end == t.code.len() { t.def } else { NO_PATCH }
     t.def = t.code.len()
     t.code.push(w)
     t.def_end = t.def + 1
@@ -306,6 +317,20 @@ fn Translator.more(mut t: Translator, w: u64) {
 @inline(always)
 fn Translator.just_defined(t: Translator, slot: u32) -> bool {
     !t.dead && t.def >= t.label && t.def_end == t.code.len() && ((t.code[t.def] >> 16) & 0xffff) == slot.to_u64()
+}
+
+/// Takes the last instruction back, which `just_defined` was asked about.
+fn Translator.undo(mut t: Translator) {
+    t.code.truncate(t.def)
+    if t.prior == NO_PATCH { return t.forget() }
+    t.def = t.prior
+    t.def_end = t.code.len()
+    t.prior = NO_PATCH
+}
+/// The last instruction isn't known, as code was taken back.
+fn Translator.forget(mut t: Translator) {
+    t.def_end = 0
+    t.prior = NO_PATCH
 }
 
 /// Puts the value of an entry in a slot.
@@ -325,6 +350,15 @@ fn Translator.use_of(mut t: Translator, e: Entry) -> u32 {
     if e.at == AT_LOCAL { return e.v.to_u32() }
     t.move_to(e, e.slot)
     e.slot
+}
+/// As `use_of`, for an instruction that reads only the lower 32 bits: it can do without an i32.wrap_i64.
+fn Translator.low_of(mut t: Translator, e: Entry) -> u32 {
+    if e.at == AT_SLOT && t.just_defined(e.slot) && (t.code[t.def] & 0xff) == 0xa7 {
+        let from = (t.code[t.def] >> 32) & 0xffff
+        t.undo()
+        return from.to_u32()
+    }
+    t.use_of(e)
 }
 /// Puts the values from entry `from` on in their slots.
 fn Translator.settle(mut t: Translator, from: u64) {
@@ -350,23 +384,27 @@ fn Translator.pop_args(mut t: Translator, types: [u8]) -> u32 fails { Bad } {
 
 /// The test of a popped condition. A comparison just before it becomes part of the branch.
 fn Translator.test_of(mut t: Translator, e: Entry) -> Test {
-    if e.at != AT_SLOT || !t.just_defined(e.slot) { return Test { a: t.use_of(e) } }
+    if e.at != AT_SLOT || !t.just_defined(e.slot) { return Test { a: t.low_of(e) } }
     let w = t.code[t.def]
     let op = (w & 0xff).to_u8()
     let a = ((w >> 32) & 0xffff).to_u32()
     let b = (w >> 48).to_u32()
     let wide = op >= 0x51 && op <= 0x5a
+    if op == 0xa7 { return Test { a: t.low_of(e) } }
     if op == 0x45 || op == 0x50 {
         t.code.truncate(t.def)
+        t.forget()
         return if op == 0x45 { Test { a, cc: 1 } } else { Test { base: OP_BR64_IMM, a } }
     }
     if !wide && !(op >= 0x46 && op <= 0x4f) { return Test { a: e.slot } }
     let cc = if wide { op - 0x51 } else { op - 0x46 }
     if t.compared == t.def && t.constant_at >= t.label {
         t.code.truncate(t.constant_at)
+        t.forget()
         return Test { base: if wide { OP_BR64_IMM } else { OP_BR32_IMM }, cc, a, imm: t.constant }
     }
     t.code.truncate(t.def)
+    t.forget()
     Test { base: if wide { OP_BR64 } else { OP_BR32 }, cc, a, b }
 }
 /// The comparison that is true when `cc` is false.
@@ -412,6 +450,16 @@ priv fn Translator.rest(mut t: Translator) {
 fn Translator.land(mut t: Translator, p: u64) {
     if p != NO_PATCH { t.patch(p, t.code.len().to_u32()) }
     t.label = t.code.len()
+}
+/// The next instruction is a jump to the block. If that is a loop that starts with a table of targets, and the last
+/// instruction set its index, the table's target is known. Go's compiler makes such loops.
+fn Translator.know(mut t: Translator, block: u64) {
+    if t.dead || t.blocks[block].kind != LOOP || t.def < t.label || t.def_end != t.code.len() { return }
+    let w = t.code[t.def]
+    let table = t.blocks[block].start.to_u64()
+    if (w & 0xff) != OP_CONST32.to_u64() || table >= t.def { return }
+    let x = t.code[table]
+    if (x & 0xff) == OP_BR_TABLE.to_u64() && ((x ^ w) >> 16) & 0xffff == 0 { t.known.push((t.code.len(), table, w >> 32)) }
 }
 /// Makes branch `p` go to the block.
 fn Translator.aim(mut t: Translator, p: u64, block: u64) {
@@ -919,25 +967,52 @@ priv fn Translator.numeric(mut t: Translator, op: u8) fails { Bad } {
     if !two { return t.unary(op, from, to)? }
     let y = t.pop(from)?
     let x = t.pop(from)?
+    // A constant on the right side is better.
+    let turned = if x.at == AT_CONST && y.at != AT_CONST { mirror(op) } else { 0 }
+    if turned == 0 { t.binary(op, from, to, x, y)? } else { t.binary(turned, from, to, y, x)? }
+}
+/// The operation that gives the same with its operands exchanged, 0 if there is none.
+priv fn mirror(op: u8) -> u8 {
+    match op {
+        0x46 | 0x47 | 0x51 | 0x52 | 0x6a | 0x6c | 0x71 | 0x72 | 0x73 | 0x7c | 0x7e | 0x83 | 0x84 | 0x85 => op
+        0x48 | 0x49 | 0x4c | 0x4d | 0x53 | 0x54 | 0x57 | 0x58 => op + 2
+        0x4a | 0x4b | 0x4e | 0x4f | 0x55 | 0x56 | 0x59 | 0x5a => op - 2
+        _ => 0
+    }
+}
+priv fn Translator.binary(mut t: Translator, op: u8, from: u8, to: u8, x: Entry, y: Entry) fails { Bad } {
     let compares = op >= 0x46 && op <= 0x5a
     if y.at == AT_CONST && (from == I32 || from == I64) {
         let n = signed_constant(from, y.v)
         // x - n is x + -n.
         if op == 0x6b || op == 0x7d {
             if n > -32768 && n <= 32768 {
-                let a = t.use_of(x)
+                let a = t.low_or(x, from)
                 let slot = t.push(to)?
                 return t.define(word(if op == 0x6b { OP_IMM32 } else { OP_IMM64 }, slot, a, half(-n)))
             }
         }
+        if (op >= 0x77 && op <= 0x78) || (op >= 0x89 && op <= 0x8a) {
+            let bits: i64 = if from == I32 { 32 } else { 64 }
+            let left = if op == 0x77 || op == 0x89 { n & (bits - 1) } else { (bits - (n & (bits - 1))) & (bits - 1) }
+            let a = t.low_or(x, from)
+            let slot = t.push(to)?
+            return t.define(word(if from == I32 { OP_ROTL32_N } else { OP_ROTL64_N }, slot, a, half(left)))
+        }
         let small = with_number(op)
         if small != 255 && n >= -32768 && n <= 32767 {
-            let a = t.use_of(x)
+            let a = t.low_or(x, from)
             let slot = t.push(to)?
             return t.define(word(small, slot, a, half(n)))
         }
+        if op == 0x6a || op == 0x6b {
+            let a = t.low_of(x)
+            let slot = t.push(to)?
+            t.define(word(OP_ADD32_WIDE, slot, a, 0))
+            return t.more(lower(if op == 0x6a { n } else { -n }).to_u64())
+        }
         if compares && n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() {
-            let a = t.use_of(x)
+            let a = t.low_or(x, from)
             let at = t.code.len()
             let c = t.use_of(y)
             let slot = t.push(to)?
@@ -948,12 +1023,15 @@ priv fn Translator.numeric(mut t: Translator, op: u8) fails { Bad } {
             return
         }
     }
-    let a = t.use_of(x)
-    let c = t.use_of(y)
+    // and, or and xor keep the upper half as it is, and are the same for both types.
+    let bits = op >= 0x71 && op <= 0x73
+    let c = if bits { t.use_of(y) } else { t.low_or(y, from) }
+    let a = if bits { t.use_of(x) } else { t.low_or(x, from) }
     let slot = t.push(to)?
     t.compared = 0
-    t.define(word(op, slot, a, c))
+    t.define(word(if op >= 0x83 && op <= 0x85 { op - 0x12 } else { op }, slot, a, c))
 }
+priv fn Translator.low_or(mut t: Translator, e: Entry, typ: u8) -> u32 { if typ == I32 { t.low_of(e) } else { t.use_of(e) } }
 priv fn Translator.unary(mut t: Translator, op: u8, from: u8, to: u8) fails { Bad } {
     // The same bits: only the entry's type changes.
     if (op >= 0xbc && op <= 0xbf) || op == 0xad {
@@ -973,7 +1051,7 @@ priv fn Translator.unary(mut t: Translator, op: u8, from: u8, to: u8) fails { Ba
             return
         }
     }
-    let a = t.use_of(e)
+    let a = t.low_or(e, from)
     let slot = t.push(to)?
     t.define(word(op, slot, a, 0))
 }
@@ -992,18 +1070,63 @@ priv fn access_type(op: u8) -> (u8, u32) {
         _ => (I64, 2)
     }
 }
+/// The operation among those that do the same with a slot, and 1, 2 or 3 if it is one of 32, 64 or 8 bits for which
+/// there are more instructions.
+priv fn plain(op: u8) -> (u8, u8) {
+    match op {
+        0x28 | 0x2a | 0x35 => (0x28, 1)
+        0x29 | 0x2b => (0x29, 2)
+        0x2d | 0x31 => (0x2d, 3)
+        0x2f | 0x33 => (0x2f, 0)
+        0x36 | 0x38 | 0x3e => (0x36, 1)
+        0x37 | 0x39 => (0x37, 2)
+        0x3a | 0x3c => (0x3a, 3)
+        0x3b | 0x3d => (0x3b, 0)
+        _ => (op, 0)
+    }
+}
+priv fn with_sum(store: bool, two: bool, kind: u8) -> u8 {
+    let at: [u8; 3] = if store { [OP_STORE32_AT, OP_STORE64_AT, OP_STORE8_AT] } else { [OP_LOAD32_AT, OP_LOAD64_AT, OP_LOAD8_AT] }
+    let sum: [u8; 3] = if store { [OP_STORE32_SUM, OP_STORE64_SUM, OP_STORE8_SUM] } else { [OP_LOAD32_SUM, OP_LOAD64_SUM, OP_LOAD8_SUM] }
+    if two { sum[kind - 1] } else { at[kind - 1] }
+}
 priv fn Translator.access(mut t: Translator, m: Module, op: u8, mut r: Reader, b: [u8]) fails { Bad } {
     let (typ, most) = access_type(op)
     let offset = t.offset(m, mut r, b, most)?
+    let far = offset > 0xffff
+    let (op, kind) = plain(op)
     let value: u32 = 0
     if op >= 0x36 {
         let v = t.pop(typ)?
-        value = t.use_of(v)
+        if v.at == AT_CONST && kind != 0 && !far {
+            let n = signed_constant(if typ == I32 || typ == F32 { I32 } else { I64 }, v.v)
+            if n >= -32768 && n <= 32767 {
+                let i = t.pop(I32)?
+                let at = t.low_of(i)
+                return t.emit(word(OP_STORE32_N + kind - 1, half(n), at, offset))
+            }
+        }
+        value = t.low_or(v, typ)
     }
     let i = t.pop(I32)?
-    let at = t.use_of(i)
+    let at = t.low_of(i)
     if op < 0x36 { value = t.push(typ)? }
-    let far = offset > 0xffff
+    if kind != 0 && offset <= 0xff && i.at == AT_SLOT && at == i.slot && t.just_defined(at) {
+        // The address is a sum that nothing else needs.
+        let sum = t.code[t.def]
+        let add = (sum & 0xff).to_u8()
+        let first: u8 = match add {
+            OP_IMM32 | OP_IMM64 => 1
+            0x6a | 0x7c => 2
+            _ => 0
+        }
+        if first != 0 {
+            t.undo()
+            let w = with_sum(op >= 0x36, first == 2, kind).to_u64() | offset.to_u64() << 8 | value.to_u64() << 16 | (sum >> 32) << 32
+            if op < 0x36 { t.define(w) } else { t.emit(w) }
+            return
+        }
+    }
     let w = if far { word(OP_FAR, value, at, op.to_u32()) } else { word(op, value, at, offset) }
     if op < 0x36 { t.define(w) } else { t.emit(w) }
     if far { if op < 0x36 { t.more(offset.to_u64()) } else { t.emit(offset.to_u64()) } }
@@ -1019,7 +1142,7 @@ priv fn Translator.select(mut t: Translator, typ: u8) fails { Bad } {
         if x.typ != y.typ && x.typ != ANY && y.typ != ANY { fail mismatch(x.typ, y.typ) }
         out = if x.typ == ANY { y.typ } else { x.typ }
     }
-    let cond = t.use_of(c)
+    let cond = t.low_of(c)
     let a = t.use_of(x)
     let other = t.use_of(y)
     let slot = t.push(out)?
@@ -1057,6 +1180,7 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
             let types = t.label_types(m, block)
             t.expect(types)?
             if !t.moves(block, types.len()) {
+                t.know(block)
                 let p = t.jump()
                 t.aim(p, block)
             } else {
