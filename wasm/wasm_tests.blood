@@ -228,6 +228,30 @@ test "wasm: table.size takes no time" {
     s.finish(mut t)
 }
 
+test "wasm: a loop around memory.grow has ticks" {
+    // (memory 1) (func (export "_start") (loop (drop (memory.grow (i32.const 0))) (br 0)))
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded("0061736d01000000010401600000030201000503010001070a01065f737461727400000a0e010c000340410040001a0c000b0b")?
+    let s = Store {}
+    let m = s.add_module(compile(b, 0)?)
+    let (inst, _) = s.instantiate(m, [])
+    let .Some(t) = s.begin(s.reference(inst, 0)) else { assert false }
+    let grown: u64 = 0
+    let ticks: u64 = 0
+    while ticks < 3 {
+        match s.run(mut t) {
+            .Tick => ticks += 1
+            .Grow { to, .. } => {
+                grown += 1
+                t.stack[to] = 1
+                assert grown <= 3 * (FUEL + 1)
+            }
+            _ => assert false
+        }
+    }
+    s.finish(mut t)
+}
+
 test "wasm: compiling stops when it is told to" {
     // A function of 10,000 nops, between a type and an export.
     let b: Vec<u8> = []

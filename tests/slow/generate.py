@@ -10,8 +10,9 @@ def leb(n):
         out += bytes([b | 128])
 def section(i, items): body = leb(len(items)) + b"".join(items); return bytes([i]) + leb(len(body)) + body
 def sized(b): return leb(len(b)) + b
-def module(types, bodies, start=None):
+def module(types, bodies, memory=False):
     m = b"\0asm\1\0\0\0" + section(1, types) + section(3, [b"\0"] * len(bodies))
+    if memory: m += section(5, [b"\0\1"])
     m += section(7, [sized(b"_start") + b"\0" + leb(len(bodies) - 1)])
     return m + section(10, [sized(b) for b in bodies])
 
@@ -31,6 +32,8 @@ modules = {
     "frames": module([NONE], [b"\x01" + leb(50_000) + b"\x7f\x0b", LOOP]),
     # A loop that calls a long function without a branch a million times.
     "straight": module([NONE], [b"\x01\x01\x7f" + b"\x20\0\x41\x07\x6c\x21\0" * 300_000 + b"\x0b", LOOP]),
+    # An endless loop around memory.grow, which the caller answers.
+    "grow": module([NONE], [b"\0\x03\x40\x41\0\x40\0\x1a\x0c\0\x0b\x0b"], memory=True),
     # Branches that each have 1,000 values.
     "results": module([NONE, b"\x60\0" + leb(1000) + b"\x7f" * 1000], [b"\0" + b"\x02\x01" + b"\x41\0" * 1000 + (b"\x41\0\x0d\0") * 200_000 + b"\x0b" + b"\x1a" * 1000 + b"\x0b"]),
 }

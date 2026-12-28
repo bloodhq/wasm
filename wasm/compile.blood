@@ -105,7 +105,7 @@ const MAX_SLOTS: u32 = 65000
 const MAX_LOCALS: u32 = 50000
 const MAX_LAZY: u64 = 32
 /// The most words of code without a look at the time.
-const STRETCH: u64 = 1024
+const STRETCH: u64 = 256
 /// The instructions to translate before `go_on` is asked again.
 const WORK: u64 = 4096
 

@@ -437,7 +437,6 @@ pub fn Store.run(mut s: Store, mut t: Task) -> Event {
         t.host = 2
         return .Host { inst: t.inst, func: t.place.b.to_u32(), base: 0 }
     }
-    if t.place.fuel == 0 { t.place.fuel = FUEL }
     loop {
         let i = t.inst
         let d = s.instances[i].memory
@@ -450,7 +449,11 @@ pub fn Store.run(mut s: Store, mut t: Task) -> Event {
                 t.place.pc = w.pc
                 t.place.fp = w.fp
             }
-            1 => return .Tick
+            1 => {
+                // Only here: a loop that asks the host for something each time around has its ticks too.
+                t.place.fuel = FUEL
+                return .Tick
+            }
             2 => { if !s.more_stack(mut t) { return .Trap(TRAP_STACK) } }
             3 | 4 => {
                 let r = if why == WHY_IMPORT { s.instances[i].imported[t.place.b] } else { t.place.b }
