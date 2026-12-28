@@ -43,8 +43,6 @@ struct Region {
     to: u64
     first: u64
     count: u64
-    /// Where the code is that writes them back and leaves, in words, or 0.
-    leave: u64 = 0
 }
 /// `reg` is 32 more for a floating-point register.
 @derive(Copy)

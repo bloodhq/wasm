@@ -27,15 +27,23 @@ pub fn supported() -> bool { std.os.target_os() == 1 }
 /// Makes machine code for the module, as long as `go_on` says so. None if that isn't possible: use the interpreter.
 pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
     if !supported() { return .None }
-    let .Some(x) = wasm.generate(m, go_on) else { return .None }
-    let size = (x.code.len() * 4 + 16383) & ~16383
-    // Memory to read, write and execute, private, of no file, MAP_JIT. A thread may either write to it or execute it.
-    let at = Machine.map(0, size, 7, 0x1802, -1, 0)
+    // Memory to read, write and execute, private, of no file, MAP_JIT. A thread may either write to it or execute it. This
+    // is room for the most code there may be, and takes no memory until it is written to.
+    let room = wasm.MOST_CODE * 4
+    let at = Machine.map(0, room, 7, 0x1802, -1, 0)
     if at == std.u64.MAX { return .None }
     Machine.protect(0)
-    let _ = Machine.copy(at, x.code.view_of(), x.code.len() * 4)
+    let made = wasm.generate(m, go_on) { to, words =>
+        let _ = Machine.copy(at + to * 4, words, words.len * 4)
+    }
     Machine.protect(1)
-    Machine.flush(at, x.code.len() * 4)
+    let .Some(x) = made else {
+        let _ = Machine.unmap(at, room)
+        return .None
+    }
+    let size = (x.size * 4 + 16383) & ~16383
+    if size < room { let _ = Machine.unmap(at + size, room - size) }
+    Machine.flush(at, x.size * 4)
     .Some(Code { at, size, entry: x.entry, places: std.mem.take(mut x.at), funcs: std.mem.take(mut x.funcs) })
 }
 /// The code may not run any more.

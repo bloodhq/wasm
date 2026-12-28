@@ -120,3 +120,11 @@ landing:
  ldr x9, [x1]
  ldr d0, [x1]
 9: br x16
+exit:
+ ldr w16, [x30, #4]
+ add x16, x16, x30
+ sub x17, x17, x16
+ add x17, x30, x17, lsr #1
+ ldrh w16, [x17, #2]
+ ldr w17, [x30]
+ add x16, x16, x17
