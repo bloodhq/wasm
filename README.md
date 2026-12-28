@@ -25,14 +25,14 @@ It runs programs compiled for WASI preview 1, such as those of `zig cc -target w
 | `--read-dir PATH[::NAME]` | a folder it may only read |
 | `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
 | `--max-memory MIB` | the most memory it may have (default 4096) |
-| `--timeout SECONDS` | how long it may run |
+| `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
 
 It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
 134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
 
 A path is opened one part at a time without following links, and links are followed by the runtime, so `..`, absolute paths
-and links can't leave a granted folder, even when another process swaps a folder for a link meanwhile. Sockets and
-`proc_raise` answer "not supported".
+and links can't leave a granted folder, even when another process swaps a folder for a link meanwhile. There are no
+sockets, and `proc_raise` and `fd_fdstat_set_rights` answer "not supported".
 
 ## The runtime as a package
 
@@ -79,6 +79,9 @@ fn add(file: [u8], a: u32, b: u32) -> Result<u32, str> fails { wasm.Bad } {
 
 A module's imports are given to `instantiate`, and a call of one stops `run` with `Event.Host`: the caller does what the
 function does, writes its result to the task's stack, and calls `run` again. [wasi/run.blood](wasi/run.blood) is a whole example.
+
+`wasm.compile_while` takes a function as its last argument and gives up when that returns false, for example when a time limit
+has passed. It is asked every few thousand instructions.
 
 ## WASI as a package
 
@@ -143,33 +146,42 @@ tests/wasi.sh
 The skipped ones test the text format, which the runtime doesn't read, except for 12 of version 1 that version 2 changed;
 `CHANGED` in [spec/main.blood](spec/main.blood) lists those.
 
-`tests/wasi.sh` needs zig, Go and wasmtime. It compares a C program, a Go program and `gofmt` with what they do elsewhere, and
-tries 163 ways out of the granted folders. No Rust program has been tested.
+`tests/wasi.sh` needs zig, Go, Rust with the target `wasm32-wasip1`, wat2wasm and wasmtime. It compares a C program, a Go program,
+a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out of the granted folders.
+
+`tests/wasi-suite.sh` fetches the [WASI test suite](https://github.com/WebAssembly/wasi-testsuite) at a fixed commit and runs its
+72 programs for preview 1. All pass, as they do in wasmtime with the same script.
+
+`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 1,500 generated
+modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
+modules are valid with `wasm-tools`.
+
+`tests/slow.sh` runs small modules that are made to take long, and checks that a time limit of 2 seconds stops them.
 
 ## Speed and memory
 
 Processor time and the most memory of a whole run, the least of 4 runs, on an Apple M1 Max with macOS 27.2 on 2026-12-28.
-Other programs kept the machine busy: the load average was 58 to 117 on 10 cores. wazero is 1.12.0; wasmtime is 52.0.1 with its cache
+Other programs kept the machine busy: the load average was 57 to 68 on 10 cores. wazero is 1.12.0; wasmtime is 52.0.1 with its cache
 off. "Native" is the same C compiled by clang.
 
 | Program | blood-wasm | wazero, interpreter | wazero, compiler | wasmtime | native |
 |---|---|---|---|---|---|
-| Recursive calls | 411 ms, 37 MB | 2601 ms, 90 MB | 70 ms, 55 MB | 70 ms, 20 MB | 33 ms, 2 MB |
-| Prime sieve | 544 ms, 37 MB | 2269 ms, 49 MB | 88 ms, 55 MB | 65 ms, 22 MB | 35 ms, 3 MB |
-| Matrix product, doubles | 449 ms, 37 MB | 2243 ms, 49 MB | 59 ms, 55 MB | 51 ms, 21 MB | 25 ms, 2 MB |
-| SHA-256 | 407 ms, 37 MB | 2054 ms, 49 MB | 49 ms, 55 MB | 48 ms, 20 MB | 20 ms, 2 MB |
-| SQLite: 10,000 inserts and a join | 858 ms, 42 MB | 3883 ms, 107 MB | 578 ms, 96 MB | 942 ms, 90 MB | 21 ms, 4 MB |
+| Recursive calls | 360 ms, 3 MB | 2261 ms, 90 MB | 64 ms, 55 MB | 62 ms, 20 MB | 31 ms, 2 MB |
+| Prime sieve | 376 ms, 4 MB | 2071 ms, 49 MB | 81 ms, 55 MB | 61 ms, 22 MB | 30 ms, 3 MB |
+| Matrix product, doubles | 273 ms, 3 MB | 1986 ms, 49 MB | 56 ms, 55 MB | 48 ms, 21 MB | 24 ms, 2 MB |
+| SHA-256 | 311 ms, 3 MB | 1845 ms, 49 MB | 40 ms, 56 MB | 49 ms, 21 MB | 18 ms, 2 MB |
+| SQLite: 10,000 inserts and a join | 678 ms, 8 MB | 2928 ms, 113 MB | 451 ms, 96 MB | 888 ms, 94 MB | 18 ms, 4 MB |
 
 Each figure includes loading the module. This is what loading takes alone:
 
 | Module | blood-wasm | wazero, interpreter | wazero, compiler | wasmtime |
 |---|---|---|---|---|
-| Empty | 4 ms, 2 MB | 5 ms, 6 MB | 6 ms, 7 MB | 10 ms, 11 MB |
-| The first four programs, 23 KB | 7 ms, 37 MB | 14 ms, 49 MB | 27 ms, 55 MB | 34 ms, 20 MB |
-| SQLite, 1 MB | 15 ms, 40 MB | 61 ms, 81 MB | 497 ms, 97 MB | 877 ms, 92 MB |
-| gofmt, 4.8 MB | 41 ms, 34 MB | 181 ms, 132 MB | 1523 ms, 93 MB | 2825 ms, 180 MB |
+| Empty | 3 ms, 2 MB | 5 ms, 6 MB | 4 ms, 7 MB | 8 ms, 11 MB |
+| The first four programs, 23 KB | 3 ms, 3 MB | 11 ms, 49 MB | 22 ms, 55 MB | 32 ms, 21 MB |
+| SQLite, 1 MB | 12 ms, 6 MB | 57 ms, 81 MB | 410 ms, 96 MB | 791 ms, 93 MB |
+| gofmt, 4.8 MB | 44 ms, 30 MB | 163 ms, 132 MB | 1251 ms, 93 MB | 2512 ms, 181 MB |
 
-After loading, the interpreter takes 4 to 6 times less processor time than wazero's interpreter, and 9 to 18 times more than wazero's
+After loading, the interpreter takes 4 to 7 times less processor time than wazero's interpreter, and 6 to 17 times more than wazero's
 compiler. `tests/speed/speed.py` repeats the measurement. It needs zig and wat2wasm, and `SQLITE` set to a folder with `sqlite3.c`.
 
 ## License
