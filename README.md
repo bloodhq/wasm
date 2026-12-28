@@ -37,7 +37,7 @@ and links can't leave a granted folder, even when another process swaps a folder
 ## The runtime as a package
 
 ```blood
-Dep { name: "wasm", caps: [], source: .Git { url: "<this repository>", rev: "<commit>", path: "wasm" } }
+Dep { name: "wasm", caps: [], source: .Git { url: "https://github.com/benallfree/blood-wasm.git", rev: "<commit>", path: "wasm" } }
 ```
 
 It needs no capabilities: it reads no files and has no clock. The caller gives it the module's bytes and answers its events.
@@ -75,7 +75,7 @@ function does, writes its result to the task's stack, and calls `run` again. [wa
 `wasi` runs a whole program, as the command does:
 
 ```blood
-Dep { name: "wasi", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true, source: .Git { url: "<this repository>", rev: "<commit>", path: "wasi" } }
+Dep { name: "wasi", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true, source: .Git { url: "https://github.com/benallfree/blood-wasm.git", rev: "<commit>", path: "wasi" } }
 ```
 
 ```blood
@@ -86,7 +86,7 @@ match wasi.run(std.sys.Fs.read("hello.wasm")?, wasi.Options { args: ["hello", "y
 ```
 
 `wasi.Options` also has the variables, the folders, and the limits for memory and time. The caller provides `std.sys.Host` and
-`std.os.Libc`, and its own package needs `ffi: Ffi {}`. When the repository's address is a `file://` one, set
+`std.os.Libc`, and its own package needs `ffi: Ffi {}`. For a local clone with a `file://` address, set
 `BLOOD_PKG_ALLOW_LOCAL=1`, as `wasi` depends on `wasm` from the same place.
 
 ## Tests
@@ -144,3 +144,7 @@ Each figure includes loading the module. This is what loading takes alone:
 
 After loading, the interpreter takes 4 to 6 times less processor time than wazero's interpreter, and 9 to 18 times more than wazero's
 compiler. `tests/speed/speed.py` repeats the measurement. It needs zig and wat2wasm, and `SQLITE` set to a folder with `sqlite3.c`.
+
+## License
+
+[MIT](LICENSE)
