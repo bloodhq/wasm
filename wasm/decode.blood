@@ -201,7 +201,10 @@ priv fn Module.declare(mut m: Module, f: u32) fails { Bad } {
 const MAX_FUNCTIONS: u64 = 1_000_000
 
 /// Decodes, validates and translates a module. `max_table` is how many elements its tables may start with, together.
-pub fn compile(b: [u8], max_table: u64) -> Module fails { Bad } {
+pub fn compile(b: [u8], max_table: u64) -> Module fails { Bad } { compile_while(b, max_table, { => true })? }
+
+/// As `compile`, but gives up when `go_on` returns false. It is asked every few thousand instructions.
+pub fn compile_while(b: [u8], max_table: u64, go_on: () -> bool from { go_on }) -> Module fails { Bad } {
     if b.len < 4 || std.bytes.load_u32_le(b, 0) != 0x6d73_6100 { fail bad("expected magic word 00 61 73 6d") }
     if b.len < 8 || std.bytes.load_u32_le(b, 4) != 1 { fail bad("expected version 01 00 00 00") }
     let m = Module {}
@@ -222,7 +225,7 @@ pub fn compile(b: [u8], max_table: u64) -> Module fails { Bad } {
         if place == 0 { fail Bad { msg: "unknown section $id" } }
         if place <= last { fail Bad { msg: "unexpected section $id" } }
         last = place
-        if id == 10 { bodies = m.read_code(mut s, b)? } else { m.section(id, mut s, b, max_table)? }
+        if id == 10 { bodies = m.read_code(mut s, b, go_on)? } else { m.section(id, mut s, b, max_table)? }
         if s.at != s.end { fail Bad { msg: "section $id: section is longer than its content" } }
     }
     if bodies.to_u64() != m.funcs.len() - m.imported_funcs.to_u64() { fail bad("function and code section have inconsistent lengths") }
@@ -283,6 +286,7 @@ priv fn Module.section(mut m: Module, id: u8, mut r: Reader, b: [u8], max_table:
         }
         let _ = i
     }
+    if id == 1 { m.find_same() }
     if id == 7 { m.check_exports()? }
 }
 
@@ -292,16 +296,24 @@ priv fn Module.read_type(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } {
     let params = r.value_types(b)?
     let results = r.value_types(b)?
     if params.len() > 1000 || results.len() > 1000 { fail bad("a function type has too many values") }
-    let t = Sig { params: move params, results: move results }
-    let same = m.types.len().to_u32()
-    for i in 0..m.types.len() {
-        if m.same[i].to_u64() == i && sig_equal(m.types[i], t) {
-            same = i.to_u32()
-            break
-        }
+    m.types.push(Sig { params: move params, results: move results })
+}
+/// Finds equal types by sorting them.
+priv fn Module.find_same(mut m: Module) {
+    let order: Vec<u32> = []
+    for i in 0..m.types.len() { order.push(i.to_u32()) }
+    order.sort_by { a, b => sig_order(m.types[a], m.types[b]).then(a.cmp(b)) }
+    m.same = Vec.filled<u32>(m.types.len(), 0)
+    let first: u32 = 0
+    for k in 0..order.len() {
+        if k == 0 || !sig_equal(m.types[first], m.types[order[k]]) { first = order[k] }
+        m.same[order[k]] = first
     }
-    m.same.push(same)
-    m.types.push(move t)
+}
+priv fn sig_order(a: Sig, b: Sig) -> Ordering { bytes_order(a.params, b.params).then(bytes_order(a.results, b.results)) }
+priv fn bytes_order(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len.cmp(b.len)
 }
 priv fn Module.add_func(mut m: Module, t: u32) fails { Bad } {
     if t.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $t" } }

@@ -136,9 +136,9 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                     p.b = fp + c
                     break
                 }
-                fuel -= 1
                 regs[a] = link
                 let n = (w >> 32) & 0xffff
+                fuel -= std.num.min(fuel, 1 + (n >> 5))
                 for i in a + 1..a + 1 + n { regs[i] = 0 }
             }
             2 => regs[a] = regs[b]

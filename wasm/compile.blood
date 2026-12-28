@@ -75,6 +75,8 @@ struct Translator {
     local_slots: Vec<u32> = []
     /// Entries that are still locals.
     lazy: Vec<u32> = []
+    /// All entries before this one are in their slots.
+    settled: u64 = 0
     saved: u32 = 0
     /// The next free slot, and the most there were.
     top: u32 = 0
@@ -90,14 +92,21 @@ struct Translator {
     compared: u64 = 0
     constant_at: u64 = 0
     constant: u32 = 0
+    /// Where the code since the last jump of `rest` starts, and the work since `go_on` was last asked.
+    rested: u64 = 0
+    work: u64 = 0
 }
 
 const MAX_SLOTS: u32 = 65000
 const MAX_LOCALS: u32 = 50000
 const MAX_LAZY: u64 = 32
+/// The most words of code without a look at the time.
+const STRETCH: u64 = 1024
+/// The instructions to translate before `go_on` is asked again.
+const WORK: u64 = 4096
 
-/// Reads the code section. Returns how many bodies it has.
-fn Module.read_code(mut m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } {
+/// Reads the code section, as long as `go_on` says so. Returns how many bodies it has.
+fn Module.read_code(mut m: Module, mut r: Reader, b: [u8], go_on: () -> bool from { go_on }) -> u32 fails { Bad } {
     let n = r.count(b)?
     let own = m.funcs.len() - m.imported_funcs.to_u64()
     if n.to_u64() != own { fail bad("function and code section have inconsistent lengths") }
@@ -110,7 +119,7 @@ fn Module.read_code(mut m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } 
         let size = r.u32(b)?.to_u64()
         let at = r.skip(size)?
         let s = Reader { at, end: at + size }
-        t.function(m, f, mut s, b) catch {
+        t.function(m, f, mut s, b, go_on) catch {
             Bad { msg } => fail Bad { msg: "Compiling function #$f failed: $msg @+${s.at}" }
         }
     }
@@ -131,8 +140,9 @@ fn Translator.patch(mut t: Translator, p: u64, target: u32) {
     t.code[at] = if p & 1 == 0 { (w & 0xffff_ffff) | target.to_u64() << 32 } else { (w >> 32 << 32) | target.to_u64() }
 }
 
-priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader, b: [u8]) fails { Bad } {
+priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader, b: [u8], go_on: () -> bool from { go_on }) fails { Bad } {
     t.stack.clear()
+    t.settled = 0
     t.blocks.clear()
     t.lazy.clear()
     t.local_types.clear()
@@ -167,8 +177,18 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
     let enter = t.code.len()
     t.code.push(0)
     t.label = t.code.len()
+    t.rested = t.label
+    t.work += t.local_types.len() >> 4
     t.blocks.push(Block { kind: BODY, typ: t.typ, slot, height: 0 })
-    while !t.blocks.is_empty() { t.instruction(m, mut r, b)? }
+    while !t.blocks.is_empty() {
+        t.work += 1
+        if t.work >= WORK {
+            t.work = 0
+            if !go_on() { fail bad("the time is up") }
+        }
+        if t.code.len() - t.rested > STRETCH { t.rest() }
+        t.instruction(m, mut r, b)?
+    }
     if r.at != r.end { fail bad("operators remaining after the end of the function") }
     t.code[enter] = word(OP_ENTER, t.saved, slot - t.saved - 1, t.most + 2)
 }
@@ -213,6 +233,8 @@ fn Translator.push_at(mut t: Translator, typ: u8, at: u8, v: u64) -> u32 fails {
         if t.top > MAX_SLOTS { fail bad("the function has too many values on its stack") }
         t.most = t.top
     }
+    let n = t.stack.len()
+    if t.settled >= n { t.settled = if at == AT_SLOT { n + 1 } else { n } }
     t.stack.push(Entry { at, typ, slot, v })
     slot
 }
@@ -306,7 +328,9 @@ fn Translator.use_of(mut t: Translator, e: Entry) -> u32 {
 }
 /// Puts the values from entry `from` on in their slots.
 fn Translator.settle(mut t: Translator, from: u64) {
-    for i in from..t.stack.len() {
+    let first = std.num.max(from, t.settled)
+    if from <= t.settled { t.settled = t.stack.len() }
+    for i in first..t.stack.len() {
         let e = t.stack[i]
         if e.at == AT_SLOT { continue }
         t.move_to(e, e.slot)
@@ -378,6 +402,12 @@ fn Translator.jump(mut t: Translator) -> u64 {
     t.code.push(word_n(OP_JUMP, 0, 0))
     (t.code.len() - 1) << 1
 }
+/// A jump to the next instruction. Jumps use up fuel, so long code without one can't run on after its time.
+priv fn Translator.rest(mut t: Translator) {
+    let p = t.jump()
+    t.land(p)
+    t.rested = t.code.len()
+}
 /// The next instruction is the target of branch `p`.
 fn Translator.land(mut t: Translator, p: u64) {
     if p != NO_PATCH { t.patch(p, t.code.len().to_u32()) }
@@ -434,6 +464,7 @@ priv fn Translator.give_back(mut t: Translator, n: u64) {
 
 /// Checks the last entries against the types, and gives those of unknown type theirs.
 fn Translator.expect(mut t: Translator, types: [u8]) fails { Bad } {
+    t.work += types.len >> 4
     let last = t.blocks.len() - 1
     let have = t.stack.len() - t.blocks[last].height.to_u64()
     if have < types.len && !t.blocks[last].open {

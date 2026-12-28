@@ -29,8 +29,15 @@ const ELEMENTS: u64 = 10_000_000
 /// Runs the program in `file`, a WebAssembly module with a function `_start`. Fails with `wasm.Bad` when it can't be
 /// started, and with `IoError` when a folder can't be opened.
 pub fn run(file: [u8], o: Options) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    let until = if o.time is .Some(t) { std.sys.Clock.now().saturating_add(t) } else { std.u64.MAX }
     let s = wasm.Store { table_room: ELEMENTS }
-    let m = s.add_module(wasm.compile(file, ELEMENTS)?)
+    let compiled = wasm.compile_while(file, ELEMENTS) { => until == std.u64.MAX || std.sys.Clock.now() < until } catch {
+        wasm.Bad { msg } => {
+            if until != std.u64.MAX && std.sys.Clock.now() >= until { return .Trap { why: "the time is up", trace: [] } }
+            fail wasm.Bad { msg }
+        }
+    }
+    let m = s.add_module(move compiled)
     let calls: Vec<u32> = []
     for im in s.module(m).imports {
         let found: Option<u32> = if im.module == MODULE && im.ext.kind == wasm.FUNCTION { function(im.name, s.module(m).types[im.ext.sig]) } else { .None }
@@ -47,7 +54,7 @@ pub fn run(file: [u8], o: Options) -> End needs { std.os.Libc, std.sys.Stdio, st
 
     let sys = System.new(o.args, o.env, o.folders)?
     defer sys.close()
-    if o.time is .Some(t) { sys.until = std.sys.Clock.now().saturating_add(t) }
+    sys.until = until
     if s.module(m).start is .Some(f) {
         let end = drive(mut s, mut sys, calls, s.reference(inst, f), o.memory)
         if !(end is .Exit(0)) || sys.status is .Some(_) { return end }
