@@ -126,6 +126,8 @@ priv const MOST_FUNCTION: u64 = 200_000
 
 const NO_SLOT: u32 = 0xffff_ffff
 priv const NO_PIN: u32 = 255
+/// Instead of a pc: all slots count as live.
+priv const ALL: u64 = 0xffff_ffff_ffff
 
 struct Gen {
     /// The code since the last function was handed over. All places in the code, in words, count from before it: `base`.
@@ -140,6 +142,10 @@ struct Gen {
     floats: Vec<Held> = []
     /// What the frame needs at the exits. The registers of floats have 32 more.
     owing: Vec<Held> = []
+    /// Branches forward whose target has other values in registers: they go to code that puts these right, `owes` words of
+    /// `ways` from `first` on, and then to `pc`.
+    edges: Vec<Fix> = []
+    ways: Vec<u32> = []
     live: Live = Live {}
     /// Registers of the instruction in progress, and those to take next.
     busy: u32 = 0
@@ -374,13 +380,13 @@ priv fn Gen.pin(g: Gen, slot: u32) -> u32 {
 priv fn Gen.saw(mut g: Gen, slot: u32, write: bool, kind: u8) {
     if g.scan { g.uses.push(Use { pc: lo(g.pc), slot, write, kind: if g.either { AS_EITHER } else { kind } }) }
 }
-/// Writes the pins back to the frame, those that the region changes. Leaves the flags and x16 alone.
-priv fn Gen.write_back(mut g: Gen, zone: u32) {
+/// Writes the pins back to the frame, those that the region changes and that are live at pc. Leaves the flags and x16 alone.
+priv fn Gen.write_back(mut g: Gen, zone: u32, pc: u64) {
     if zone == 0 { return }
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
-        if !p.written { continue }
+        if !p.written || !g.live.at(pc, p.slot) { continue }
         if p.reg >= 32 { g.load_slot(0xfd00_0000, 8, p.reg - 32, p.slot) } else { g.write(p.reg, p.slot) }
     }
 }
@@ -578,49 +584,109 @@ priv const DOWN_MASK: u32 = 0xffc0_03ff
 priv fn Gen.fix(mut g: Gen, how: u8, pc: u64, w: u32) {
     let r = g.region_at(pc)
     let into = r != 0 && r != g.zone && g.regions[r - 1].from == pc
-    g.remember(pc)
     g.fixes.push(Fix { at: g.here(), pc, how: if into { how + INTO } else { how } })
     g.put(w)
 }
-/// What the registers have now is what they have after a jump forward to pc, if that is so for the others there too. What
-/// is still owed isn't live there: `flush` came before.
-priv fn Gen.remember(mut g: Gen, pc: u64) {
-    if pc <= g.pc { return }
+/// Before a jump to pc, or before going on to it: what isn't in the registers there has to be in the frame. The first to
+/// get to a place that has only jumps forward decides which registers have what the frame doesn't have; the others have to
+/// do the same. Changes registers, but not what `held` and `floats` say, and no flags.
+priv fn Gen.conform(mut g: Gen, pc: u64) {
+    if pc <= g.pc || g.labels[pc - g.start] == BACK || g.starts_region(pc) {
+        for h in g.held { if h.owed && g.live.at(pc, h.slot) { g.write(h.reg, h.slot) } }
+        for h in g.floats { if h.owed && g.live.at(pc, h.slot) { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) } }
+        return
+    }
     let k = g.waiting[pc - g.start]
     if k == 0 {
+        // One slot for each register, as others may have to load it. What is owed comes first.
         let first = g.kept.len()
-        for h in g.held { if !h.owed { g.kept.push(h) } }
+        for owed in [true, false] {
+            for h in g.held {
+                if h.owed != owed || !g.live.at(pc, h.slot) { continue }
+                if !in_use(g.kept, first, h.reg) { g.kept.push(h) } else if owed { g.write(h.reg, h.slot) }
+            }
+        }
         let middle = g.kept.len()
-        for h in g.floats { if !h.owed { g.kept.push(h) } }
+        for owed in [true, false] {
+            for h in g.floats {
+                if h.owed != owed || !g.live.at(pc, h.slot) { continue }
+                if !in_use(g.kept, middle, h.reg) { g.kept.push(h) } else if owed { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) }
+            }
+        }
         g.states.push(State { first, ints: middle - first, middle, floats: g.kept.len() - middle })
         g.waiting[pc - g.start] = lo(g.states.len())
         return
     }
     let t = g.states[k.to_u64() - 1]
+    // First all that goes to the frame, then what comes from it: a register may have another slot now.
+    for h in g.held { if h.owed && g.live.at(pc, h.slot) && !takes(mut g.kept, t.first, t.ints, h) { g.write(h.reg, h.slot) } }
+    for h in g.floats {
+        if h.owed && g.live.at(pc, h.slot) && !takes(mut g.kept, t.middle, t.floats, h) { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) }
+    }
     t.ints = common(mut g.kept, t.first, t.ints, g.held)
     t.floats = common(mut g.kept, t.middle, t.floats, g.floats)
     g.states[k.to_u64() - 1] = t
+    for i in t.first..t.first + t.ints {
+        let h = g.kept[i]
+        if h.owed && !has(g.held, h) {
+            g.read(h.reg, h.slot)
+            g.kept[i].kind = FULL
+        }
+    }
+    for i in t.middle..t.middle + t.floats {
+        let h = g.kept[i]
+        if h.owed && !has(g.floats, h) { g.load_slot(0xfd40_0000, 8, h.reg, h.slot) }
+    }
 }
-/// Leaves those of the `n` from `first` on that `other` has in the same registers. Returns how many.
+priv fn Gen.starts_region(g: Gen, pc: u64) -> bool {
+    let r = g.region_at(pc)
+    r != 0 && g.regions[r - 1].from == pc
+}
+priv fn in_use(kept: [Held], first: u64, r: u32) -> bool {
+    for i in first..kept.len() { if kept[i].reg == r { return true } }
+    false
+}
+/// Whether the register has the whole value of the slot.
+priv fn has(list: [Held], h: Held) -> bool {
+    for o in list { if o.slot == h.slot && o.reg == h.reg { return o.kind != LOW } }
+    false
+}
+/// Whether the state, `n` of `kept` from `first` on, has the value that is owed in the same register. Then it is owed there.
+priv fn takes(mut kept: Vec<Held>, first: u64, n: u64, h: Held) -> bool {
+    for i in first..first + n {
+        if kept[i].slot == h.slot && kept[i].reg == h.reg && kept[i].kind != LOW {
+            kept[i].owed = true
+            return true
+        }
+    }
+    false
+}
+/// Leaves those of the `n` from `first` on that `other` has in the same registers, and those that are owed. Returns how many.
 priv fn common(mut kept: Vec<Held>, first: u64, n: u64, other: [Held]) -> u64 {
     let left: u64 = 0
     for i in first..first + n {
         let h = kept[i]
+        let stays = h.owed
         for o in other {
-            if o.slot != h.slot || o.reg != h.reg || o.owed { continue }
+            if o.slot != h.slot || o.reg != h.reg { continue }
             // The upper half may be different in the frame if one has only the lower half.
-            if (h.kind == LOW && o.kind == FULL) || (h.kind == FULL && o.kind == LOW) { continue }
-            kept[first + left] = Held { slot: h.slot, reg: h.reg, kind: if h.kind == o.kind { h.kind } else if h.kind == LOW || o.kind == LOW { LOW } else { FULL } }
-            left += 1
+            if (h.kind == LOW && o.kind == FULL) || (h.kind == FULL && o.kind == LOW) { break }
+            // What is owed and has only its lower half here gets loaded.
+            h.kind = if h.kind == o.kind { h.kind } else if h.owed { FULL } else if h.kind == LOW || o.kind == LOW { LOW } else { FULL }
+            stays = true
             break
+        }
+        if stays {
+            kept[first + left] = h
+            left += 1
         }
     }
     left
 }
 /// Where jumps forward and maybe the instruction before (`falls`) come together at pc.
 priv fn Gen.meet(mut g: Gen, pc: u64, falls: bool) {
-    // The state gets this one's too, as if it jumped there. g.pc is still the last instruction's.
-    if falls { g.remember(pc) }
+    // The code before does the same as if it jumped there. g.pc is still the last instruction's.
+    if falls { g.conform(pc) }
     g.forget()
     let k = g.waiting[pc - g.start]
     if k == 0 { return }
@@ -630,7 +696,7 @@ priv fn Gen.meet(mut g: Gen, pc: u64, falls: bool) {
 }
 /// Before a call and an instruction for the interpreter: the frame gets the pins, and control comes back from outside.
 priv fn Gen.away(mut g: Gen) {
-    g.write_back(g.zone)
+    g.write_back(g.zone, g.pc)
     g.saw(NO_SLOT, false, AS_EITHER)
     g.outside = true
 }
@@ -670,7 +736,7 @@ priv fn Gen.place_exits(mut g: Gen) {
             g.arrive(i)
             to = i + 1
             if e.how == 1 { for r in 0..lo(ARGUMENTS) { if e.owes >> r & 1 != 0 { g.write(ARGUMENT + r, r) } } } else { g.owed_to(e) }
-            g.write_back(e.zone)
+            g.write_back(e.zone, e.pc)
             g.constant(16, e.pc)
             g.put(0x1400_0000 | far_by(g.here(), if e.how == 1 { g.leave_start } else { g.leave }))
             i = to
@@ -682,7 +748,7 @@ priv fn Gen.place_exits(mut g: Gen) {
             to += 1
         }
         let common = g.here()
-        g.write_back(e.zone)
+        g.write_back(e.zone, ALL)
         g.r3(0xaa00_0000, 17, 31, 30)
         g.put(0x9400_0000 | far_by(g.here(), g.exit))
         let words = (pcs.len() + 1) / 2
@@ -711,6 +777,24 @@ priv fn Gen.place_exits(mut g: Gen) {
     }
     g.exits.clear()
     g.owing.clear()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let here = g.here()
+        for k in e.first..e.first + e.owes { g.put(g.ways[k]) }
+        if e.how == ADDRESS { g.code[e.at - g.base] = lo(here * 4) } else { g.code[e.at - g.base] |= near_by(e.at, here) }
+        // These go forward, so never to the start of the region that they are in.
+        g.fixes.push(Fix { at: g.here(), pc: e.pc, how: if g.starts_region(e.pc) { FAR_JUMP + INTO } else { FAR_JUMP } })
+        g.put(0x1400_0000)
+    }
+    g.edges.clear()
+    g.ways.clear()
+}
+/// Takes back the code from `start` on, for an edge. False if there is none.
+priv fn Gen.aside(mut g: Gen, start: u64) -> bool {
+    let n = g.here() - start
+    for i in 0..n { g.ways.push(g.code[start - g.base + i]) }
+    g.code.truncate(start - g.base)
+    n != 0
 }
 /// Writes what the frame needs at the exit, one word for each.
 priv fn Gen.owed_to(mut g: Gen, e: Fix) {
@@ -729,29 +813,28 @@ priv fn Gen.arrive(mut g: Gen, k: u64) {
 /// Whether a branch to `to` costs fuel.
 priv fn Gen.costs(g: Gen, to: u64) -> bool { to <= g.pc || !g.small }
 
+/// The fuel comes first: an exit needs the registers as they are.
 priv fn Gen.jump(mut g: Gen, to: u64) {
-    g.flush(to)
-    if g.leaves(to) { g.write_back(g.zone) }
     if g.costs(to) {
         g.put(0xf100_04a5)
         g.leave_if(LT)
     }
+    if g.leaves(to) { g.write_back(g.zone, to) }
+    g.conform(to)
     g.fix(FAR_JUMP, to, 0x1400_0000)
 }
 /// A branch with `w`, whose opposite is `not`: both have their distance in bits 5 to 23.
 priv fn Gen.branch(mut g: Gen, w: u32, not: u32, to: u64) {
-    g.flush(to)
-    let costs = g.costs(to)
-    let leaves = g.leaves(to)
-    if !costs && g.near && !leaves { return g.fix(NEAR_JUMP, to, w) }
     let at = g.here()
-    g.put(not)
-    if leaves { g.write_back(g.zone) }
-    if costs {
-        g.put(0xf100_04a5)
-        g.leave_if(LT)
+    if !g.costs(to) && g.near && !g.leaves(to) {
+        let first = lo(g.ways.len())
+        g.conform(to)
+        if !g.aside(at) { return g.fix(NEAR_JUMP, to, w) }
+        g.edges.push(Fix { at, pc: to, how: NEAR_JUMP, first, owes: lo(g.ways.len()) - first })
+        return g.put(w)
     }
-    g.fix(FAR_JUMP, to, 0x1400_0000)
+    g.put(not)
+    g.jump(to)
     let end = g.here()
     g.code[at - g.base] |= near_by(at, end)
 }
@@ -1259,7 +1342,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             if n > 20_000 { return g.step() }
             let leaves = false
             for i in 0..n.to_u64() { if g.leaves(m.code[g.pc + 1 + i] & 0xffff_ffff) { leaves = true } }
-            if leaves { g.write_back(g.zone) }
+            if leaves { g.write_back(g.zone, g.pc) }
             let r = g.index(a)
             g.flush(g.pc)
             g.put(0xf100_04a5)
@@ -1271,7 +1354,16 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.r3(0xb860_7800, 16, 17, 16)
             g.r3(0x8b00_0000, 16, 16, 7)
             g.r2(0xd61f_0000, 0, 16)
-            for i in 0..n.to_u64() { g.fix(ADDRESS, m.code[g.pc + 1 + i] & 0xffff_ffff, 0) }
+            for i in 0..n.to_u64() {
+                let to = m.code[g.pc + 1 + i] & 0xffff_ffff
+                let at = g.here()
+                let first = lo(g.ways.len())
+                g.conform(to)
+                if g.aside(at) {
+                    g.edges.push(Fix { at, pc: to, how: ADDRESS, first, owes: lo(g.ways.len()) - first })
+                    g.put(0)
+                } else { g.fix(ADDRESS, to, 0) }
+            }
         }
         OP_CALL => {
             let f = function_at(m, n.to_u64())
@@ -1343,7 +1435,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         OP_RETN => {
             if c > 16 { return g.step() }
             g.flush(g.pc)
-            g.write_back(g.zone)
+            g.write_back(g.zone, g.pc)
             // x17 is the link until all are moved: far slots need x16.
             g.read(17, b)
             for k in 0..c {
@@ -1574,12 +1666,12 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         let w = m.code[pc]
         let label = g.labels[pc - g.start] != 0
         if g.zone != 0 && pc == g.regions[g.zone - 1].to {
-            if falls && !g.outside { g.write_back(g.zone) }
+            if falls && !g.outside { g.write_back(g.zone, pc) }
             g.zone = 0
             g.pinned = 0
             g.pinned_floats = 0
         }
-        if falls && !g.outside && (label || (r < g.regions.len() && g.regions[r].from == pc)) { g.flush(pc) }
+        if falls && (g.labels[pc - g.start] == BACK || (r < g.regions.len() && g.regions[r].from == pc)) { g.flush(pc) }
         // At a loop's start nothing is known of the registers but the pins. Elsewhere all the jumps came before.
         if g.labels[pc - g.start] == BACK { g.forget() } else if label { g.meet(pc, falls) }
         if r < g.regions.len() && g.regions[r].from == pc {
@@ -1614,7 +1706,10 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         // A jump to the next instruction may be left out.
         falls = !((op == OP_JUMP && w >> 32 != pc + 1) || op == OP_BR_TABLE || (op >= OP_TAIL_CALL && op <= OP_RETN))
         pc += length(w)
-        if !g.exits.is_empty() && g.here() - g.exits[0].at > EXITS {
+        let oldest = g.here()
+        if !g.exits.is_empty() { oldest = g.exits[0].at }
+        if !g.edges.is_empty() { oldest = std.num.min(oldest, g.edges[0].at) }
+        if g.here() - oldest > EXITS {
             let over = g.here()
             g.put(0x1400_0000)
             g.place_exits()
@@ -1694,6 +1789,8 @@ priv fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
     g.fixes.clear()
     g.exits.clear()
     g.owing.clear()
+    g.edges.clear()
+    g.ways.clear()
     for pc in g.start..end { g.at[pc] = 0 }
 }
 
