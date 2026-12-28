@@ -3,6 +3,7 @@
 
 It needs zig and wat2wasm. An engine that isn't installed is left out; wazero is also looked for in build/. SQLITE names a folder with
 sqlite3.c, without which SQLite isn't measured. Times are processor time, the least of ROUNDS runs (5), as the machine may be busy.
+speed.py [part of a row's name]: only those rows.
 """
 import os, resource, shutil, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__)); top = os.path.dirname(os.path.dirname(here)); out = top + "/build/speed"
@@ -29,7 +30,8 @@ gofmt = top + "/build/wasi/bin/gofmt.wasm" # tests/wasi.sh makes it
 
 wazero = shutil.which("wazero") or top + "/build/wazero"
 engines = {
-    "blood-wasm": [top + "/build/blood-wasm", "run"],
+    "blood-wasm, interpreter": [top + "/build/blood-wasm", "run"],
+    "blood-wasm, compiler": [top + "/build/blood-wasm", "run", "--compile"],
     "wazero, interpreter": [wazero, "run", "-interpreter"],
     "wazero, compiler": [wazero, "run"],
     "wasmtime": ["wasmtime", "run", "-C", "cache=n"],
@@ -39,6 +41,8 @@ jobs = [("calls", [wasm, "calls", "35"]), ("sieve", [wasm, "sieve", "10"]), ("ma
 if sqlite: jobs += [("sqlite", [lite, "sqlite", "10000"]), ("start: SQLite, 1 MB", [lite])]
 if os.path.exists(gofmt): jobs.append(("start: gofmt, 4.8 MB", [gofmt]))
 jobs.append(("start: an empty module", [empty]))
+
+if len(sys.argv) > 1: jobs = [j for j in jobs if sys.argv[1] in j[0]]
 
 def once(cmd):
     """Processor time in ms, the most memory in MB, and what it printed."""

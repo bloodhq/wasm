@@ -284,3 +284,29 @@ test "wasm: closed instances and what they leave" {
     let again = x.s.global_alone(I64)
     assert again == x.inst && x.s.resolve(r) is .None
 }
+
+test "arm64: numbers for and, or and xor" {
+    // Every run of ones, of every size, turned by every distance, has one code.
+    let size: u64 = 2
+    while size <= 64 {
+        for ones in 1..size {
+            for turn in 0..size {
+                let run = (1u64 << ones) - 1
+                let all = if size == 64 { std.u64.MAX } else { (1u64 << size) - 1 }
+                let e = if turn == 0 { run } else { ((run >> turn) | (run << (size - turn))) & all }
+                let v: u64 = 0
+                let at: u64 = 0
+                while at < 64 {
+                    v |= e << at
+                    at += size
+                }
+                let s = lo((~(size * 2 - 1) & 0x3f) | (ones - 1))
+                let want = (if size == 64 { 1 << 22 } else { 0 }) | lo(turn) << 16 | s << 10
+                assert (bit_mask(v, true) ?? 0) == want
+                if size < 64 { assert (bit_mask(v & 0xffff_ffff, false) ?? 0) == want }
+            }
+        }
+        size *= 2
+    }
+    for v in [0u64, std.u64.MAX, 5, 0x1234, 0xff00_00ff_0000_00ff] { assert bit_mask(v, true) is .None }
+}

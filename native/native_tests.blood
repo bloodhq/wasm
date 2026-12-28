@@ -1,0 +1,48 @@
+namespace native
+
+/// (func (export "f") (param i32) (result i32) puts 7 in each byte from 0 up to the parameter, and adds them up.
+const SUM: str = "0061736d0100000001060160017f017f030201000503010001070501016600000a2d012b01027f034020012000490440200141073a0000200220012d00006a2102200141016a21010c010b0b20020b"
+
+/// (func (export "f") (param i32) (result i32) (i32.div_u (i32.const 100) (local.get 0)))
+const DIVIDE: str = "0061736d0100000001060160017f017f03020100070501016600000a0a01080041e40020006e0b"
+
+fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8> needs { Machine } {
+    let .Some(.Function(f)) = s.exported(inst, "f") else { return .Err(0) }
+    let .Some(t) = s.begin(f) else { return .Err(1) }
+    t.stack[0] = x
+    let out: Result<u64, u8> = loop {
+        match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+            .Done => break .Ok(t.stack[0])
+            .Trap(why) => break .Err(why)
+            .Tick => {}
+            _ => break .Err(2)
+        }
+    }
+    s.finish(mut t)
+    out
+}
+
+test "native: two modules of a store, with traps" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let insts: Vec<u32> = []
+        for hex in [SUM, DIVIDE] {
+            let b: Vec<u8> = []
+            let _ = b.push_hex_decoded(hex)?
+            let m = wasm.compile(b, 0)?
+            let .Some(code) = compile(m) { => true } else { assert false }
+            let k = s.add_module(move m)
+            codes.set(k, move code)
+            insts.push(s.instantiate(k, []).0)
+        }
+        assert answer(mut s, codes, insts[0], 65536) is .Ok(x) && x == 65536 * 7
+        assert answer(mut s, codes, insts[0], 65537) is .Err(wasm.TRAP_MEMORY)
+        assert answer(mut s, codes, insts[1], 7) is .Ok(x) && x == 14
+        assert answer(mut s, codes, insts[1], 0) is .Err(wasm.TRAP_DIVIDE)
+        // A module without machine code is interpreted.
+        assert answer(mut s, Codes {}, insts[1], 7) is .Ok(x) && x == 14
+    } }
+}

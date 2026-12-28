@@ -2,7 +2,7 @@
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-The runtime is an interpreter. It runs WebAssembly 1 and 2 (including SIMD), tail calls and extended constant
+The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls and extended constant
 expressions. It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
@@ -26,6 +26,7 @@ It runs programs compiled for WASI preview 1, such as those of `zig cc -target w
 | `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
 | `--max-memory MIB` | the most memory it may have (default 4096) |
 | `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
+| `--compile` | make machine code of the program first, on arm64 Macs; elsewhere it is interpreted |
 
 It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
 134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
@@ -82,6 +83,30 @@ function does, writes its result to the task's stack, and calls `run` again. [wa
 
 `wasm.compile_while` takes a function as its last argument and gives up when that returns false, for example when a time limit
 has passed. It is asked every few thousand instructions.
+
+## Machine code
+
+The package `native` compiles a module to machine code for arm64 Macs. It works on the same stack as the interpreter, and leaves
+SIMD, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
+time limits are the same.
+
+```blood
+Dep { name: "native", caps: [], allow_ffi: true, source: .Git { url: "https://github.com/benallfree/blood-wasm.git", rev: "<commit>", path: "native" } }
+```
+
+```blood
+let codes = native.Codes {}
+if native.compile(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) }
+// Then, instead of s.run(mut t):
+s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) })
+```
+
+`native.compile` gives none where it can't work, and a module without machine code is interpreted. `codes.drop()` gives the memory
+back. The caller provides `native.Machine` inside `provide { std.Unsafe }`. An app that is signed with the hardened runtime needs the
+entitlement `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are
+part of what is generated, so a mistake in the compiler could let a module reach the host's memory.
+
+`wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
 
 ## WASI as a package
 
@@ -156,33 +181,36 @@ a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out o
 modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
 modules are valid with `wasm-tools`.
 
+With `COMPILE=1` before them, `tests/spec.sh`, `tests/wasi.sh`, `tests/wasi-suite.sh` and `tests/slow.sh` run everything as machine
+code, with the same results. `tests/fuzz.sh` always does both.
+
 `tests/slow.sh` runs small modules that are made to take long, and checks that a time limit of 2 seconds stops them.
 
 ## Speed and memory
 
 Processor time and the most memory of a whole run, the least of 4 runs, on an Apple M1 Max with macOS 27.2 on 2026-12-28.
-Other programs kept the machine busy: the load average was 57 to 68 on 10 cores. wazero is 1.12.0; wasmtime is 52.0.1 with its cache
+Other programs kept the machine busy: the load average was 57 to 107 on 10 cores. wazero is 1.12.0; wasmtime is 52.0.1 with its cache
 off. "Native" is the same C compiled by clang.
 
-| Program | blood-wasm | wazero, interpreter | wazero, compiler | wasmtime | native |
-|---|---|---|---|---|---|
-| Recursive calls | 360 ms, 3 MB | 2261 ms, 90 MB | 64 ms, 55 MB | 62 ms, 20 MB | 31 ms, 2 MB |
-| Prime sieve | 376 ms, 4 MB | 2071 ms, 49 MB | 81 ms, 55 MB | 61 ms, 22 MB | 30 ms, 3 MB |
-| Matrix product, doubles | 273 ms, 3 MB | 1986 ms, 49 MB | 56 ms, 55 MB | 48 ms, 21 MB | 24 ms, 2 MB |
-| SHA-256 | 311 ms, 3 MB | 1845 ms, 49 MB | 40 ms, 56 MB | 49 ms, 21 MB | 18 ms, 2 MB |
-| SQLite: 10,000 inserts and a join | 678 ms, 8 MB | 2928 ms, 113 MB | 451 ms, 96 MB | 888 ms, 94 MB | 18 ms, 4 MB |
+| Program | blood-wasm, interpreter | blood-wasm, compiler | wazero, interpreter | wazero, compiler | wasmtime | native |
+|---|---|---|---|---|---|---|
+| Recursive calls | 313 ms, 3 MB | 73 ms, 3 MB | 2250 ms, 89 MB | 62 ms, 55 MB | 69 ms, 21 MB | 31 ms, 2 MB |
+| Prime sieve | 342 ms, 4 MB | 105 ms, 4 MB | 2046 ms, 49 MB | 80 ms, 55 MB | 59 ms, 22 MB | 29 ms, 3 MB |
+| Matrix product, doubles | 290 ms, 3 MB | 53 ms, 3 MB | 1993 ms, 49 MB | 54 ms, 55 MB | 50 ms, 21 MB | 24 ms, 2 MB |
+| SHA-256 | 321 ms, 3 MB | 34 ms, 3 MB | 2000 ms, 49 MB | 45 ms, 55 MB | 47 ms, 19 MB | 19 ms, 2 MB |
+| SQLite: 10,000 inserts and a join | 735 ms, 8 MB | 90 ms, 16 MB | 3198 ms, 100 MB | 497 ms, 96 MB | 842 ms, 92 MB | 19 ms, 4 MB |
 
 Each figure includes loading the module. This is what loading takes alone:
 
-| Module | blood-wasm | wazero, interpreter | wazero, compiler | wasmtime |
-|---|---|---|---|---|
-| Empty | 3 ms, 2 MB | 5 ms, 6 MB | 4 ms, 7 MB | 8 ms, 11 MB |
-| The first four programs, 23 KB | 3 ms, 3 MB | 11 ms, 49 MB | 22 ms, 55 MB | 32 ms, 21 MB |
-| SQLite, 1 MB | 12 ms, 6 MB | 57 ms, 81 MB | 410 ms, 96 MB | 791 ms, 93 MB |
-| gofmt, 4.8 MB | 44 ms, 30 MB | 163 ms, 132 MB | 1251 ms, 93 MB | 2512 ms, 181 MB |
+| Module | blood-wasm, interpreter | blood-wasm, compiler | wazero, interpreter | wazero, compiler | wasmtime |
+|---|---|---|---|---|---|
+| Empty | 3 ms, 2 MB | 3 ms, 2 MB | 5 ms, 6 MB | 5 ms, 7 MB | 8 ms, 11 MB |
+| The first four programs, 23 KB | 3 ms, 3 MB | 4 ms, 3 MB | 14 ms, 49 MB | 25 ms, 55 MB | 34 ms, 21 MB |
+| SQLite, 1 MB | 13 ms, 6 MB | 25 ms, 13 MB | 60 ms, 81 MB | 456 ms, 96 MB | 860 ms, 90 MB |
+| gofmt, 4.8 MB | 44 ms, 30 MB | 68 ms, 52 MB | 149 ms, 132 MB | 1298 ms, 93 MB | 2515 ms, 182 MB |
 
-After loading, the interpreter takes 4 to 7 times less processor time than wazero's interpreter, and 6 to 17 times more than wazero's
-compiler. `tests/speed/speed.py` repeats the measurement. It needs zig and wat2wasm, and `SQLITE` set to a folder with `sqlite3.c`.
+After loading, SQLite takes 65 ms with the compiler, 722 ms with the interpreter and about 41 ms with wazero's compiler.
+`tests/speed/speed.py` repeats the measurement. It needs zig and wat2wasm, and `SQLITE` set to a folder with `sqlite3.c`.
 
 ## License
 
