@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs programs compiled from C and Go with blood-wasm, and compares what they do with wasmtime. It needs zig, go and
-# wasmtime. Everything it makes is in build/wasi.
+# Runs programs compiled from C, Go and Rust with blood-wasm, and compares what they do with wasmtime. It needs zig, go,
+# rustc with the target wasm32-wasip1, and wasmtime. Everything it makes is in build/wasi.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
@@ -13,6 +13,7 @@ for p in files escape race; do
     [ "$out/bin/$p.wasm" -nt "tests/programs/$p.c" ] || { zig cc -target wasm32-wasi -O2 -s "tests/programs/$p.c" -o "$out/bin/$p.wasm" & jobs+=($!); }
 done
 [ "$out/bin/go.wasm" -nt tests/programs/go/main.go ] || { (cd tests/programs/go && GOOS=wasip1 GOARCH=wasm go build -o "$out/bin/go.wasm" .) & jobs+=($!); }
+[ "$out/bin/rust.wasm" -nt tests/programs/rust/main.rs ] || { rustc --edition 2021 --target wasm32-wasip1 -O tests/programs/rust/main.rs -o "$out/bin/rust.wasm" & jobs+=($!); }
 [ -e "$out/bin/gofmt.wasm" ] || { GOOS=wasip1 GOARCH=wasm go build -o "$out/bin/gofmt.wasm" cmd/gofmt & jobs+=($!); }
 for j in "${jobs[@]}"; do wait "$j"; done
 
@@ -50,18 +51,22 @@ files ours $run --dir work::/work --env A=é >"$out/files.ours"
 files theirs wasmtime run --dir work::/work --env A=é >"$out/files.theirs"
 same "a C program with files, folders, clocks and random numbers" "$out/files.theirs" "$out/files.ours"
 
-go_program() {
+# $1 is the engine, $2 the program, the rest the engine and its options.
+standard() {
     box "$1"
     local dir=$out/box.$1 r=0
-    (cd "$dir"; printf 'b a b\nc a b\n' | "${@:2}" "$out/bin/go.wasm" one two) 2>&1 || r=$?
+    (cd "$dir"; printf 'b a b\nc a b\n' | "${@:3}" "$out/bin/$2.wasm" one two) 2>&1 || r=$?
     echo "status $r"
-    r=0; (cd "$dir"; "${@:2}" "$out/bin/go.wasm" panic) >"$dir/stdout" 2>"$dir/stderr" </dev/null || r=$?
+    r=0; (cd "$dir"; "${@:3}" "$out/bin/$2.wasm" panic) >"$dir/stdout" 2>"$dir/stderr" </dev/null || r=$?
     echo "status $r"; head -1 "$dir/stderr"
 }
-go_program ours $run --dir work::/work --env A=1 >"$out/go.ours" & jobs=($!)
-go_program theirs wasmtime run --dir work::/work --env A=1 >"$out/go.theirs"
-wait "${jobs[0]}"
+for p in go rust; do
+    standard ours $p $run --dir work::/work --env A=1 >"$out/$p.ours" & jobs=($!)
+    standard theirs $p wasmtime run --dir work::/work --env A=1 >"$out/$p.theirs"
+    wait "${jobs[0]}"
+done
 same "a Go program with goroutines, files and JSON" "$out/go.theirs" "$out/go.ours"
+same "a Rust program with files, collections and a panic" "$out/rust.theirs" "$out/rust.ours"
 
 goroot=$(go env GOROOT)
 sed 's/^\t*//' "$goroot/src/fmt/print.go" >"$out/messy.go"

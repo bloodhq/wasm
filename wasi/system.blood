@@ -26,9 +26,9 @@ struct Entry {
     fd: i32 = -1
     /// Where the next read or write is.
     at: u64 = 0
-    /// Writes go to the end. `for_good`: the system does it, so it can't be turned off.
+    /// The system puts every write at the end.
     append: bool = false
-    for_good: bool = false
+    /// Which of CAN_READ and CAN_WRITE it was opened with.
     rights: u64 = 0
     read_only: bool = false
     /// The name of a folder that the program was started with.
@@ -37,10 +37,13 @@ struct Entry {
 }
 
 const CAN_READ: u64 = 1 << 1
-const CAN_SEEK: u64 = 1 << 2
-const CAN_TELL: u64 = 1 << 5
 const CAN_WRITE: u64 = 1 << 6
-const ALL: u64 = 0x1fff_ffff
+/// What a program is told that it may do, with the numbers of WASI's rights. Rights can't be given up, so these are the
+/// same for all folders and for all files, but for CAN_READ and CAN_WRITE.
+const FOLDER_RIGHTS: u64 = 0x07b7_fe00
+const FILE_RIGHTS: u64 = 0x08e0_01bd
+/// Without the rights to seek and tell: a program takes something without a position for a terminal.
+const STREAM_RIGHTS: u64 = 0x0820_0008
 
 pub struct System {
     args: Vec<str>
@@ -55,7 +58,7 @@ pub struct System {
 /// `env` has "name=value" strings.
 pub fn System.new(args: [str], env: [str], folders: [Folder]) -> System needs { std.os.Libc } fails { std.sys.IoError } {
     let s = System { args: args.to_vec(), env: env.to_vec() }
-    for kind in [STDIN, STDOUT, STDERR] { s.files.push(Entry { kind, rights: ALL }) }
+    for kind in [STDIN, STDOUT, STDERR] { s.files.push(Entry { kind, rights: if kind == STDIN { CAN_READ } else { CAN_WRITE } }) }
     for f in folders {
         let d = std.os.DirFd.open_dir(f.path) catch {
             std.os.Errno { code } => {
@@ -63,7 +66,7 @@ pub fn System.new(args: [str], env: [str], folders: [Folder]) -> System needs { 
                 fail std.sys.io_of(code, f.path)
             }
         }
-        s.files.push(Entry { kind: DIR, fd: d.into_raw(), rights: ALL, read_only: f.read_only, given: .Some(f.name.clone()) })
+        s.files.push(Entry { kind: DIR, fd: d.into_raw(), read_only: f.read_only, given: .Some(f.name.clone()) })
     }
     s
 }
@@ -255,14 +258,13 @@ priv fn System.write(mut s: System, mem: [u8], fd: u64, p: u64, n: u64, at: Opti
         STDOUT => std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { kind, .. } => fail Fault { n: of_stream(kind) } }
         STDERR => std.sys.Stdio.write_err_bytes(bytes) catch { std.sys.IoError { kind, .. } => fail Fault { n: of_stream(kind) } }
         FILE => {
-            if s.files[fd].for_good && at is .None {
+            if s.files[fd].append && at is .None {
                 on_file(raw) { mut f => try std.os.write_all(f, bytes) }?
                 s.files[fd].at = size_of_file(raw)?
                 return n
             }
-            if s.files[fd].append && at is .None { s.files[fd].at = size_of_file(raw)? }
             let to = offset(at ?? s.files[fd].at)?
-            return on_file(raw) { mut f => try f.pwrite(bytes, to) }?
+            return on_file(raw) { mut f => try f.pwrite_non_append(bytes, to) }?
         }
         STREAM => on_file(raw) { mut f => try std.os.write_all(f, bytes) }?
         _ => fail Fault { n: BADF }
@@ -301,7 +303,7 @@ priv fn System.write_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count
             .Err(e) => if total > 0 { break } else { fail e }
         }
         total += put
-        if at is .None && !s.files[fd].for_good { s.files[fd].at += put }
+        if at is .None && !s.files[fd].append { s.files[fd].at += put }
         if put < n { break }
     }
     put32(mut mem, out, total)?
@@ -325,9 +327,9 @@ priv fn System.open(mut s: System, mem: [u8], a: [u64]) -> u64 needs { std.os.Li
         if create && how & 4 != 0 { fail Fault { n: EXIST } }
         if file_type(std.sys.stat_mode(st)) == 7 { fail Fault { n: LOOP } }
         if is_dir(st) {
-            if (write && !folder) || create || truncate { fail Fault { n: ISDIR } }
+            if write || create { fail Fault { n: ISDIR } }
             let raw = on_dir(place.dir) { d => try { d.open_dir_at_nofollow(place.name)?.into_raw() } }?
-            return s.add(Entry { kind: DIR, fd: raw, rights, read_only })
+            return s.add(Entry { kind: DIR, fd: raw, read_only })
         }
         if folder || place.folder { fail Fault { n: NOTDIR } }
     } else {
@@ -350,7 +352,7 @@ priv fn System.open(mut s: System, mem: [u8], a: [u64]) -> u64 needs { std.os.Li
             fail e
         }
     }
-    s.add(Entry { kind, fd: raw, append, for_good: append, rights, read_only })
+    s.add(Entry { kind, fd: raw, append, rights: rights & (CAN_READ | CAN_WRITE), read_only })
 }
 
 priv fn moment(given: bool, now: bool, t: u64) -> std.os.Timespec {
@@ -375,7 +377,10 @@ priv fn System.read_dir(mut s: System, mut mem: [u8], fd: u64, p: u64, n: u64, c
     check(mem, p, n)?
     if cookie == 0 {
         // A second descriptor, as listing moves the first one's position.
-        s.files[fd].list = on_dir(s.files[fd].fd) { d => names(d) }?
+        let list: Vec<std.sys.DirEntry> = [std.sys.DirEntry { name: ".", kind: .Dir }, std.sys.DirEntry { name: "..", kind: .Dir }]
+        let found = on_dir(s.files[fd].fd) { d => names(d) }?
+        for e in found { list.push(e.clone()) }
+        s.files[fd].list = move list
     }
     let used: u64 = 0
     let i = cookie
@@ -383,7 +388,9 @@ priv fn System.read_dir(mut s: System, mut mem: [u8], fd: u64, p: u64, n: u64, c
         let e = s.files[fd].list[i]
         let item = std.bytes.Bytes.new()
         item.push_u64_le(i + 1)
-        item.push_u64_le(0)
+        // The folder above may be one that the program can't see.
+        let there: Option<std.sys.CStat> = if e.name == ".." { .None } else { look(s.files[fd].fd, e.name) catch { Fault { .. } => .None } }
+        item.push_u64_le(if there is .Some(st) { std.sys.stat_ino(st) } else { 0 })
         item.push_u32_le(e.name.len().to_u32())
         item.push_u32_le(match e.kind {
             .File => 4
@@ -525,22 +532,28 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64]) needs {
             let terminal = kind <= STDERR && std.sys.Stdio.is_tty(kind.to_i32())
             let typ: u64 = if kind == DIR || kind == FILE { kind.to_u64() } else if terminal { 2 } else { 0 }
             put64(mut mem, a[1], typ | if s.files[fd].append { 1 << 16 } else { 0 })?
-            // A program takes something without a place to seek to for a terminal.
-            let rights = s.files[fd].rights
-            if kind <= STDERR { rights &= ~(CAN_SEEK | CAN_TELL) }
-            if s.files[fd].read_only { rights &= ~CAN_WRITE }
+            let rights = s.files[fd].rights | match kind {
+                DIR => FOLDER_RIGHTS
+                FILE => FILE_RIGHTS
+                _ => STREAM_RIGHTS
+            }
             put64(mut mem, a[1] + 8, rights)?
-            put64(mut mem, a[1] + 16, if kind == DIR { rights } else { 0 })?
+            // What files opened from a folder may have.
+            put64(mut mem, a[1] + 16, if kind == DIR { FOLDER_RIGHTS | FILE_RIGHTS | CAN_READ | CAN_WRITE } else { 0 })?
         }
         "fd_fdstat_set_flags" => {
             let fd = s.file(a[0])?
             let append = a[1] & 1 != 0
-            if a[1] & 0b11010 != 0 || (s.files[fd].for_good && !append) { fail Fault { n: NOTSUP } }
+            if a[1] & 0b11010 != 0 { fail Fault { n: NOTSUP } }
+            let raw = s.files[fd].fd
+            if raw >= 0 && append != s.files[fd].append {
+                let _ = std.os.Libc.fcntl(raw, std.os.F_SETFL, if append { std.os.O_APPEND } else { 0 }) catch { std.os.Errno { code } => fail Fault { n: of_system(code) } }
+            }
             s.files[fd].append = append
         }
         "fd_fdstat_set_rights" => {
-            let fd = s.entry(a[0])?
-            if a[1] & ~s.files[fd].rights != 0 { fail Fault { n: NOTCAPABLE } }
+            let _ = s.entry(a[0])?
+            fail Fault { n: NOTSUP }
         }
         "fd_filestat_get" => {
             let fd = s.entry(a[0])?
@@ -652,6 +665,7 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64]) needs {
             let target = path_at(mem, a[0], a[1])?
             let place = find(s.files[s.changeable(a[2])?].fd, path_at(mem, a[3], a[4])?, false)?
             defer close_all(place.opened)
+            if place.folder { fail Fault { n: if look(place.dir, place.name)? is .Some(_) { EXIST } else { NOENT } } }
             if leads_out(place, target) { fail Fault { n: NOTCAPABLE } }
             on_dir(place.dir) { d => try std.os.symlinkat(target, d, place.name) }?
         }
@@ -671,7 +685,11 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64]) needs {
             defer close_all(to.opened)
             on_dir(from.dir) { d => try with(to.dir, d, from.name, to.name, true) }?
         }
-        // proc_raise and the sockets.
+        "sock_accept" | "sock_recv" | "sock_send" | "sock_shutdown" => {
+            let _ = s.entry(a[0])?
+            fail Fault { n: NOTSOCK }
+        }
+        // proc_raise.
         _ => fail Fault { n: NOTSUP }
     }
 }

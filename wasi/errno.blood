@@ -17,6 +17,7 @@ const LOOP: u16 = 32
 const NAMETOOLONG: u16 = 37
 const NOENT: u16 = 44
 const NOTDIR: u16 = 54
+const NOTSOCK: u16 = 57
 const NOTSUP: u16 = 58
 const PIPE: u16 = 64
 const ROFS: u16 = 69
