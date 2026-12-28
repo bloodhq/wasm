@@ -499,8 +499,15 @@ priv fn Store.slow(mut s: Store, mut t: Task, i: u32, d: u32) -> u8 {
     let y = s.modules[module].m.code[t.place.pc - 1]
     let x = w >> 48
     let a = t.place.a
-    if a + 2 < t.stack.len() { t.place.fuel -= std.num.min(t.place.fuel, lo(t.stack[a + 2]).to_u64() >> 5) }
-    match ((w >> 32) & 0xffff).to_u32() {
+    let what = ((w >> 32) & 0xffff).to_u32()
+    // How many elements or bytes it is about, for those that take a while.
+    let many = match what {
+        SLOW_DATA_DROP | SLOW_ELEM_DROP | SLOW_TABLE_SIZE => 0
+        SLOW_TABLE_GROW => lo(t.stack[a + 1]).to_u64()
+        _ => lo(t.stack[a + 2]).to_u64()
+    }
+    t.place.fuel -= std.num.min(t.place.fuel, many >> 5)
+    match what {
         SLOW_DATA_DROP => s.instances[i].dropped_data[y] = true
         SLOW_ELEM_DROP => s.instances[i].dropped_elements[y] = true
         SLOW_TABLE_SIZE => t.stack[a] = s.tables[s.instances[i].tables[x]].elems.len()

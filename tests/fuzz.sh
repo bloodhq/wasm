@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Runs damaged and generated modules. It needs wasm-tools, node and the modules that tests/spec.sh makes.
+# tests/fuzz.sh [seed]: another seed gives other modules. Everything it makes is in build/fuzz.d.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+seed=${1:-0} out=build/fuzz.d spec=${BLOOD_WASM_SPEC:-build/spec} failed=0
+[ -d "$spec/v2" ] || { echo "run tests/spec.sh first"; exit 2; }
+rm -rf "$out"; mkdir -p "$out"/{made,bent}
+"$blood" build fuzz.main -o build/fuzz
+find "$spec"/{v2,tail-call,extended-const} -name '*.wasm' | sort >"$out/seeds"
+
+echo "1,500 generated modules, here and in V8"
+seq $((seed * 1500 + 1)) $((seed * 1500 + 1500)) | xargs -P 4 -n 50 bash tests/fuzz/generate.sh "$out/made"
+find "$out/made" -name '*.wasm' | sort >"$out/made.list"
+build/fuzz run "$out/made.list" >"$out/made.ours"
+node tests/fuzz/run.mjs "$out/made.list" >"$out/made.v8"
+# V8 has one message for what the specification calls overflow and invalid conversion.
+alike() { sed -E 's/ overflow$/ conversion/; s/start .*data segment.*/start memory/' "$1"; }
+if diff <(alike "$out/made.ours") <(alike "$out/made.v8") >"$out/made.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/made.ours") calls do the same"; else echo "FAILED: see $out/made.diff"; failed=1; fi
+
+echo "300,000 damaged modules"
+build/fuzz damage "$out/seeds" $((seed * 300000)) $((seed * 300000 + 300000)) || { echo "FAILED: the runtime crashed"; failed=1; }
+
+echo "2,000 damaged modules, here and in wasm-tools"
+build/fuzz damage "$out/seeds" $((seed * 300000)) $((seed * 300000 + 2000)) "$out/bent" >"$out/log"
+find "$out/bent" -name '*.wasm' | sort >"$out/bent.list"
+build/fuzz check "$out/bent.list" | cut -d' ' -f1,2 >"$out/bent.ours"
+xargs -P 4 -n 1 sh -c 'if wasm-tools validate -f wasm2,tail-call,extended-const "$0" 2>/dev/null; then echo "$0 ok"; else echo "$0 bad"; fi' <"$out/bent.list" | sort >"$out/bent.tools"
+if diff "$out/bent.ours" "$out/bent.tools" >"$out/bent.diff"; then echo "ok: both accept the same $(grep -c ' ok$' "$out/bent.ours")"; else echo "FAILED: see $out/bent.diff"; failed=1; fi
+exit $failed

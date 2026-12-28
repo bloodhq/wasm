@@ -197,7 +197,10 @@ priv fn Module.declare(mut m: Module, f: u32) fails { Bad } {
     m.declared[f] = true
 }
 
-/// Decodes, validates and translates a module. `max_table` is how many elements a table may start with.
+/// The most functions, as in browsers. A reference to a function has 24 bits for its index.
+const MAX_FUNCTIONS: u64 = 1_000_000
+
+/// Decodes, validates and translates a module. `max_table` is how many elements its tables may start with, together.
 pub fn compile(b: [u8], max_table: u64) -> Module fails { Bad } {
     if b.len < 4 || std.bytes.load_u32_le(b, 0) != 0x6d73_6100 { fail bad("expected magic word 00 61 73 6d") }
     if b.len < 8 || std.bytes.load_u32_le(b, 4) != 1 { fail bad("expected version 01 00 00 00") }
@@ -253,6 +256,7 @@ priv fn Module.section(mut m: Module, id: u8, mut r: Reader, b: [u8], max_table:
         return
     }
     let n = r.count(b)?
+    let elements: u64 = 0
     for i in 0..n {
         match id {
             1 => m.read_type(mut r, b)?
@@ -263,7 +267,8 @@ priv fn Module.section(mut m: Module, id: u8, mut r: Reader, b: [u8], max_table:
             }
             4 => {
                 let t = r.table(b)?
-                if t.limits.min > max_table { fail Bad { msg: "a table of ${t.limits.min} elements doesn't fit in the app's memory" } }
+                elements += t.limits.min
+                if elements > max_table { fail Bad { msg: "tables of $elements elements don't fit in the app's memory" } }
                 m.tables.push(t)
             }
             5 => m.add_memory(r.memory(b)?)?
@@ -300,6 +305,7 @@ priv fn Module.read_type(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } {
 }
 priv fn Module.add_func(mut m: Module, t: u32) fails { Bad } {
     if t.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $t" } }
+    if m.funcs.len() == MAX_FUNCTIONS { fail Bad { msg: "a module can't have more than $MAX_FUNCTIONS functions" } }
     m.funcs.push(t)
     m.declared.push(false)
 }

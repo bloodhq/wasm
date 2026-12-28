@@ -1,0 +1,236 @@
+namespace fuzz
+
+// fuzz run LIST: runs every exported function of the modules that the file LIST names, and prints what each call does,
+// in the same words as tests/fuzz/run.mjs.
+// fuzz check LIST: prints whether each module is valid.
+// fuzz damage LIST FROM TO [FOLDER]: changes a few bytes of a module, and runs what is still valid. FROM and TO are the
+// numbers of the first case and the one after the last; the number decides everything about a case. With FOLDER, the
+// cases are written there instead.
+
+/// Pages a memory may have.
+const PAGES: u64 = 1000
+const ELEMENTS: u64 = 100_000
+
+/// xorshift, the same in run.mjs.
+struct Random { x: u32 }
+@overflow(wrap)
+fn Random.next(mut r: Random) -> u32 {
+    r.x ^= r.x << 13
+    r.x ^= r.x >> 17
+    r.x ^= r.x << 5
+    r.x
+}
+@overflow(wrap)
+fn Random.i32(mut r: Random) -> u32 {
+    let x = r.next()
+    match x & 3 {
+        0 => (x >> 8) & 15
+        1 => 0 - ((x >> 8) & 15)
+        _ => x
+    }
+}
+@overflow(wrap)
+fn Random.float(mut r: Random) -> f64 {
+    let x = r.next()
+    if x % 7 == 0 { return std.f64.INFINITY }
+    ((x % 2001).to_i32() - 1000).to_f64() / 8.0
+}
+
+fn letter(why: u8) -> str {
+    match why {
+        20 => "unreachable"
+        21 => "memory"
+        22 => "zero"
+        23 => "overflow"
+        24 => "conversion"
+        28 => "stack"
+        _ => "table"
+    }
+}
+
+/// Calls a function: its results, or a trap's name. None if it takes too long.
+fn call(mut s: wasm.Store, f: u64, args: [u64]) -> Option<Result<Vec<u64>, str>> {
+    let .Some(t) = s.begin(f) else { return .Some(.Err("closed")) }
+    for i in 0..args.len { t.stack[i] = args[i] }
+    let ticks: u64 = 0
+    let out: Option<Result<Vec<u64>, str>> = loop {
+        match s.run(mut t) {
+            .Done => break .Some(.Ok(t.stack.clone()))
+            .Trap(why) => break .Some(.Err(letter(why)))
+            .Tick => {
+                ticks += 1
+                if ticks == 20 { break .None }
+            }
+            .Memory(_) => break .Some(.Err("away"))
+            .Host { base, .. } => t.stack[base] = 0
+            .Grow { memory, pages, to } => {
+                let had = s.memories[memory].data.len() / wasm.PAGE
+                t.stack[to] = if had + pages > PAGES { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
+            }
+        }
+    }
+    s.finish(mut t)
+    out
+}
+
+fn show(typ: u8, lo: u64) -> str {
+    match typ {
+        wasm.I32 => "${lo & 0xffff_ffff}"
+        wasm.I64 => "$lo"
+        wasm.F32 => {
+            let x = std.f32.from_bits(lo.to_u32())
+            if x != x { "nan" } else { "f${lo & 0xffff_ffff}" }
+        }
+        wasm.F64 => {
+            let x = std.f64.from_bits(lo)
+            if x != x { "nan" } else { "d$lo" }
+        }
+        _ => if lo == 0 { "null" } else { "ref" }
+    }
+}
+
+@overflow(wrap)
+fn hash(b: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for i in 0..std.num.min(b.len, 1_000_000) { h = (h ^ b[i].to_u32()) * 16777619 }
+    h
+}
+
+/// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
+fn explore(move m: wasm.Module, mut out: std.bytes.Bytes) -> bool {
+    if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
+    let given: Vec<wasm.Given> = []
+    for im in m.imports {
+        if im.ext.kind != wasm.FUNCTION { return true }
+        given.push(.Host)
+    }
+    let s = wasm.Store { table_room: ELEMENTS }
+    let k = s.add_module(move m)
+    let (inst, trap) = s.instantiate(k, given)
+    if trap != 0 {
+        out.push_str("  start ${letter(trap)}\n")
+        return true
+    }
+    if s.module(k).start is .Some(f) {
+        let .Some(end) = call(mut s, s.reference(inst, f), []) else { return false }
+        if end is .Err(why) {
+            out.push_str("  start $why\n")
+            return true
+        }
+    }
+    for i in 0..s.module(k).exports.len() {
+        let e = s.module(k).exports[i]
+        if e.kind != wasm.FUNCTION { continue }
+        let index = e.index
+        let sig = s.module(k).sig(index)
+        if sig.params.contains(wasm.V128) || sig.results.contains(wasm.V128) { continue }
+        for round in 0..3 {
+            let r = Random { x: (1 + i * 31 + round * 7919).to_u32() }
+            let args: Vec<u64> = []
+            for p in sig.params {
+                args.push(match p {
+                    wasm.I32 => r.i32().to_u64()
+                    wasm.I64 => {
+                        let hi = r.i32().to_u64()
+                        hi << 32 | r.i32().to_u64()
+                    }
+                    wasm.F32 => std.f32.to_bits(r.float().to_f32()).to_u64()
+                    wasm.F64 => std.f64.to_bits(r.float())
+                    _ => 0
+                })
+            }
+            let .Some(end) = call(mut s, s.reference(inst, index), args) else { return false }
+            out.push_str("  $i.$round")
+            match end {
+                .Ok(stack) => for j in 0..sig.results.len() { out.push_str(" ${show(sig.results[j], stack[j])}") }
+                .Err(why) => {
+                    out.push_str(" $why")
+                    if why == "stack" {
+                        out.push_str("\n")
+                        return true
+                    }
+                }
+            }
+            out.push_str("\n")
+        }
+    }
+    if s.instances[inst].memory < s.memories.len().to_u32() {
+        let d = s.instances[inst].memory
+        out.push_str("  memory ${s.memories[d].data.len()} ${hash(s.memories[d].data)}\n")
+    }
+    s.close(inst)
+    true
+}
+
+/// Case `n`: a module with some of its bytes changed.
+@overflow(wrap)
+fn damaged(b: [u8], n: u64) -> Vec<u8> {
+    let r = Random { x: (n * 2654435761 + 88172645).to_u32() | 1 }
+    for _ in 0..4 { let _ = r.next() }
+    let out = b.to_vec()
+    for _ in 0..1 + r.next() % 4 {
+        if out.len() <= 8 { break }
+        let at = 8 + r.next().to_u64() % (out.len() - 8)
+        match r.next() % 6 {
+            0 | 1 => out[at] = (r.next() >> 8).to_u8()
+            2 => out[at] = out[at] ^ (1 << (r.next() % 8)).to_u8()
+            3 => out[at] = out[at] + 1
+            4 => {
+                // Leaves a byte out.
+                for i in at..out.len() - 1 { out[i] = out[i + 1] }
+                let _ = out.try_pop()
+            }
+            _ => {
+                // Copies some bytes to another place.
+                let from = 8 + r.next().to_u64() % (out.len() - 8)
+                for i in 0..std.num.min(8, out.len() - std.num.max(from, at)) { out[at + i] = out[from + i] }
+            }
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let files = std.sys.Fs.read_text(args[1])?.trim().split("\n")
+        let out = std.bytes.Bytes.new()
+        if args[0] == "damage" {
+            let from = std.num.parse_u64(args[2])?
+            let to = std.num.parse_u64(args[3])?
+            let valid: u64 = 0
+            let long: u64 = 0
+            for n in from..to {
+                let b = damaged(std.sys.Fs.read(files[n % files.len()])?, n)
+                if args.len() > 4 {
+                    std.sys.Fs.write("${args[4]}/$n.wasm", b)?
+                    continue
+                }
+                if (try wasm.compile(b, ELEMENTS)) is .Ok(m) {
+                    valid += 1
+                    if !explore(move m, mut out) { long += 1 }
+                    out.clear()
+                }
+            }
+            std.sys.Stdio.write_out("cases $from to $to: $valid still valid, $long of them stopped after a while\n")?
+            return 0
+        }
+        for f in files {
+            match try wasm.compile(std.sys.Fs.read(f)?, ELEMENTS) {
+                .Err(e) => out.push_str(if args[0] == "check" { "$f bad ${e.msg}\n" } else { "$f\n  bad ${e.msg}\n" })
+                .Ok(m) => {
+                    if args[0] == "check" {
+                        out.push_str("$f ok\n")
+                        continue
+                    }
+                    out.push_str("$f\n")
+                    if !explore(move m, mut out) { out.push_str("  long\n") }
+                }
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    }
+}
