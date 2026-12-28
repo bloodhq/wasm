@@ -112,7 +112,7 @@ priv fn fill(mut mem: [u8], at: u64, x: u8, n: u64) {
 
 /// Runs from `p`. `regs` is the stack, `globals` and `tables` are the store's.
 @overflow(wrap)
-@inline(never)
+@inline(always)
 fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
     let code = m.code.view_of()
     let pc = p.pc
@@ -121,6 +121,8 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
     let fuel = p.fuel
     let places = inst.globals.to_u64()
     let why = WHY_DONE
+    let size = mem.len
+    let slots = regs.len
     loop {
         let w = code[pc]
         let a = fp + ((w >> 16) & 0xffff)
@@ -130,7 +132,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
         match byte_of(w) {
             0 => break
             1 => { // enter
-                if fp + c > regs.len || fuel == 0 {
+                if fp + c > slots || fuel == 0 {
                     pc -= 1
                     why = if fuel == 0 { WHY_TICK } else { WHY_STACK }
                     p.b = fp + c
@@ -291,7 +293,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 why = TRAP_UNREACHABLE
                 break
             }
-            30 => regs[a] = mem.len >> 16
+            30 => regs[a] = size >> 16
             31 => {
                 p.a = a
                 p.b = lo(regs[b]).to_u64()
@@ -303,11 +305,11 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
                 let from = lo(regs[a + 1]).to_u64()
                 let n = lo(regs[a + 2]).to_u64()
                 let copy = byte_of(w) == 33
-                if to + n > mem.len || (copy && from + n > mem.len) {
+                if to + n > size || (copy && from + n > size) {
                     why = TRAP_MEMORY
                     break
                 }
-                if copy { std.slice.copy_within(mut mem, to, from, n) } else { fill(mut mem, to, byte_of(from), n) }
+                if copy { std.slice.copy_within(mut mem[0..size], to, from, n) } else { fill(mut mem[0..size], to, byte_of(from), n) }
                 fuel -= std.num.min(fuel, n >> 8)
             }
             34 | 35 => { // table.get, table.set
@@ -332,7 +334,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             38 => {
                 let sub = code[pc]
                 pc += 1
-                if !vector(mut regs, mut mem, a, b, fp + c, fp, sub) {
+                if !vector(mut regs[0..slots], mut mem[0..size], a, b, fp + c, fp, sub) {
                     why = TRAP_MEMORY
                     break
                 }
@@ -340,7 +342,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             39 => {
                 let at = lo(regs[b]).to_u64() + code[pc]
                 pc += 1
-                if !far(mut regs, mut mem, a, at, byte_of(c)) {
+                if !far(mut regs[0..slots], mut mem[0..size], a, at, byte_of(c)) {
                     why = TRAP_MEMORY
                     break
                 }
@@ -348,7 +350,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             63 => regs[a] = saturate(regs[b], c)
             0x28 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -356,7 +358,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x29 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 8 > mem.len {
+                if at + 8 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -364,7 +366,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x2a => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -372,7 +374,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x2b => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 8 > mem.len {
+                if at + 8 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -380,7 +382,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x2c => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 1 > mem.len {
+                if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -388,7 +390,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x2d => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 1 > mem.len {
+                if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -396,7 +398,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x2e => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 2 > mem.len {
+                if at + 2 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -404,7 +406,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x2f => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 2 > mem.len {
+                if at + 2 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -412,7 +414,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x30 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 1 > mem.len {
+                if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -420,7 +422,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x31 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 1 > mem.len {
+                if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -428,7 +430,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x32 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 2 > mem.len {
+                if at + 2 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -436,7 +438,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x33 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 2 > mem.len {
+                if at + 2 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -444,7 +446,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x34 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -452,7 +454,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x35 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -460,7 +462,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x36 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -468,7 +470,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x37 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 8 > mem.len {
+                if at + 8 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -476,7 +478,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x38 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -484,7 +486,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x39 => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 8 > mem.len {
+                if at + 8 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -492,7 +494,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x3a => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 1 > mem.len {
+                if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -500,7 +502,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x3b => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 2 > mem.len {
+                if at + 2 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -508,7 +510,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x3c => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 1 > mem.len {
+                if at + 1 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -516,7 +518,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x3d => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 2 > mem.len {
+                if at + 2 > size {
                     why = TRAP_MEMORY
                     break
                 }
@@ -524,7 +526,7 @@ fn exec(m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut
             }
             0x3e => {
                 let at = lo(regs[b]).to_u64() + c
-                if at + 4 > mem.len {
+                if at + 4 > size {
                     why = TRAP_MEMORY
                     break
                 }

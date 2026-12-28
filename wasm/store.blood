@@ -475,11 +475,11 @@ pub fn Store.run(mut s: Store, mut t: Task) -> Event {
 }
 priv fn Store.go(mut s: Store, mut t: Task, d: u32) -> u8 {
     let module = s.instances[t.inst].module
-    if d == NONE {
-        let none: Vec<u8> = []
-        return exec(s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack, mut none, mut s.globals, mut t.place)
-    }
-    exec(s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack, mut s.memories[d].data, mut s.globals, mut t.place)
+    // The slices are this function's own, so that `exec`, which becomes a part of it, has them in registers.
+    let mem: Vec<u8> = if d == NONE { [] } else { std.mem.take(mut s.memories[d].data) }
+    let why = exec(s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut t.place)
+    if d != NONE { s.memories[d].data = move mem }
+    why
 }
 priv fn Store.more_stack(mut s: Store, mut t: Task) -> bool {
     let had = t.stack.len()
