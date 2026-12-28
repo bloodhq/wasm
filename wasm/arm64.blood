@@ -165,6 +165,10 @@ struct Gen {
     waiting: Vec<u32> = []
     states: Vec<State> = []
     kept: Vec<Held> = []
+    /// For each register: how many bytes from the address in its lower half on are known to be in the memory, which never
+    /// shrinks. And the register whose lower half x16 has, after `index`.
+    safe: [u64; 32] = [0; 32]
+    copied: u32 = 0
     /// Whether uses are recorded, and whether as AS_EITHER.
     scan: bool = false
     either: bool = false
@@ -322,6 +326,7 @@ priv fn Gen.write(mut g: Gen, r: u32, slot: u32) { g.load_slot(0xf900_0000, 8, r
 priv fn Gen.forget(mut g: Gen) {
     g.held.clear()
     g.floats.clear()
+    g.safe = [0; 32]
 }
 priv fn remove_at(mut list: Vec<Held>, i: u64) {
     list[i] = list[list.len() - 1]
@@ -359,7 +364,10 @@ priv fn Gen.load_pins(mut g: Gen, zone: u32) {
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
-        if p.reg >= 32 { g.load_slot(0xfd40_0000, 8, p.reg - 32, p.slot) } else { g.read(p.reg, p.slot) }
+        if p.reg >= 32 { g.load_slot(0xfd40_0000, 8, p.reg - 32, p.slot) } else {
+            g.read(p.reg, p.slot)
+            g.safe[p.reg] = 0
+        }
     }
 }
 /// Whether pc is outside of the region in progress.
@@ -368,7 +376,9 @@ priv fn Gen.leaves(g: Gen, pc: u64) -> bool { g.zone != 0 && (pc < g.regions[g.z
 /// instruction or read an operand after it is written.
 priv fn Gen.dest(mut g: Gen, slot: u32) -> u32 {
     let p = g.pin(slot)
-    if p < 32 { p } else { g.take() }
+    if p >= 32 { return g.take() }
+    g.safe[p] = 0
+    p
 }
 priv fn Gen.dest_float(mut g: Gen, slot: u32) -> u32 {
     let p = g.pin(slot)
@@ -383,6 +393,7 @@ priv fn Gen.take(mut g: Gen) -> u32 {
         if (g.busy | g.pinned) >> r & 1 != 0 { continue }
         g.busy |= 1 << r
         drop_reg(mut g.held, r)
+        g.safe[r] = 0
         return r
     }
 }
@@ -429,13 +440,17 @@ priv fn Gen.index(mut g: Gen, slot: u32) -> u32 {
     let r = g.low(slot)
     for h in g.held { if h.slot == slot && h.reg == r && h.kind != FULL { return r } }
     g.r3(0x2a00_0000, 16, 31, r)
+    g.copied = r
     16
 }
 /// Register r, from `take`, has the slot's new value.
 priv fn Gen.set(mut g: Gen, slot: u32, r: u32, kind: u8) {
     let p = g.pin(slot)
     if p < 32 {
-        if p != r { g.r3(0xaa00_0000, p, 31, r) }
+        if p != r {
+            g.r3(0xaa00_0000, p, 31, r)
+            g.safe[p] = g.safe[r]
+        }
         return
     }
     if p != NO_PIN { return g.r2(0x9e67_0000, p - 32, r) }
@@ -484,7 +499,10 @@ priv fn Gen.float(mut g: Gen, slot: u32) -> u32 {
 }
 priv fn Gen.set_float(mut g: Gen, slot: u32, r: u32) {
     let p = g.pin(slot)
-    if p < 32 { return g.r2(0x9e66_0000, p, r) }
+    if p < 32 {
+        g.safe[p] = 0
+        return g.r2(0x9e66_0000, p, r)
+    }
     if p != NO_PIN {
         if p - 32 != r { g.r2(0x1e60_4000, p - 32, r) }
         return
@@ -773,11 +791,14 @@ priv fn Gen.give_back(mut g: Gen) {
 
 // ---- memory ----
 
-/// x16 = the address's last byte and 1, checked: r is the address without the offset, `more` the offset and the size.
+/// x16 = the address's last byte and 1, checked, unless an earlier check covers it: r is the address without the offset, `more` the offset and the size.
 priv fn Gen.check(mut g: Gen, r: u32, more: u64) {
     g.add(16, r, more.to_i64(), true)
+    let from = if r == 16 { g.copied } else { r }
+    if from < 32 && more <= g.safe[from] { return }
     g.r3(0xeb00_0000, 31, 16, 2)
     g.leave_if(HI)
+    if from < 32 { g.safe[from] = more }
 }
 priv fn size_of(op: u8) -> u64 {
     match op {
@@ -1303,6 +1324,8 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
                 let y = g.low(c)
                 g.r3(0x0b00_0000, 16, x, y)
             }
+            // x16 is a sum here, and no register's value.
+            g.copied = 32
             g.access(kind, 16, (w >> 8) & 0xff, a, value)
         }
         OP_STORE32_N | OP_STORE64_N | OP_STORE8_N => {
