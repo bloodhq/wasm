@@ -2,7 +2,7 @@
 Package {
     name: "wasi"
     version: "0.1.0"
-    caps: []
+    caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [Dep { name: "wasm", caps: [] }]
     ffi: Ffi {}

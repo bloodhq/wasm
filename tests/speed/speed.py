@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares blood-wasm with other engines on a few small programs: processor time, and the most memory a run took.
 
-It needs zig. An engine that isn't installed is left out; wazero is also looked for in build/. SQLITE names a folder with
+It needs zig and wat2wasm. An engine that isn't installed is left out; wazero is also looked for in build/. SQLITE names a folder with
 sqlite3.c, without which SQLite isn't measured. Times are processor time, the least of ROUNDS runs (5), as the machine may be busy.
 """
 import os, resource, shutil, subprocess, sys
@@ -35,9 +35,9 @@ engines = {
     "wasmtime": ["wasmtime", "run", "-C", "cache=n"],
 }
 engines = {k: v for k, v in engines.items() if shutil.which(v[0])}
-jobs = [("calls", [wasm, "calls", "35"]), ("sieve", [wasm, "sieve", "10"]), ("matrix", [wasm, "matrix", "30"]), ("sha256", [wasm, "sha256", "40000"]), ("start: 50 KB of C", [wasm])]
-if sqlite: jobs += [("sqlite", [lite, "sqlite", "10000"]), ("start: SQLite", [lite])]
-if os.path.exists(gofmt): jobs.append(("start: gofmt", [gofmt]))
+jobs = [("calls", [wasm, "calls", "35"]), ("sieve", [wasm, "sieve", "10"]), ("matrix", [wasm, "matrix", "30"]), ("sha256", [wasm, "sha256", "40000"]), ("start: the module of the four above, 23 KB", [wasm])]
+if sqlite: jobs += [("sqlite", [lite, "sqlite", "10000"]), ("start: SQLite, 1 MB", [lite])]
+if os.path.exists(gofmt): jobs.append(("start: gofmt, 4.8 MB", [gofmt]))
 jobs.append(("start: an empty module", [empty]))
 
 def once(cmd):

@@ -1,5 +1,130 @@
 # blood-wasm
 
-A WebAssembly runtime written in Blood, as a package other Blood programs can use and a command that runs `.wasm` files.
+A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-It starts from the runtime in the Blood port of PocketOne (branch `ext-wasm`, commit 5d7cc60, `src/wasm`).
+The runtime is an interpreter. It runs WebAssembly 1 and 2 (including SIMD), tail calls and extended constant
+expressions. It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
+`d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
+
+## The command
+
+```bash
+blood build blood_wasm.main -o build/blood-wasm
+```
+
+```bash
+build/blood-wasm run --dir ./data::/data --env LANG program.wasm -- first second
+```
+
+It runs programs compiled for WASI preview 1, such as those of `zig cc -target wasm32-wasi` and
+`GOOS=wasip1 GOARCH=wasm go build`. A program gets no files, folders or environment variables unless these options name them:
+
+| Option | |
+|---|---|
+| `--dir PATH[::NAME]` | a folder it may read and change; `NAME` is what the program calls it |
+| `--read-dir PATH[::NAME]` | a folder it may only read |
+| `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
+| `--max-memory MIB` | the most memory it may have (default 4096) |
+| `--timeout SECONDS` | how long it may run |
+
+It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
+134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
+
+A path is opened one part at a time without following links, and links are followed by the runtime, so `..`, absolute paths
+and links can't leave a granted folder, even when another process swaps a folder for a link meanwhile. Sockets and
+`proc_raise` answer "not supported".
+
+## The runtime as a package
+
+```blood
+Dep { name: "wasm", caps: [], source: .Git { url: "file:///Volumes/Code/repos/blood-wasm", rev: "<commit>" } }
+```
+
+It needs no capabilities: it reads no files and has no clock. The caller gives it the module's bytes and answers its events.
+
+```blood
+/// Calls the function "add" of a module.
+fn add(file: [u8], a: u32, b: u32) -> Result<u32, str> fails { wasm.Bad } {
+    let s = wasm.Store {}
+    let m = s.add_module(wasm.compile(file, 1000)?)
+    let (inst, trap) = s.instantiate(m, [])
+    if trap != 0 { return .Err(wasm.trap_text(trap)) }
+    let .Some(.Function(f)) = s.exported(inst, "add") else { return .Err("there is no function add") }
+    let .Some(t) = s.begin(f) else { return .Err("the instance is closed") }
+    t.stack[0] = a.to_u64()
+    t.stack[1] = b.to_u64()
+    let out: Result<u32, str> = loop {
+        match s.run(mut t) {
+            .Done => break .Ok(t.stack[0].to_u32())
+            .Trap(why) => break .Err(wasm.trap_text(why))
+            .Tick => {} // Look at the time here to stop a call that takes too long.
+            .Memory(_) => break .Err("the memory is in use")
+            .Host { .. } | .Grow { .. } => break .Err("it has no imports and no memory")
+        }
+    }
+    s.finish(mut t)
+    out
+}
+```
+
+A module's imports are given to `instantiate`, and a call of one stops `run` with `Event.Host`: the caller does what the
+function does, writes its result to the task's stack, and calls `run` again. [wasi/run.blood](wasi/run.blood) is a whole example.
+
+`wasi`, the package that the command uses, can't be a dependency of another repository yet. Blood 0.0.25 requires a
+fetched package's own dependencies to be in subfolders of its repository, and `wasm` is at the top of this one.
+
+## Tests
+
+```bash
+blood test
+```
+
+```bash
+tests/spec.sh
+```
+
+```bash
+tests/wasi.sh
+```
+
+`tests/spec.sh` fetches WebAssembly's own tests at fixed commits and runs them. It needs `wast2json` from wabt. Results on
+2026-12-28:
+
+| Tests | Files | Passed | Failed | Skipped |
+|---|---|---|---|---|
+| Version 1 | 73 | 18,828 | 0 | 442 |
+| Version 2 | 148 | 52,915 | 0 | 1,091 |
+| Tail calls | 2 | 108 | 0 | 11 |
+| Extended constant expressions | 3 | 287 | 0 | 3 |
+
+The skipped ones test the text format, which the runtime doesn't read, except for 12 of version 1 that version 2 changed;
+`CHANGED` in [spec/main.blood](spec/main.blood) lists those.
+
+`tests/wasi.sh` needs zig, Go and wasmtime. It compares a C program, a Go program and `gofmt` with what they do elsewhere, and
+tries 163 ways out of the granted folders. No Rust program has been tested.
+
+## Speed and memory
+
+Processor time and the most memory of a whole run, the least of 4 runs, on an Apple M1 Max with macOS 27.2 on 2026-12-28.
+Other programs kept the machine busy: the load average was 58 to 117 on 10 cores. wazero is 1.12.0; wasmtime is 52.0.1 with its cache
+off. "Native" is the same C compiled by clang.
+
+| Program | blood-wasm | wazero, interpreter | wazero, compiler | wasmtime | native |
+|---|---|---|---|---|---|
+| Recursive calls | 411 ms, 37 MB | 2601 ms, 90 MB | 70 ms, 55 MB | 70 ms, 20 MB | 33 ms, 2 MB |
+| Prime sieve | 544 ms, 37 MB | 2269 ms, 49 MB | 88 ms, 55 MB | 65 ms, 22 MB | 35 ms, 3 MB |
+| Matrix product, doubles | 449 ms, 37 MB | 2243 ms, 49 MB | 59 ms, 55 MB | 51 ms, 21 MB | 25 ms, 2 MB |
+| SHA-256 | 407 ms, 37 MB | 2054 ms, 49 MB | 49 ms, 55 MB | 48 ms, 20 MB | 20 ms, 2 MB |
+| SQLite: 10,000 inserts and a join | 858 ms, 42 MB | 3883 ms, 107 MB | 578 ms, 96 MB | 942 ms, 90 MB | 21 ms, 4 MB |
+
+Each figure includes loading the module. This is what loading takes alone:
+
+| Module | blood-wasm | wazero, interpreter | wazero, compiler | wasmtime |
+|---|---|---|---|---|
+| Empty | 4 ms, 2 MB | 5 ms, 6 MB | 6 ms, 7 MB | 10 ms, 11 MB |
+| The first four programs, 23 KB | 7 ms, 37 MB | 14 ms, 49 MB | 27 ms, 55 MB | 34 ms, 20 MB |
+| SQLite, 1 MB | 15 ms, 40 MB | 61 ms, 81 MB | 497 ms, 97 MB | 877 ms, 92 MB |
+| gofmt, 4.8 MB | 41 ms, 34 MB | 181 ms, 132 MB | 1523 ms, 93 MB | 2825 ms, 180 MB |
+
+After loading, the interpreter takes 4 to 6 times less processor time than wazero's interpreter, and 9 to 18 times more than wazero's
+compiler. `tests/speed/speed.py` repeats the measurement. It needs zig and wat2wasm, and `SQLITE` set to a folder with `sqlite3.c`.
