@@ -37,7 +37,7 @@ and links can't leave a granted folder, even when another process swaps a folder
 ## The runtime as a package
 
 ```blood
-Dep { name: "wasm", caps: [], source: .Git { url: "file:///Volumes/Code/repos/blood-wasm", rev: "<commit>" } }
+Dep { name: "wasm", caps: [], source: .Git { url: "<this repository>", rev: "<commit>", path: "wasm" } }
 ```
 
 It needs no capabilities: it reads no files and has no clock. The caller gives it the module's bytes and answers its events.
@@ -70,8 +70,24 @@ fn add(file: [u8], a: u32, b: u32) -> Result<u32, str> fails { wasm.Bad } {
 A module's imports are given to `instantiate`, and a call of one stops `run` with `Event.Host`: the caller does what the
 function does, writes its result to the task's stack, and calls `run` again. [wasi/run.blood](wasi/run.blood) is a whole example.
 
-`wasi`, the package that the command uses, can't be a dependency of another repository yet. Blood 0.0.25 requires a
-fetched package's own dependencies to be in subfolders of its repository, and `wasm` is at the top of this one.
+## WASI as a package
+
+`wasi` runs a whole program, as the command does:
+
+```blood
+Dep { name: "wasi", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true, source: .Git { url: "<this repository>", rev: "<commit>", path: "wasi" } }
+```
+
+```blood
+match wasi.run(std.sys.Fs.read("hello.wasm")?, wasi.Options { args: ["hello", "you"] })? {
+    .Exit(status) => status.to_u8()
+    .Trap { why, .. } => { std.sys.Stdio.eprintln(why); 134 }
+}
+```
+
+`wasi.Options` also has the variables, the folders, and the limits for memory and time. The caller provides `std.sys.Host` and
+`std.os.Libc`, and its own package needs `ffi: Ffi {}`. When the repository's address is a `file://` one, set
+`BLOOD_PKG_ALLOW_LOCAL=1`, as `wasi` depends on `wasm` from the same place.
 
 ## Tests
 
