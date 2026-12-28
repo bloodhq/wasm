@@ -1,4 +1,5 @@
 // Small programs to measure with: speed.wasm NAME COUNT. Each prints a number that shows it did the work.
+// With a third argument it does the work once more for each line that it reads, so that warm.py can leave out loading.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,17 +85,24 @@ static uint32_t sqlite(int rows) {
 }
 #endif
 
+static uint32_t work(const char *what, int n) {
+	if (!strcmp(what, "calls")) return fib(n);
+	if (!strcmp(what, "sieve")) return sieve(n);
+	if (!strcmp(what, "matrix")) return matrix(n);
+	if (!strcmp(what, "sha256")) return sha(n);
+#ifdef WITH_SQLITE
+	if (!strcmp(what, "sqlite")) return sqlite(n);
+#endif
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *what = argc > 2 ? argv[1] : "";
 	int n = argc > 2 ? atoi(argv[2]) : 0;
-	uint32_t r = 0;
-	if (!strcmp(what, "calls")) r = fib(n);
-	else if (!strcmp(what, "sieve")) r = sieve(n);
-	else if (!strcmp(what, "matrix")) r = matrix(n);
-	else if (!strcmp(what, "sha256")) r = sha(n);
-#ifdef WITH_SQLITE
-	else if (!strcmp(what, "sqlite")) r = sqlite(n);
-#endif
-	printf("%u\n", r);
+	char line[8];
+	do {
+		printf("%u\n", work(what, n));
+		fflush(stdout);
+	} while (argc > 3 && fgets(line, sizeof line, stdin));
 	return 0;
 }
