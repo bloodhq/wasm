@@ -9,9 +9,7 @@ copy:
  b.hi 9f
  sub x5, x5, x11, lsr #8
  add x9, x9, x19
- add x9, x9, #1
  add x10, x10, x19
- add x10, x10, #1
  cmp x11, #16
  b.lo 3f
  sub x16, x9, x10
@@ -70,7 +68,6 @@ fill:
  b.hi 9f
  sub x5, x5, x11, lsr #8
  add x9, x9, x19
- add x9, x9, #1
  dup v0.16b, w10
  cmp x11, #16
  b.lo 3f
