@@ -135,6 +135,10 @@ priv const MOST_FUNCTION: u64 = 200_000
 
 const NO_SLOT: u32 = 0xffff_ffff
 priv const NO_PIN: u32 = 255
+/// Numbers below this that are added to an address count as a part of the offset.
+priv const NEAR_NUMBER: u64 = 4096
+/// Compilers for C have no data below this address.
+priv const CLOSE: u64 = 1024
 /// In `waiting`: the start of a loop that jumps forward go to as well, so nothing is in registers there.
 priv const NO_STATE: u32 = 0xffff_ffff
 /// Instead of a pc: all slots count as live.
@@ -1162,9 +1166,11 @@ priv fn Gen.give_back(mut g: Gen) {
 // ---- memory ----
 
 /// How far from the address in slot b the accesses soon after g.pc go, if that is more than `more`, which this one needs.
-/// They can do without a check then. It is no harm if one of them isn't done, or if b changes before.
-priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64) -> u64 {
+/// They can do without a check then. It is no harm if one of them isn't done, or if b changes before. And the smallest
+/// number that one of them adds to b, or `least`.
+priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64, least: u64) -> (u64, u64) {
     let far = more
+    let low = least
     let pc = g.pc + length(code[g.pc])
     let left: u64 = 24
     while pc < end && left > 0 && g.labels[pc - g.start] == 0 {
@@ -1177,15 +1183,40 @@ priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64) -> u64 {
             OP_STORE8_N => 1
             _ => 0
         }
-        if size != 0 && lo(w >> 32) & 0xffff == b { far = std.num.max(far, (w >> 48) + size) }
+        if size != 0 && lo(w >> 32) & 0xffff == b {
+            far = std.num.max(far, (w >> 48) + size)
+            low = 0
+        }
+        let kind = near_kind(w)
+        if kind != 0 && lo(w >> 32) & 0xffff == b {
+            far = std.num.max(far, near_offset(w) + size_of(kind))
+            low = std.num.min(low, number(w))
+        }
         if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
         // Most others but stores and branches have a result in a.
         if !(op >= 0x36 && op <= OP_STORE8_N) && op != OP_BR_IF && op != OP_BR_UNLESS && op < OP_BR32 && lo(w >> 16) & 0xffff == b { break }
         pc += length(w)
         left -= 1
     }
-    if far - more < 4096 { far } else { more }
+    (if far - more < 4096 { far } else { more }, low)
 }
+/// The plain load or store that an access to b + a small number is, with the number as part of the offset, or 0. The number
+/// isn't negative. b + the number has 32 bits: if b is just below 4 GB the sum starts at 0 again, but the check of the
+/// offset fails, and the interpreter does the access.
+priv fn near_kind(w: u64) -> u8 {
+    if number(w) >= NEAR_NUMBER { return 0 }
+    match byte_of(w) {
+        OP_LOAD32_AT => 0x28
+        OP_LOAD64_AT => 0x29
+        OP_LOAD8_AT => 0x2d
+        OP_STORE32_AT => 0x36
+        OP_STORE64_AT => 0x37
+        OP_STORE8_AT => 0x3a
+        _ => 0
+    }
+}
+/// How far from b that access is.
+priv fn near_offset(w: u64) -> u64 { number(w) + ((w >> 8) & 0xff) }
 priv fn size_of(op: u8) -> u64 {
     match op {
         0x2c | 0x2d | 0x30 | 0x3a => 1
@@ -1284,8 +1315,19 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
 priv fn Gen.access_at(mut g: Gen, code: [u64], end: u64, op: u8, b: u32, offset: u64, a: u32, value: u32) {
     let r = g.low(b)
     let more = offset + size_of(op)
-    let far = if more <= g.safe[r] { more } else { g.farthest(code, end, b, more) }
+    let far = if more <= g.safe[r] { more } else {
+        let (far, _) = g.farthest(code, end, b, more, 0)
+        far
+    }
     g.access(op, r, g.is_clean(b, r), offset, far, a, value)
+}
+/// Whether an access to slot b + the number n, which ends `more` from b, can be done as one with an offset. That is when it
+/// needs no check, or when an access near it is so close to b that b is surely an address. Otherwise b may be a negative
+/// index and the number an array's address, and the interpreter would have to do all of them.
+priv fn Gen.close(mut g: Gen, code: [u64], end: u64, b: u32, more: u64, n: u64) -> bool {
+    if more <= g.safe[g.low(b)] { return true }
+    let (_, low) = g.farthest(code, end, b, more, n)
+    low < CLOSE
 }
 /// The register with a value to store.
 priv fn Gen.stored(mut g: Gen, op: u8, a: u32) -> u32 {
@@ -1792,6 +1834,9 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
                 _ => 0x3a
             }
             let value = if kind >= 0x36 { g.stored(kind, a) } else if kind != 0x2d && g.for_float(m.code, end, a) { 1 } else { 0 }
+            if near_kind(w) != 0 && g.close(m.code, end, b, near_offset(w) + size_of(kind), number(w)) {
+                return g.access_at(m.code, end, kind, b, near_offset(w), a, value)
+            }
             let x = g.low(b)
             if op == OP_LOAD32_AT || op == OP_LOAD64_AT || op == OP_LOAD8_AT || op == OP_STORE32_AT || op == OP_STORE64_AT || op == OP_STORE8_AT {
                 g.add(16, x, sl(number(w)), false)

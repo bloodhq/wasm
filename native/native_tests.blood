@@ -28,6 +28,11 @@ const BOTH: str = "0061736d0100000001060160017f017e03020100050301000107050101660
 /// 1, 2, 4 or 8 bytes for 0 to 3 in the upper half.
 const EDGES: str = "0061736d0100000001060160017e017e030201000503010000070501016600000a56015401017f2000a7210102400240024002402000422088a70e03000102030b200141053a000020013100000f0b200141053b010020013301000f0b2001410536020020013502000f0b2001420537030020012903000b"
 
+/// (memory 1) with the bytes 1 to 16 at its start, and (func (export "f") (param i64) (result i64)). For b, the lower half:
+/// the sum of the 8 bytes at b + 24, b + 16, b + 8 and b if the upper half is 0, else those at b + 24 less those at b + 16.
+/// The additions are i32.add, which starts at 0 again after 4 GB.
+const SHARED: str = "0061736d0100000001060160017e017e030201000503010001070501016600000a46014401017f2000a72101200042208850047e200141186a290300200141106a2903007c200141086a29030020012903007c7c05200141186a290300200141106a2903007d0b0b0b16010041000b100102030405060708090a0b0c0d0e0f10"
+
 fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8> needs { Machine } {
     let .Some(.Function(f)) = s.exported(inst, "f") else { return .Err(0) }
     let .Some(t) = s.begin(f) else { return .Err(1) }
@@ -192,6 +197,34 @@ test "native: the first and last bytes of memories" {
                     if at + n <= size { assert got is .Ok(x) && x == 5 } else { assert got is .Err(wasm.TRAP_MEMORY) }
                 }
             }
+        }
+    } }
+}
+
+test "native: loads near each other with one check" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let b: Vec<u8> = []
+        let _ = b.push_hex_decoded(SHARED)?
+        let m = wasm.compile(b, 0)?
+        let .Some(code) = compile(m) { => true } else { assert false }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        let inst = s.instantiate(k, []).0
+        let first: u64 = 0x0807_0605_0403_0201
+        let second: u64 = 0x100f_0e0d_0c0b_0a09
+        let two: u64 = 1 << 32
+        let good: [(u64, u64); 5] = [(0, first + second), (8, second), (65536 - 32, 0), (two | (65536 - 32), 0), (two | 0xffff_fff0, second - first)]
+        for (x, want) in good {
+            assert answer(mut s, codes, inst, x) is .Ok(y) && y == want
+            assert answer(mut s, Codes {}, inst, x) is .Ok(y) && y == want
+        }
+        for x in [65536u64 - 31, 65536, 0xffff_fff0, 0xffff_ffe8, two | (65536 - 31), two | 0xffff_ffe8] {
+            assert answer(mut s, codes, inst, x) is .Err(wasm.TRAP_MEMORY)
+            assert answer(mut s, Codes {}, inst, x) is .Err(wasm.TRAP_MEMORY)
         }
     } }
 }

@@ -33,6 +33,16 @@ wait $ours; wait $compiled
 # The memory isn't exported, so V8 doesn't show it.
 if cmp "$out/joins.ours" "$out/joins.compiled" && diff <(grep -v '^  memory' "$out/joins.ours") "$out/joins.v8" >"$out/joins.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/joins.ours") calls do the same"; else echo "FAILED: see $out/joins.diff"; failed=1; fi
 
+echo "3,000 modules with loads and stores near the memory's ends, here and in V8"
+mkdir "$out/memory"
+seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/memory"
+find "$out/memory" -name '*.wasm' | sort >"$out/memory.list"
+build/fuzz run "$out/memory.list" >"$out/memory.ours" & ours=$!
+build/fuzz --compile run "$out/memory.list" >"$out/memory.compiled" & compiled=$!
+node tests/fuzz/run.mjs "$out/memory.list" >"$out/memory.v8"
+wait $ours; wait $compiled
+if cmp "$out/memory.ours" "$out/memory.compiled" && cmp "$out/memory.ours" "$out/memory.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/memory.ours") calls do the same"; else echo "FAILED: see $out/memory.*"; failed=1; fi
+
 echo "300,000 damaged modules, in both modes"
 jobs=()
 for mode in "" --compile; do for k in 0 1 2; do
