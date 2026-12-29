@@ -2391,28 +2391,28 @@ priv fn Gen.hand_over(mut g: Gen, f: u64, out: (u64, [u32]) -> () from { out }) 
     g.code.clear()
 }
 
-/// Makes the lists long enough for most of the largest function, as the system often keeps the memory that a list leaves
-/// behind when it grows.
-priv fn Gen.room(mut g: Gen, m: Module) {
-    let most: u64 = 0
-    for f in m.imported_funcs.to_u64()..m.entries.len() {
-        let end = if f + 1 < m.entries.len() { m.entries[f + 1].to_u64() } else { m.code.len() }
-        most = std.num.max(most, end - m.entries[f].to_u64())
-    }
-    most = std.num.min(most, MOST_LIVE)
-    g.at.reserve(most)
-    g.labels.reserve(most)
-    g.waiting.reserve(most)
-    g.live.pcs.reserve(most)
-    g.live.bits.reserve(most)
-    g.code.reserve(most * 5)
-    g.uses.reserve(most)
-    g.fixes.reserve(most / 3)
-    g.exits.reserve(most / 3)
-    g.owing.reserve(most / 2)
-    g.kept.reserve(most / 2)
-    g.states.reserve(most / 4)
-    g.jumps.reserve(most / 3)
+/// The address space that a large list for a while gets. macOS keeps the memory of smaller blocks when they are freed. It
+/// takes back blocks of this size at once, and what isn't used of them takes no memory.
+pub const FOR_A_WHILE: u64 = 1 << 32
+/// A module with fewer words doesn't leave much memory behind, and getting the address space takes time.
+priv const LARGE: u64 = 50_000
+/// Room for the lists that a large function makes long.
+priv fn Gen.room(mut g: Gen) {
+    g.code.reserve(FOR_A_WHILE / 4)
+    g.at.reserve(FOR_A_WHILE / 4)
+    g.labels.reserve(FOR_A_WHILE / 4)
+    g.waiting.reserve(FOR_A_WHILE / 4)
+    g.live.pcs.reserve(FOR_A_WHILE / 4)
+    g.live.bits.reserve(FOR_A_WHILE / 8)
+    g.uses.reserve(FOR_A_WHILE / 12)
+    g.jumps.reserve(FOR_A_WHILE / 16)
+    g.kept.reserve(FOR_A_WHILE / 16)
+    g.owing.reserve(FOR_A_WHILE / 16)
+    g.states.reserve(FOR_A_WHILE / 32)
+    g.fixes.reserve(FOR_A_WHILE / 32)
+    g.exits.reserve(FOR_A_WHILE / 32)
+    g.calls.reserve(FOR_A_WHILE / 32)
+    g.tally.reserve(FOR_A_WHILE / 32)
 }
 
 /// Makes machine code for the module, as long as `go_on` says so. `out` gets it in pieces: where one goes, in words, and
@@ -2425,7 +2425,7 @@ pub fn generate(m: Module, unchecked: bool, go_on: () -> bool from { go_on }, ou
     let marks = Vec.filled<u64>(m.code.len() / 64 + 1, 0)
     // Room for all, which takes no memory before it is used. Growing would leave the smaller ones behind.
     let entries: Vec<u32> = Vec.with_capacity(m.code.len())
-    g.room(m)
+    if m.code.len() >= LARGE { g.room() }
     let entry = g.frame()
     let first = m.imported_funcs.to_u64()
     g.natives = Vec.filled<u32>(m.funcs.len(), 0)

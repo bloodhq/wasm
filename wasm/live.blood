@@ -6,7 +6,7 @@ namespace wasm
 /// More slots than these, in words of 64, are always live.
 priv const MOST_WORDS: u64 = 16
 /// With more words than this for a function, all slots are live everywhere.
-const MOST_LIVE: u64 = 250_000
+priv const MOST_LIVE: u64 = 250_000
 /// How often the code is gone through. Each loop in a loop may need one more.
 priv const ROUNDS: u32 = 10
 

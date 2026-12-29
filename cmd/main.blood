@@ -84,11 +84,18 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
     job
 }
 
+/// Reads and checks the file. Its memory is free again after this.
+priv fn load(path: str, until: u64) -> Option<wasm.Module> needs { std.sys.Clock, std.sys.Fs } fails { wasm.Bad, std.sys.IoError } {
+    let file = std.bytes.Bytes.new()
+    // Only for macOS: Linux may refuse this much.
+    if native.supported() { file = std.bytes.Bytes.with_capacity(wasm.FOR_A_WHILE) }
+    std.sys.Fs.read_into(path, mut file)?
+    wasi.load(file.view_of(), until)?
+}
 priv fn start(mut job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
-    let file = std.sys.Fs.read(job.file)?
-    if !job.compile { return wasi.run(file, job.o)? }
     let until = job.o.until()
-    let .Some(m) = wasi.load(file, until)? else { return wasi.late() }
+    let .Some(m) = load(job.file, until)? else { return wasi.late() }
+    if !job.compile { return wasi.run_module(move m, job.o, until) { _, _, _, _, _, _ => false }? }
     let codes = native.Codes {}
     defer codes.drop()
     if native.compile_unchecked(m, { => until == std.u64.MAX || std.sys.Clock.now() < until }) is .Some(code) { codes.set(0, move code) }
