@@ -45,6 +45,17 @@ node tests/fuzz/run.mjs "$out/memory.list" >"$out/memory.v8"
 wait $ours; wait $compiled; wait $unchecked
 if cmp "$out/memory.ours" "$out/memory.compiled" && cmp "$out/memory.ours" "$out/memory.unchecked" && cmp "$out/memory.ours" "$out/memory.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/memory.ours") calls do the same"; else echo "FAILED: see $out/memory.*"; failed=1; fi
 
+echo "3,000 modules with constants in loops, here and in V8"
+mkdir "$out/numbers"
+seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/numbers.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/numbers"
+find "$out/numbers" -name '*.wasm' | sort >"$out/numbers.list"
+build/fuzz run "$out/numbers.list" >"$out/numbers.ours" & ours=$!
+build/fuzz --compile run "$out/numbers.list" >"$out/numbers.compiled" & compiled=$!
+build/fuzz --unchecked run "$out/numbers.list" >"$out/numbers.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/numbers.list" >"$out/numbers.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/numbers.ours" "$out/numbers.compiled" && cmp "$out/numbers.ours" "$out/numbers.unchecked" && cmp "$out/numbers.ours" "$out/numbers.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/numbers.ours") calls do the same"; else echo "FAILED: see $out/numbers.*"; failed=1; fi
+
 echo "300,000 damaged modules, in both modes"
 jobs=()
 for mode in "" --compile; do for k in 0 1 2; do
