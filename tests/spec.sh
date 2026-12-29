@@ -50,6 +50,6 @@ done <<<"$sets"
 for j in ${jobs[@]+"${jobs[@]}"}; do wait "$j"; done
 
 mkdir -p build
-"$blood" build spec.main -o build/spec-runner
+"$blood" build spec.main ${TARGET:+--target "$TARGET"} -o build/spec-runner
 # With COMPILE=1, as machine code.
-exec build/spec-runner ${COMPILE:+--compile} "$dir" "$@"
+exec ${RUN:-} build/spec-runner ${COMPILE:+--compile} "$dir" "$@"

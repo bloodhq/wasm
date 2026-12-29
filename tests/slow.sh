@@ -4,14 +4,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
-"$blood" build blood_wasm.main -o build/blood-wasm
+"$blood" build blood_wasm.main ${TARGET:+--target "$TARGET"} -o build/blood-wasm
 python3 tests/slow/generate.py build/slow
 exec python3 - <<'P'
 import glob, os, subprocess, sys, time
 failed = 0
 for f in sorted(glob.glob("build/slow/*.wasm")):
     start = time.monotonic()
-    try: r = subprocess.run(["build/blood-wasm", "run", *(["--compile"] if os.environ.get("COMPILE") else []), "--timeout", "2", f], capture_output=True, text=True, timeout=20)
+    try: r = subprocess.run([*os.environ.get("RUN", "").split(), "build/blood-wasm", "run", *(["--compile"] if os.environ.get("COMPILE") else []), "--timeout", "2", f], capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired: r = None
     took = time.monotonic() - start
     # A second more, as other programs use this machine too.
