@@ -49,182 +49,262 @@ fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8>
     out
 }
 
+/// (memory 1 5) (func (export "f") (param i64) (result i64) grows the memory by the pages in the upper half, if any: 99 if
+/// that fails. Then it adds 1 to the 8 bytes at the lower half and 8, and loads them.
+const GROWS: str = "0061736d0100000001060160017e017e03020100050401010105070501016600000a38013601017f2000422088a704402000422088a74000417f46044042e3000f0b0b2000a721012001200129030842017c37030820012903080b"
+
+fn made(m: wasm.Module, unchecked: bool) -> Option<Code> needs { Machine } {
+    if unchecked { compile_unchecked(m) { => true } } else { compile(m) { => true } }
+}
+priv fn two_modules_of_a_store_with_traps(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let insts: Vec<u32> = []
+    for hex in [SUM, DIVIDE] {
+        let b: Vec<u8> = []
+        let _ = b.push_hex_decoded(hex)?
+        let m = wasm.compile(b, 0)?
+        let .Some(code) = made(m, unchecked) else { assert false }
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        insts.push(s.instantiate(k, []).0)
+    }
+    assert answer(mut s, codes, insts[0], 65536) is .Ok(x) && x == 65536 * 7
+    assert answer(mut s, codes, insts[0], 65537) is .Err(wasm.TRAP_MEMORY)
+    assert answer(mut s, codes, insts[1], 7) is .Ok(x) && x == 14
+    assert answer(mut s, codes, insts[1], 0) is .Err(wasm.TRAP_DIVIDE)
+    // A module without machine code is interpreted.
+    assert answer(mut s, Codes {}, insts[1], 7) is .Ok(x) && x == 14
+}
 test "native: two modules of a store, with traps" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
-        let s = wasm.Store {}
-        let codes = Codes {}
-        defer codes.drop()
-        let insts: Vec<u32> = []
-        for hex in [SUM, DIVIDE] {
-            let b: Vec<u8> = []
-            let _ = b.push_hex_decoded(hex)?
-            let m = wasm.compile(b, 0)?
-            let .Some(code) = compile(m) { => true } else { assert false }
-            let k = s.add_module(move m)
-            codes.set(k, move code)
-            insts.push(s.instantiate(k, []).0)
-        }
-        assert answer(mut s, codes, insts[0], 65536) is .Ok(x) && x == 65536 * 7
-        assert answer(mut s, codes, insts[0], 65537) is .Err(wasm.TRAP_MEMORY)
-        assert answer(mut s, codes, insts[1], 7) is .Ok(x) && x == 14
-        assert answer(mut s, codes, insts[1], 0) is .Err(wasm.TRAP_DIVIDE)
-        // A module without machine code is interpreted.
-        assert answer(mut s, Codes {}, insts[1], 7) is .Ok(x) && x == 14
-    } }
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { two_modules_of_a_store_with_traps(unchecked)? } } }
 }
 
+priv fn loops_with_slots_in_registers(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(LOOPS)?
+    let m = wasm.compile(b, 0)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let inst = s.instantiate(k, []).0
+    let want: [(u64, u64); 5] = [(0, 4602678818655645958), (2, 13870347979970261177), (9, 4433312113924019630), (10, 9088153963745615623), (1000, 518422660279802580)]
+    for (n, x) in want {
+        assert answer(mut s, codes, inst, n) is .Ok(y) && y == x
+        assert answer(mut s, Codes {}, inst, n) is .Ok(y) && y == x
+    }
+}
 test "native: loops with slots in registers" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
-        let b: Vec<u8> = []
-        let _ = b.push_hex_decoded(LOOPS)?
-        let m = wasm.compile(b, 0)?
-        let .Some(code) = compile(m) { => true } else { assert false }
-        let s = wasm.Store {}
-        let codes = Codes {}
-        defer codes.drop()
-        let k = s.add_module(move m)
-        codes.set(k, move code)
-        let inst = s.instantiate(k, []).0
-        let want: [(u64, u64); 5] = [(0, 4602678818655645958), (2, 13870347979970261177), (9, 4433312113924019630), (10, 9088153963745615623), (1000, 518422660279802580)]
-        for (n, x) in want {
-            assert answer(mut s, codes, inst, n) is .Ok(y) && y == x
-            assert answer(mut s, Codes {}, inst, n) is .Ok(y) && y == x
-        }
-    } }
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { loops_with_slots_in_registers(unchecked)? } } }
 }
 
+priv fn copies_fills_arguments_and_results(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(CALLS)?
+    let m = wasm.compile(b, 10)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let inst = s.instantiate(k, []).0
+    let all: u64 = 0
+    let plain: u64 = 0
+    for n in 0..130 {
+        let .Ok(x) = answer(mut s, codes, inst, n) else { assert false }
+        let .Ok(y) = answer(mut s, Codes {}, inst, n) else { assert false }
+        all = (all ^ x) << 1 | all >> 63
+        plain = (plain ^ y) << 1 | plain >> 63
+    }
+    assert plain == 2908727227237179701
+    assert all == 2908727227237179701
+}
 test "native: copies, fills, arguments and results" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
-        let b: Vec<u8> = []
-        let _ = b.push_hex_decoded(CALLS)?
-        let m = wasm.compile(b, 10)?
-        let .Some(code) = compile(m) { => true } else { assert false }
-        let s = wasm.Store {}
-        let codes = Codes {}
-        defer codes.drop()
-        let k = s.add_module(move m)
-        codes.set(k, move code)
-        let inst = s.instantiate(k, []).0
-        let all: u64 = 0
-        let plain: u64 = 0
-        for n in 0..130 {
-            let .Ok(x) = answer(mut s, codes, inst, n) else { assert false }
-            let .Ok(y) = answer(mut s, Codes {}, inst, n) else { assert false }
-            all = (all ^ x) << 1 | all >> 63
-            plain = (plain ^ y) << 1 | plain >> 63
-        }
-        assert plain == 2908727227237179701
-        assert all == 2908727227237179701
-    } }
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { copies_fills_arguments_and_results(unchecked)? } } }
 }
 
-test "native: values only in registers when it stops" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
-        let b: Vec<u8> = []
-        let _ = b.push_hex_decoded(JOINS)?
-        let m = wasm.compile(b, 0)?
-        let .Some(code) = compile(m) { => true } else { assert false }
-        let s = wasm.Store {}
-        let codes = Codes {}
-        defer codes.drop()
-        let k = s.add_module(move m)
-        codes.set(k, move code)
-        let want: [(u64, u64); 4] = [(0, 2825498485554554559), (1, 12097512916850769758), (7, 12097512917022544664), (1000, 2825498485554554559)]
-        for (n, x) in want {
-            // The fuel is up at each branch and call once.
-            for fuel in 0..150 {
-                let inst = s.instantiate(k, []).0
-                let .Some(.Function(f)) = s.exported(inst, "f") else { assert false }
-                let .Some(t) = s.begin(f) else { assert false }
-                t.stack[0] = n
-                t.place.fuel = fuel
-                loop {
-                    match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
-                        .Done => break
-                        .Tick => {}
-                        _ => assert false
-                    }
-                }
-                assert t.stack[0] == x
-                s.finish(mut t)
-            }
-        }
-    } }
-}
-
-test "native: a join with a value in registers of both kinds" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
-        let b: Vec<u8> = []
-        let _ = b.push_hex_decoded(BOTH)?
-        let m = wasm.compile(b, 0)?
-        let .Some(code) = compile(m) { => true } else { assert false }
-        let s = wasm.Store {}
-        let codes = Codes {}
-        defer codes.drop()
-        let k = s.add_module(move m)
-        codes.set(k, move code)
-        let inst = s.instantiate(k, []).0
-        assert answer(mut s, codes, inst, 0) is .Ok(x) && x == 0x3ff0_0000_0000_0000
-    } }
-}
-
-test "native: the first and last bytes of memories" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
-        for pages in [0u64, 1, 2] {
-            let b: Vec<u8> = []
-            let _ = b.push_hex_decoded(EDGES)?
-            // The memory's section is 05 03 01 00 and the number of pages.
-            for i in 0..b.len() - 4 { if b[i] == 5 && b[i + 1] == 3 && b[i + 2] == 1 && b[i + 3] == 0 { b[i + 4] = pages.to_u8() } }
-            let m = wasm.compile(b, 0)?
-            let .Some(code) = compile(m) { => true } else { assert false }
-            let s = wasm.Store {}
-            let codes = Codes {}
-            defer codes.drop()
-            let k = s.add_module(move m)
-            codes.set(k, move code)
+priv fn values_only_in_registers_when_it_stops(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(JOINS)?
+    let m = wasm.compile(b, 0)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let want: [(u64, u64); 4] = [(0, 2825498485554554559), (1, 12097512916850769758), (7, 12097512917022544664), (1000, 2825498485554554559)]
+    for (n, x) in want {
+        // The fuel is up at each branch and call once.
+        for fuel in 0..150 {
             let inst = s.instantiate(k, []).0
-            let size: u64 = pages * 65536
-            for how in 0..4 {
-                let n: u64 = 1 << how
-                for at in [0u64, 1, size - std.num.min(size, n), size - std.num.min(size, n) + 1, size, 0xffff_fff8, 0xffff_ffff] {
-                    let got = answer(mut s, codes, inst, how << 32 | at)
-                    if at + n <= size { assert got is .Ok(x) && x == 5 } else { assert got is .Err(wasm.TRAP_MEMORY) }
+            let .Some(.Function(f)) = s.exported(inst, "f") else { assert false }
+            let .Some(t) = s.begin(f) else { assert false }
+            t.stack[0] = n
+            t.place.fuel = fuel
+            loop {
+                match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+                    .Done => break
+                    .Tick => {}
+                    _ => assert false
                 }
             }
+            assert t.stack[0] == x
+            s.finish(mut t)
         }
-    } }
+    }
+}
+test "native: values only in registers when it stops" {
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { values_only_in_registers_when_it_stops(unchecked)? } } }
 }
 
-test "native: loads near each other with one check" {
-    provide { std.Unsafe } { provide { Machine } {
-        if !supported() { return }
+priv fn a_join_with_a_value_in_registers_of_both_kinds(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(BOTH)?
+    let m = wasm.compile(b, 0)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let inst = s.instantiate(k, []).0
+    assert answer(mut s, codes, inst, 0) is .Ok(x) && x == 0x3ff0_0000_0000_0000
+}
+test "native: a join with a value in registers of both kinds" {
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { a_join_with_a_value_in_registers_of_both_kinds(unchecked)? } } }
+}
+
+priv fn the_first_and_last_bytes_of_memories(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    for pages in [0u64, 1, 2] {
         let b: Vec<u8> = []
-        let _ = b.push_hex_decoded(SHARED)?
+        let _ = b.push_hex_decoded(EDGES)?
+        // The memory's section is 05 03 01 00 and the number of pages.
+        for i in 0..b.len() - 4 { if b[i] == 5 && b[i + 1] == 3 && b[i + 2] == 1 && b[i + 3] == 0 { b[i + 4] = pages.to_u8() } }
         let m = wasm.compile(b, 0)?
-        let .Some(code) = compile(m) { => true } else { assert false }
-        let s = wasm.Store {}
+        let .Some(code) = made(m, unchecked) else { assert false }
+        let s = wasm.Store { reserve: unchecked }
         let codes = Codes {}
         defer codes.drop()
         let k = s.add_module(move m)
         codes.set(k, move code)
         let inst = s.instantiate(k, []).0
-        let first: u64 = 0x0807_0605_0403_0201
-        let second: u64 = 0x100f_0e0d_0c0b_0a09
-        let two: u64 = 1 << 32
-        let good: [(u64, u64); 5] = [(0, first + second), (8, second), (65536 - 32, 0), (two | (65536 - 32), 0), (two | 0xffff_fff0, second - first)]
-        for (x, want) in good {
-            assert answer(mut s, codes, inst, x) is .Ok(y) && y == want
-            assert answer(mut s, Codes {}, inst, x) is .Ok(y) && y == want
+        let size: u64 = pages * 65536
+        for how in 0..4 {
+            let n: u64 = 1 << how
+            for at in [0u64, 1, size - std.num.min(size, n), size - std.num.min(size, n) + 1, size, 0xffff_fff8, 0xffff_ffff] {
+                let got = answer(mut s, codes, inst, how << 32 | at)
+                if at + n <= size { assert got is .Ok(x) && x == 5 } else { assert got is .Err(wasm.TRAP_MEMORY) }
+            }
         }
-        for x in [65536u64 - 31, 65536, 0xffff_fff0, 0xffff_ffe8, two | (65536 - 31), two | 0xffff_ffe8] {
-            assert answer(mut s, codes, inst, x) is .Err(wasm.TRAP_MEMORY)
-            assert answer(mut s, Codes {}, inst, x) is .Err(wasm.TRAP_MEMORY)
+    }
+}
+test "native: the first and last bytes of memories" {
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { the_first_and_last_bytes_of_memories(unchecked)? } } }
+}
+
+priv fn loads_near_each_other_with_one_check(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(SHARED)?
+    let m = wasm.compile(b, 0)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let inst = s.instantiate(k, []).0
+    let first: u64 = 0x0807_0605_0403_0201
+    let second: u64 = 0x100f_0e0d_0c0b_0a09
+    let two: u64 = 1 << 32
+    let good: [(u64, u64); 5] = [(0, first + second), (8, second), (65536 - 32, 0), (two | (65536 - 32), 0), (two | 0xffff_fff0, second - first)]
+    for (x, want) in good {
+        assert answer(mut s, codes, inst, x) is .Ok(y) && y == want
+        assert answer(mut s, Codes {}, inst, x) is .Ok(y) && y == want
+    }
+    for x in [65536u64 - 31, 65536, 0xffff_fff0, 0xffff_ffe8, two | (65536 - 31), two | 0xffff_ffe8] {
+        assert answer(mut s, codes, inst, x) is .Err(wasm.TRAP_MEMORY)
+        assert answer(mut s, Codes {}, inst, x) is .Err(wasm.TRAP_MEMORY)
+    }
+}
+test "native: loads near each other with one check" {
+    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { loads_near_each_other_with_one_check(unchecked)? } } }
+}
+
+/// Function f with x; the host lets a memory have `most` pages.
+fn grown(mut s: wasm.Store, codes: Codes, inst: u32, x: u64, most: u64) -> Result<u64, u8> needs { Machine } {
+    let .Some(.Function(f)) = s.exported(inst, "f") else { return .Err(0) }
+    let .Some(t) = s.begin(f) else { return .Err(1) }
+    t.stack[0] = x
+    let out: Result<u64, u8> = loop {
+        match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+            .Done => break .Ok(t.stack[0])
+            .Trap(why) => break .Err(why)
+            .Grow { memory, pages, to } => {
+                let had = s.memories[memory].data.len() / wasm.PAGE
+                t.stack[to] = if had + pages > most { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
+            }
+            _ => {}
         }
+    }
+    s.finish(mut t)
+    out
+}
+priv fn memories_that_grow(unchecked: bool, reserve: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(GROWS)?
+    let m = wasm.compile(b, 0)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let inst = s.instantiate(k, []).0
+    let page: u64 = 65536
+    let one: u64 = 1 << 32
+    assert grown(mut s, codes, inst, page - 16, 5) is .Ok(1)
+    assert grown(mut s, codes, inst, page - 15, 5) is .Err(wasm.TRAP_MEMORY)
+    // By the program: the new page can be used, and no more.
+    assert grown(mut s, codes, inst, one | page, 5) is .Ok(1)
+    assert grown(mut s, codes, inst, 2 * page - 16, 5) is .Ok(1)
+    assert grown(mut s, codes, inst, 2 * page - 15, 5) is .Err(wasm.TRAP_MEMORY)
+    // The host refuses it, then the memory's maximum does.
+    assert grown(mut s, codes, inst, one | 2 * page, 2) is .Ok(99)
+    assert grown(mut s, codes, inst, 2 * page, 5) is .Err(wasm.TRAP_MEMORY)
+    assert grown(mut s, codes, inst, one * 4, 100) is .Ok(99)
+    assert grown(mut s, codes, inst, one * 0xffff_ffff, 100) is .Ok(99)
+    assert grown(mut s, codes, inst, 2 * page, 5) is .Err(wasm.TRAP_MEMORY)
+    // By the host, while nothing runs.
+    let d = s.instances[inst].memory
+    assert s.grow_memory(d, 1) is .Some(2)
+    assert grown(mut s, codes, inst, 2 * page, 5) is .Ok(1)
+    assert grown(mut s, codes, inst, page - 16, 5) is .Ok(2)
+    assert grown(mut s, codes, inst, 3 * page - 15, 5) is .Err(wasm.TRAP_MEMORY)
+    assert grown(mut s, codes, inst, one * 2 | 4 * page, 5) is .Ok(1)
+    assert grown(mut s, codes, inst, 5 * page - 15, 5) is .Err(wasm.TRAP_MEMORY)
+    assert grown(mut s, codes, inst, 0xffff_ffff, 5) is .Err(wasm.TRAP_MEMORY)
+    assert s.grow_memory(d, 1) is .None
+}
+test "native: memories that grow" {
+    provide { std.Unsafe } { provide { Machine } {
+        memories_that_grow(false, false)?
+        memories_that_grow(false, true)?
+        memories_that_grow(true, true)?
+        // Without address space the module is interpreted.
+        memories_that_grow(true, false)?
     } }
 }

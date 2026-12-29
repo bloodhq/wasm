@@ -3,7 +3,7 @@
 # rustc with the target wasm32-wasip1, wat2wasm and wasmtime. Everything it makes is in build/wasi.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+blood=${BLOOD:-$HOME/.plasma/bin/plasma}; [ -x "$blood" ] || blood=$(command -v "$blood" || echo blood)
 # With COMPILE=1, as machine code.
 out=$PWD/build/wasi${COMPILE:+.compiled} run="$PWD/build/blood-wasm run${COMPILE:+ --compile}"
 mkdir -p "$out/bin"

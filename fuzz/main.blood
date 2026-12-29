@@ -1,6 +1,6 @@
 namespace fuzz
 
-// With --compile first, the modules run as machine code.
+// With --compile first, the modules run as machine code, with --unchecked as machine code without checks.
 // fuzz run LIST: runs every exported function of the modules that the file LIST names, and prints what each call does,
 // in the same words as tests/fuzz/run.mjs.
 // fuzz check LIST: prints whether each module is valid.
@@ -99,18 +99,19 @@ fn hash(b: [u8]) -> u32 {
 }
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
-fn explore(move m: wasm.Module, compile: bool, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
+priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
     if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
         if im.ext.kind != wasm.FUNCTION { return true }
         given.push(.Host)
     }
-    let s = wasm.Store { table_room: ELEMENTS }
+    let s = wasm.Store { reserve, table_room: ELEMENTS }
     let codes = native.Codes {}
     defer codes.drop()
     if compile {
-        let .Some(code) = native.compile(m) { => true } else {
+        let made: Option<native.Code> = if reserve { native.compile_unchecked(m) { => true } } else { native.compile(m) { => true } }
+        let .Some(code) = made else {
             out.push_str("  no machine code\n")
             return true
         }
@@ -204,7 +205,8 @@ fn damaged(b: [u8], n: u64) -> Vec<u8> {
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
-        let compile = args[0] == "--compile"
+        let reserve = args[0] == "--unchecked"
+        let compile = reserve || args[0] == "--compile"
         if compile { let _ = args.try_remove(0) }
         let files = std.sys.Fs.read_text(args[1])?.trim().split("\n")
         let out = std.bytes.Bytes.new()
@@ -221,7 +223,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 }
                 if (try wasm.compile(b, ELEMENTS)) is .Ok(m) {
                     valid += 1
-                    if !explore(move m, compile, mut out) { long += 1 }
+                    if !explore(move m, compile, reserve, mut out) { long += 1 }
                     out.clear()
                 }
             }
@@ -237,7 +239,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                         continue
                     }
                     out.push_str("$f\n")
-                    if !explore(move m, compile, mut out) { out.push_str("  long\n") }
+                    if !explore(move m, compile, reserve, mut out) { out.push_str("  long\n") }
                 }
             }
             std.sys.Stdio.write_out(out.view_of())?

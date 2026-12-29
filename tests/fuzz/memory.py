@@ -28,16 +28,21 @@ def access(b):
 def body(d):
     out=[]
     for _ in range(R.randrange(3,9)):
-        k=R.randrange(14); b=R.randrange(3)
+        k=R.randrange(18); b=R.randrange(3)
         if d and k==0: out.append(f"(if (i32.and (i32.wrap_i64 (local.get 4)) (i32.const 1)) (then {body(d-1)}) (else {body(d-1)}))")
         elif d and k==1: out.append(f"(local.set {4+d} (i32.const 0)) (loop {body(d-1)} (local.set {b} (i32.add (local.get {b}) (i32.const {R.choice([-8,4,8,800])}))) (br_if 0 (i32.lt_u (local.tee {4+d} (i32.add (local.get {4+d}) (i32.const 1))) (i32.const {R.randrange(2,9)}))))")
         elif k==2: out.append(f"(local.set {b} (i32.add (local.get {R.randrange(3)}) (i32.const {R.choice([-16,-1,1,12,4096])})))")
+        elif k==4: out.append(f"(local.set {b} (local.get {R.randrange(3)}))")
+        # A call's arguments and result are where the caller had other values.
+        elif k==5: out.append(f"(local.set {R.choice([b,3])} (call $h (local.get {b}) {address(R.randrange(3))} (i32.const {near()})))")
+        elif d and k==6: out.append(f"(block {body(d-1)} (br_if 0 (i32.and (i32.wrap_i64 (local.get 4)) (i32.const 2))) {body(d-1)})")
         # The address is overwritten by what it loads.
-        elif k==3: out.append(f"(local.set {b} (i32.and (i32.load{offset()} {address(b)}) (i32.const 65535)))")
+        elif k==3: out.append(f"(local.set {b} (i32.load{R.choice(['8_u','16_u'])}{offset()} (local.get {b})))")
         else: out.append(access(b))
     return ' '.join(out)
 n=8
 fs=' '.join(f"(func $g{i} (param i32 i32 i32 i32) (result i64) (local i64 i32 i32) {body(2)} (local.get 4))" for i in range(n))
 es=' '.join(f'(func (export "f{i}") (result i64) (call $g{i} {" ".join(f"(i32.const {start()})" for _ in range(3))} (i32.const 0)))' for i in range(n))
 data=''.join('\\%02x'%R.randrange(256) for _ in range(256))
-print(f'(module (memory (export "m") 1) (data (i32.const 0) "{data}") (data (i32.const 65280) "{data}") {fs} {es})')
+h='(func $h (param i32 i32 i32) (result i32) (local i32) (local.set 3 (i32.add (local.get 0) (local.get 2))) (if (result i32) (i32.and (local.get 1) (i32.const 4)) (then (local.get 3)) (else (i32.sub (local.get 0) (local.get 2)))))'
+print(f'(module (memory (export "m") 1) (data (i32.const 0) "{data}") (data (i32.const 65280) "{data}") {h} {fs} {es})')

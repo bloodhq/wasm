@@ -46,15 +46,24 @@ pub const CTX_FIRST: u64 = 8
 /// How many elements table 0 has.
 pub const CTX_ELEMENTS: u64 = 9
 // Addresses, which the code puts there itself.
-const CTX_TABLE: u64 = 10
-const CTX_FUNCS: u64 = 11
-const CTX_GLOBALS: u64 = 12
-pub const CTX_WORDS: u64 = 13
+/// How many bytes from the memory's start can be used at the moment. Those from there to `ROOM` are protected.
+pub const CTX_OPEN: u64 = 10
+const CTX_TABLE: u64 = 11
+const CTX_FUNCS: u64 = 12
+const CTX_GLOBALS: u64 = 13
+pub const CTX_WORDS: u64 = 14
+
+/// The word at `HEADER` in code whose loads and stores aren't checked. The next two are where their list is and how many
+/// there are. For each, in order, it has the places of the instruction and of what to do if that fails, in words.
+pub const UNCHECKED: u32 = 0x6564_6f63
+pub const HEADER: u64 = 2
 
 /// Machine code for a module.
 pub struct Machine {
     /// How many words it has.
     pub size: u64 = 0
+    /// How many words follow at `MOST_CODE`: the list of the loads and stores without checks.
+    pub listed: u64 = 0
     /// For each word of the interpreter's code: where the machine code for it starts, in bytes, or 0 if that can't be
     /// entered from outside. At 0 is code that leaves one instruction to the interpreter.
     pub at: Vec<u32> = []
@@ -71,7 +80,8 @@ priv const NEAR: u64 = 8000
 /// How far behind an exit may be, in words, before it has to be placed.
 priv const EXITS: u64 = 100_000
 /// The most words that `generate` makes.
-pub const MOST_CODE: u64 = 30_000_000
+/// These are whole pages of 16 KB, as the list of `HEADER` starts there.
+pub const MOST_CODE: u64 = 7324 * 4096
 
 /// What a register has of a slot: all 64 bits; those, and the upper half is 0; the lower half, with 0 above.
 priv const FULL: u8 = 0
@@ -123,6 +133,8 @@ priv struct Fix {
 }
 /// From this slot on, values are written to the frame at once: a write needs x16.
 priv const MOST_OWED: u32 = 4096
+/// `how` of an exit that is a load or store without a check.
+priv const FAILS: u8 = 2
 priv const FAR_JUMP: u8 = 0
 priv const NEAR_JUMP: u8 = 1
 priv const ADDRESS: u8 = 2
@@ -153,6 +165,10 @@ struct Gen {
     calls: Vec<Fix> = []
     /// Branches to code that leaves the instruction at `pc` to the interpreter. `how` is 1 at a function's start.
     exits: Vec<Fix> = []
+    /// Loads and stores aren't checked, the function's part of the list for `HEADER`, and how long the list before it is.
+    unchecked: bool = false
+    unsure: Vec<u32> = []
+    listed: u64 = 0
     held: Vec<Held> = []
     floats: Vec<Held> = []
     /// What the frame needs at the exits. The registers of floats have 32 more.
@@ -903,11 +919,15 @@ priv fn Gen.away(mut g: Gen) {
 priv fn Gen.leave_if(mut g: Gen, cond: u32) { g.leave_with(0x5400_0000 | cond) }
 /// The same with a conditional branch of any kind.
 priv fn Gen.leave_with(mut g: Gen, w: u32) {
+    g.may_leave(0)
+    g.put(w)
+}
+/// An exit at the next word, or at one soon after it.
+priv fn Gen.may_leave(mut g: Gen, how: u8) {
     let first = lo(g.owing.len())
     for h in g.held { if h.owed && g.live.at(g.pc, h.slot) { g.owing.push(h) } }
     for h in g.floats { if h.owed && g.live.at(g.pc, h.slot) { g.owing.push(Held { slot: h.slot, reg: h.reg + 32 }) } }
-    g.exits.push(Fix { at: g.here(), pc: g.pc, how: 0, zone: g.zone, first, owes: lo(g.owing.len()) - first })
-    g.put(w)
+    g.exits.push(Fix { at: g.here(), pc: g.pc, how, zone: g.zone, first, owes: lo(g.owing.len()) - first })
 }
 /// Leaves the instruction to the interpreter. The next one can be entered.
 priv fn Gen.step(mut g: Gen) {
@@ -942,7 +962,7 @@ priv fn Gen.place_exits(mut g: Gen) {
             continue
         }
         let pcs: Vec<u32> = []
-        while to < g.exits.len() && g.exits[to].how == 0 && g.exits[to].zone == e.zone && g.exits[to].pc - g.start <= 0xffff {
+        while to < g.exits.len() && g.exits[to].how != 1 && g.exits[to].zone == e.zone && g.exits[to].pc - g.start <= 0xffff {
             if to == i || g.exits[to].pc != g.exits[to - 1].pc { pcs.push(lo(g.exits[to].pc - g.start)) }
             to += 1
         }
@@ -960,12 +980,12 @@ priv fn Gen.place_exits(mut g: Gen) {
             let x = g.exits[k]
             if k > i && x.pc != g.exits[k - 1].pc { word += 1 }
             if x.owes == 0 {
-                g.code[x.at - g.base] |= near_by(x.at, word)
+                g.goes(x, word)
                 continue
             }
             // First the values that the frame doesn't have. In an instruction these only get fewer.
             if k > i && x.pc == g.exits[k - 1].pc && x.owes == g.exits[k - 1].owes {
-                g.code[x.at - g.base] |= near_by(x.at, g.here() - 1 - x.owes.to_u64())
+                g.goes(x, g.here() - 1 - x.owes.to_u64())
                 continue
             }
             g.arrive(k)
@@ -1004,9 +1024,15 @@ priv fn Gen.owed_to(mut g: Gen, e: Fix) {
 }
 /// Exit k goes to the next word.
 priv fn Gen.arrive(mut g: Gen, k: u64) {
-    let e = g.exits[k]
     let here = g.here()
-    g.code[e.at - g.base] |= near_by(e.at, here)
+    g.goes(g.exits[k], here)
+}
+priv fn Gen.goes(mut g: Gen, e: Fix, to: u64) {
+    if e.how == FAILS {
+        g.unsure.push(lo(e.at))
+        return g.unsure.push(lo(to))
+    }
+    g.code[e.at - g.base] |= near_by(e.at, to)
 }
 
 /// Whether a branch to `to` costs fuel.
@@ -1265,23 +1291,26 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
     // x16 has a sum that is only for this instruction.
     let known = r != 16 && offset + size <= g.safe[r]
     if !known {
-        g.check(r, clean, far - size, size)
-        if r != 16 { g.safe[r] = far }
+        if g.unchecked { g.may_leave(FAILS) } else { g.check(r, clean, far - size, size) }
+        if r != 16 { g.safe[r] = std.num.max(g.safe[r], far) }
     }
+    // Whether x17 has the sum already.
+    let summed = !known && !g.unchecked && far == offset + size
     // Where the address is: x19 and the lower half of r, x19 and x17, or x16 and an offset.
     let from: u32 = 0
     let near = offset % size == 0 && offset / size < 4096
-    if offset == 0 { from = 19 << 5 | r << 16 | 0x0020_4800 } else if near && (known || far != offset + size) {
+    if offset == 0 { from = 19 << 5 | r << 16 | 0x0020_4800 } else if near && !summed {
         if g.based != r {
             if clean { g.r3(0x8b00_0000, 16, 19, r) } else { g.r3(0x8b20_4000, 16, 19, r) }
             g.based = r
         }
         from = 16 << 5 | lo(offset / size) << 10 | 0x0100_0000
     } else {
-        if known || far != offset + size { g.sum(r, clean, offset) }
+        if !summed { g.sum(r, clean, offset) }
         from = 19 << 5 | 17 << 16 | 0x0020_6800
     }
     if op >= 0x36 {
+        if !known { g.fails_here() }
         if value >= 32 { return g.put((if size == 8 { 0xfc00_0000 } else { 0xbc00_0000 }) | from | (value - 32)) }
         let w: u32 = match op {
             0x36 => 0xb800_0000
@@ -1293,6 +1322,7 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
     }
     if value == 1 {
         let d = g.dest_float(a)
+        if !known { g.fails_here() }
         g.put((if size == 8 { 0xfc40_0000 } else { 0xbc40_0000 }) | from | d)
         return g.set_float(a, d)
     }
@@ -1308,14 +1338,19 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
         _ => 0xb880_0000
     }
     let d = g.dest(a)
+    if !known { g.fails_here() }
     g.put(w | from | d)
     g.set(a, d, if op == 0x29 || op == 0x30 || op == 0x32 || op == 0x34 { FULL } else { CLEAN })
+}
+/// The next word is the load or store that the last exit is for.
+priv fn Gen.fails_here(mut g: Gen) {
+    if g.unchecked { g.exits[g.exits.len() - 1].at = g.here() }
 }
 /// The same with the address in slot b.
 priv fn Gen.access_at(mut g: Gen, code: [u64], end: u64, op: u8, b: u32, offset: u64, a: u32, value: u32) {
     let r = g.low(b)
     let more = offset + size_of(op)
-    let far = if more <= g.safe[r] { more } else {
+    let far = if g.unchecked || more <= g.safe[r] { more } else {
         let (far, _) = g.farthest(code, end, b, more, 0)
         far
     }
@@ -1923,6 +1958,8 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     g.constant(17, WHY_STEP.to_u64())
     let first = g.here()
     g.put(0x1400_0000)
+    // HEADER.
+    for _ in 0..3 { g.put(0) }
     // At a function's start the link isn't in its slot yet.
     g.leave_start = g.here()
     g.context(0xf900_0000, 17, CTX_LINK)
@@ -2152,6 +2189,7 @@ priv fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
     g.owing.clear()
     g.edges.clear()
     g.ways.clear()
+    g.unsure.clear()
     for pc in g.start..end { g.at[pc] = 0 }
 }
 
@@ -2168,15 +2206,20 @@ priv fn Gen.hand_over(mut g: Gen, f: u64, out: (u64, [u32]) -> () from { out }) 
     g.calls.truncate(left)
     g.known = left
     out(g.base, g.code.view_of())
+    if !g.unsure.is_empty() { out(MOST_CODE + g.listed, g.unsure.view_of()) }
+    g.listed += g.unsure.len()
+    g.unsure.clear()
     g.base += g.code.len()
     g.code.clear()
 }
 
 /// Makes machine code for the module, as long as `go_on` says so. `out` gets it in pieces: where one goes, in words, and
-/// the words. Later pieces may replace words of those before. None if it was stopped, or if the module is too large.
-pub fn generate(m: Module, go_on: () -> bool from { go_on }, out: (u64, [u32]) -> () from { out }) -> Option<Machine> {
+/// the words. Later pieces may replace words of those before. None if it was stopped, or if the module is too large. With
+/// `unchecked` loads and stores aren't checked: what follows the memory has to be protected, and a signal's handler has to
+/// go on where the list at `HEADER` says.
+pub fn generate(m: Module, unchecked: bool, go_on: () -> bool from { go_on }, out: (u64, [u32]) -> () from { out }) -> Option<Machine> {
     if m.code.len() > MOST_CODE { return .None }
-    let g = Gen {}
+    let g = Gen { unchecked }
     g.at = Vec.filled<u32>(m.code.len() + 1, 0)
     let entry = g.frame()
     // The word at 0 is where the first function returns to.
@@ -2198,12 +2241,13 @@ pub fn generate(m: Module, go_on: () -> bool from { go_on }, out: (u64, [u32]) -
             if !go_on() { return .None }
         }
         g.f = f.to_u32()
-        if !g.function(m, start, end) || g.here() > MOST_CODE { return .None }
+        if !g.function(m, start, end) || g.here() > MOST_CODE || g.listed + g.unsure.len() > MOST_CODE { return .None }
         g.hand_over(f, out)
     }
     // Calls of functions that came later.
     for f in g.calls { out(f.at, [0x9400_0000 | far_by(f.at, g.natives[f.pc].to_u64())]) }
     let funcs: Vec<u64> = []
     for f in 0..m.funcs.len() { funcs.push(m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() * 4 << 32)) }
-    .Some(Machine { size: g.here(), at: std.mem.take(mut g.at), funcs: move funcs, entry })
+    if unchecked { out(HEADER, [UNCHECKED, lo(MOST_CODE), lo(g.listed / 2)]) }
+    .Some(Machine { size: g.here(), listed: g.listed, at: std.mem.take(mut g.at), funcs: move funcs, entry })
 }

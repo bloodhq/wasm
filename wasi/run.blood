@@ -12,6 +12,8 @@ pub struct Options {
     pub memory: u64 = 4_294_967_296
     /// How long it may run, in nanoseconds.
     pub time: Option<u64> = .None
+    /// For `native.compile_unchecked`: the memory gets address space, see `wasm.Store`.
+    pub reserve: bool = false
 }
 
 /// How a program ended.
@@ -49,7 +51,7 @@ pub fn load(file: [u8], until: u64) -> Option<wasm.Module> needs { std.sys.Clock
 }
 /// Runs a module of `load`. `native` is what `wasm.Store.run_with` takes: it may run the module as machine code.
 pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
-    let s = wasm.Store { table_room: ELEMENTS }
+    let s = wasm.Store { reserve: o.reserve, table_room: ELEMENTS }
     let m = s.add_module(move compiled)
     let calls: Vec<u32> = []
     for im in s.module(m).imports {

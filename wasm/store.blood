@@ -16,7 +16,12 @@ pub struct MemoryData {
     pub here: bool = true
     /// The instance that made it.
     pub owner: u32 = NONE
+    /// How many bytes from its start can be used. Machine code without checks protects those from there to `ROOM`.
+    open: u64 = ROOM
 }
+/// The address space of a memory in a store with `reserve`: as far as an address and an offset go.
+pub const ROOM: u64 = 0x2_0001_0000
+priv const NO_ROOM: u64 = std.u64.MAX
 
 const NONE: u32 = 0xffff_ffff
 
@@ -47,6 +52,9 @@ priv struct ModuleSlot {
 }
 
 pub struct Store {
+    /// New memories get `ROOM` bytes of address space, which machine code without checks needs. Only what a memory uses
+    /// takes memory. Such a memory's `data` stays in the store, and only `grow_memory` makes it longer.
+    pub reserve: bool = false
     modules: Vec<ModuleSlot> = []
     pub instances: Vec<Instance> = []
     pub memories: Vec<MemoryData> = []
@@ -165,7 +173,7 @@ priv fn Store.new_memory(mut s: Store, limits: Limits, owner: u32) -> u32 {
     // takes none until it is used.
     let most = if limits.has_max { limits.max } else { MAX_PAGES }
     let room = std.num.min(limits.min + std.num.clamp(limits.min, 16, 256), std.num.max(limits.min, most))
-    let data = Vec.zeroed_u8(room * PAGE)
+    let data = Vec.zeroed_u8(if s.reserve { ROOM } else { room * PAGE })
     data.truncate(limits.min * PAGE)
     let d = MemoryData { data: move data, limits, owner }
     if s.free_memories.try_pop() is .Some(i) {
@@ -352,7 +360,16 @@ pub fn Store.most_pages(s: Store, d: u32) -> u64 {
 pub fn Store.grow_memory(mut s: Store, d: u32, pages: u64) -> Option<u64> {
     let had = s.memories[d].data.len() / PAGE
     if had + pages > s.most_pages(d) { return .None }
-    s.memories[d].data.resize_u8((had + pages) * PAGE, 0)
+    let size = (had + pages) * PAGE
+    if size > s.memories[d].open {
+        // What comes next is protected still.
+        let data = Vec.zeroed_u8(ROOM)
+        data.truncate(size)
+        data.copy_from_slice(0, s.memories[d].data, 0, had * PAGE)
+        s.memories[d].data = move data
+        s.memories[d].open = ROOM
+    }
+    s.memories[d].data.resize_u8(size, 0)
     .Some(had)
 }
 pub fn Store.grow_table(mut s: Store, t: u32, n: u64, x: u64) -> Option<u64> {
@@ -486,15 +503,21 @@ priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut
     let module = s.instances[t.inst].module
     // The slices are this function's own, so that `exec`, which becomes a part of it, has them in registers.
     let mem: Vec<u8> = if d == NONE { [] } else { std.mem.take(mut s.memories[d].data) }
+    // Without a memory nothing has to be protected. NO_ROOM: without address space for code without checks.
+    let open = if d == NONE { 0 } else if mem.cap() >= ROOM { s.memories[d].open } else { NO_ROOM }
+    // How much of the memory the machine code's owner has to open, because it grows.
+    let grown: u64 = 0
     let why = WHY_STEP
     let table = if s.instances[t.inst].tables.is_empty() { NONE } else { s.instances[t.inst].tables[0] }
-    while why == WHY_STEP {
+    while why == WHY_STEP || grown != 0 {
         // Its elements are taken out for a while, so all of the store isn't borrowed.
         let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
         let p = t.place
-        let c: [u64; 13] = [p.pc, p.fp, p.link, p.fuel, 0, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), 0, 0, 0]
+        let c: [u64; 14] = [p.pc, p.fp, p.link, p.fuel, grown, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0]
         let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
         if table != NONE { s.tables[table].elems = move elements }
+        open = c[CTX_OPEN]
+        if grown != 0 { break }
         if !ran {
             why = s.interpret(false, mut t, module, mut mem)
             break
@@ -504,9 +527,18 @@ priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut
         t.place.link = c[CTX_LINK]
         t.place.fuel = c[CTX_FUEL]
         why = byte_of(c[CTX_WHY])
-        if why == WHY_STEP { why = s.interpret(true, mut t, module, mut mem) }
+        if why == WHY_STEP {
+            why = s.interpret(true, mut t, module, mut mem)
+            if why == WHY_GROW && open != NO_ROOM {
+                let want = mem.len() + t.place.b * PAGE
+                if want > open && want / PAGE <= s.most_pages(d) { grown = want }
+            }
+        }
     }
-    if d != NONE { s.memories[d].data = move mem }
+    if d != NONE {
+        if open != NO_ROOM { s.memories[d].open = open }
+        s.memories[d].data = move mem
+    }
     why
 }
 @inline(always)

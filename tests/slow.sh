@@ -3,7 +3,7 @@
 # With COMPILE=1, as machine code.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+blood=${BLOOD:-$HOME/.plasma/bin/plasma}; [ -x "$blood" ] || blood=$(command -v "$blood" || echo blood)
 "$blood" build blood_wasm.main -o build/blood-wasm
 python3 tests/slow/generate.py build/slow
 exec python3 - <<'P'

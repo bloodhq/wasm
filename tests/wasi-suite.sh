@@ -3,7 +3,7 @@
 # tests/wasi-suite.sh [part of a name]. RUN is another command to try, such as "wasmtime run". With COMPILE=1, as machine code.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+blood=${BLOOD:-$HOME/.plasma/bin/plasma}; [ -x "$blood" ] || blood=$(command -v "$blood" || echo blood)
 commit=de056c60895ff589996da758c91200cda41feebe out=build/wasi-testsuite
 if [ "$(git -C "$out" rev-parse HEAD 2>/dev/null)" != $commit ] || [ "$(git -C "$out" rev-parse --show-toplevel)" = "$PWD" ]; then
     git init -q "$out"
