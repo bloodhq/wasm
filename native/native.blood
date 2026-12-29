@@ -15,7 +15,7 @@ pub extern service Machine {
     fn handle(signal: i32, @ptr new: [u64], old: u64) -> i32 = "sigaction";
     fn symbol(of: i64, @ptr name: [u8]) -> u64 = "dlsym";
     fn flush(at: u64, len: u64) = "sys_icache_invalidate";
-    @indirect fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr at: [u32], @ptr funcs: [u64]);
+    @indirect fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]);
 }
 
 /// A module's machine code in executable memory. `drop` gives the memory back.
@@ -23,9 +23,7 @@ pub struct Code {
     at: u64 = 0
     size: u64 = 0
     listed: u64 = 0
-    entry: u64 = 0
-    places: Vec<u32> = []
-    funcs: Vec<u64> = []
+    made: wasm.Machine = wasm.Machine {}
     unchecked: bool = false
 }
 
@@ -63,7 +61,7 @@ priv fn make(m: wasm.Module, unchecked: bool, go_on: () -> bool from { go_on }) 
     if size < most { let _ = Machine.unmap(at + size, most - size) }
     if most + listed < room { let _ = Machine.unmap(at + most + listed, room - most - listed) }
     Machine.flush(at, x.size * 4)
-    .Some(Code { at, size, listed, entry: x.entry, places: std.mem.take(mut x.at), funcs: std.mem.take(mut x.funcs), unchecked })
+    .Some(Code { at, size, listed, made: move x, unchecked })
 }
 priv const SIGBUS: i32 = 10
 /// The handler, from tests/fault.s: if the instruction is in the list of a module's code, it goes on where that says. Before
@@ -135,8 +133,16 @@ pub fn Codes.run(c: Codes, k: u32, mut context: [u64], mut stack: [u64], mut mem
         if !protect(mut context, mut memory) { return false }
         if context[wasm.CTX_WHY] != 0 { return true }
     }
-    Machine.call(c.list[k].at + c.list[k].entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].places.view_of(), c.list[k].funcs.view_of())
-    true
+    loop {
+        let to = c.list[k].made.place(context[wasm.CTX_PC])
+        if to == 0 {
+            context[wasm.CTX_WHY] = wasm.WHY_STEP.to_u64()
+            return true
+        }
+        context[wasm.CTX_ENTRY] = to
+        Machine.call(c.list[k].at + c.list[k].made.entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].made.funcs.view_of())
+        if context[wasm.CTX_WHY] != wasm.WHY_AGAIN.to_u64() { return true }
+    }
 }
 /// Protects what follows the memory, or opens as much of it as CTX_WHY says.
 priv fn protect(mut context: [u64], mut memory: [u8]) -> bool needs { Machine } {

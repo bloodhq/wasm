@@ -99,6 +99,11 @@ priv fn loops_with_slots_in_registers(unchecked: bool) needs { Machine } fails {
         assert answer(mut s, codes, inst, n) is .Ok(y) && y == x
         assert answer(mut s, Codes {}, inst, n) is .Ok(y) && y == x
     }
+    // The same with stops all the time.
+    for between in 1..40 {
+        s.between = between
+        for i in 0..4 { assert answer(mut s, codes, inst, want[i].0) is .Ok(y) && y == want[i].1 }
+    }
 }
 test "native: loops with slots in registers" {
     provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { loops_with_slots_in_registers(unchecked)? } } }
@@ -119,6 +124,8 @@ priv fn copies_fills_arguments_and_results(unchecked: bool) needs { Machine } fa
     let all: u64 = 0
     let plain: u64 = 0
     for n in 0..130 {
+        // Most of them stop very often.
+        if n >= 40 { s.between = n - 39 }
         let .Ok(x) = answer(mut s, codes, inst, n) else { assert false }
         let .Ok(y) = answer(mut s, Codes {}, inst, n) else { assert false }
         all = (all ^ x) << 1 | all >> 63

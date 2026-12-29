@@ -55,6 +55,8 @@ pub struct Store {
     /// New memories get `ROOM` bytes of address space, which machine code without checks needs. Only what a memory uses
     /// takes memory. Such a memory's `data` stays in the store, and only `grow_memory` makes it longer.
     pub reserve: bool = false
+    /// How many branches and calls there are between two `.Tick`s, about. At least 1.
+    pub between: u64 = FUEL
     modules: Vec<ModuleSlot> = []
     pub instances: Vec<Instance> = []
     pub memories: Vec<MemoryData> = []
@@ -438,7 +440,7 @@ pub fn Store.begin(mut s: Store, r: u64) -> Option<Task> {
         t.place.pc = m.entries[f].to_u64()
     }
     s.stack_slots += t.stack.len()
-    t.place.fuel = FUEL
+    t.place.fuel = s.between
     .Some(move t)
 }
 /// The call is over, one way or another.
@@ -473,7 +475,7 @@ pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u
             }
             1 => {
                 // Only here: a loop that asks the host for something each time around has its ticks too.
-                t.place.fuel = FUEL
+                t.place.fuel = s.between
                 return .Tick
             }
             2 => { if !s.more_stack(mut t) { return .Trap(TRAP_STACK) } }
@@ -513,7 +515,7 @@ priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut
         // Its elements are taken out for a while, so all of the store isn't borrowed.
         let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
         let p = t.place
-        let c: [u64; 14] = [p.pc, p.fp, p.link, p.fuel, grown, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0]
+        let c: [u64; 15] = [p.pc, p.fp, p.link, p.fuel, grown, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0, 0]
         let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
         if table != NONE { s.tables[table].elems = move elements }
         open = c[CTX_OPEN]
@@ -648,8 +650,8 @@ pub fn Store.trace(s: Store, t: Task) -> Vec<str> {
         out.push(".$name${sig_text(m.types[m.funcs[f]])}")
         let saved = link ?? t.stack[fp + widths(m.types[m.funcs[f]].params).to_u64()]
         link = .None
-        pc = saved & 0xffff_ffff
-        fp -= saved >> 32
+        pc = saved & pc_mask(m)
+        fp -= saved >> 48
         if pc != 0 { continue }
         if w == 0 { break }
         w -= 1

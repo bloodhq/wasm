@@ -50,6 +50,8 @@ fn letter(why: u8) -> str {
     }
 }
 
+/// A call may take this many branches and calls.
+const LONG: u64 = 4_000_000
 /// Calls a function: its results, or a trap's name. None if it takes too long.
 fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<Result<Vec<u64>, str>> needs { native.Machine } {
     let .Some(t) = s.begin(f) else { return .Some(.Err("closed")) }
@@ -61,7 +63,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<R
             .Trap(why) => break .Some(.Err(letter(why)))
             .Tick => {
                 ticks += 1
-                if ticks == 20 { break .None }
+                if ticks * s.between >= LONG { break .None }
             }
             .Memory(_) => break .Some(.Err("away"))
             .Host { base, .. } => t.stack[base] = 0
@@ -99,14 +101,14 @@ fn hash(b: [u8]) -> u32 {
 }
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
-priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
+priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, between: u64, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
     if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
         if im.ext.kind != wasm.FUNCTION { return true }
         given.push(.Host)
     }
-    let s = wasm.Store { reserve, table_room: ELEMENTS }
+    let s = wasm.Store { reserve, between, table_room: ELEMENTS }
     let codes = native.Codes {}
     defer codes.drop()
     if compile {
@@ -223,14 +225,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 }
                 if (try wasm.compile(b, ELEMENTS)) is .Ok(m) {
                     valid += 1
-                    if !explore(move m, compile, reserve, mut out) { long += 1 }
+                    if !explore(move m, compile, reserve, LONG / 20, mut out) { long += 1 }
                     out.clear()
                 }
             }
             std.sys.Stdio.write_out("cases $from to $to: $valid still valid, $long of them stopped after a while\n")?
             return 0
         }
-        for f in files {
+        for i in 0..files.len() {
+            let f = files[i]
             match try wasm.compile(std.sys.Fs.read(f)?, ELEMENTS) {
                 .Err(e) => out.push_str(if args[0] == "check" { "$f bad ${e.msg}\n" } else { "$f\n  bad ${e.msg}\n" })
                 .Ok(m) => {
@@ -239,7 +242,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                         continue
                     }
                     out.push_str("$f\n")
-                    if !explore(move m, compile, reserve, mut out) { out.push_str("  long\n") }
+                    // Every other module stops very often, so that the machine code is left and entered in many places.
+                    if !explore(move m, compile, reserve, if compile && i % 2 == 1 { 17 } else { LONG / 20 }, mut out) { out.push_str("  long\n") }
                 }
             }
             std.sys.Stdio.write_out(out.view_of())?
