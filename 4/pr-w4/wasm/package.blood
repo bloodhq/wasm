@@ -1,6 +1,0 @@
-/// A WebAssembly runtime. It reads no files and has no clock: the caller gives it bytes, and answers its events.
-Package {
-    name: "wasm"
-    version: "0.1.0"
-    caps: []
-}

@@ -1,7 +1,0 @@
-/// Prints what the machine code of a module looks like. Not to be committed.
-Package {
-    name: "probe"
-    version: "0.1.0"
-    caps: [.Env, .Fs, .Stdio]
-    deps: [Dep { name: "wasm", caps: [] }]
-}
