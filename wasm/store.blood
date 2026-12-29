@@ -20,7 +20,7 @@ pub struct MemoryData {
 
 const NONE: u32 = 0xffff_ffff
 
-/// A reference to a function is a number: the instance's generation (16 bits), its place (24) and the function's
+/// A reference to a function is a number: the instance's generation at its place (16 bits), the place (24) and the function's
 /// index (24). 0 is null. A function has one reference, that of the instance that has its code or that imports it from
 /// the host.
 pub struct Instance {
@@ -58,7 +58,6 @@ pub struct Store {
     free_memories: Vec<u32> = []
     free_tables: Vec<u32> = []
     free_globals: Vec<(u32, u32)> = []
-    generation: u64 = 0
     /// How many elements all tables may grow by, and how many bytes they take.
     pub table_room: u64 = std.u64.MAX
     pub table_bytes: u64 = 0
@@ -111,12 +110,12 @@ pub fn Store.drop_module(mut s: Store, i: u32) {
 }
 
 priv fn Store.new_instance(mut s: Store) -> u32 {
-    s.generation = if s.generation >= 0xffff { 1 } else { s.generation + 1 }
     let i = if s.free_instances.try_pop() is .Some(i) { i } else {
         s.instances.push(Instance {})
         (s.instances.len() - 1).to_u32()
     }
-    s.instances[i] = Instance { used: true, first: s.generation << 48 | i.to_u64() << 24 }
+    let generation = (s.instances[i].first >> 48) + 1
+    s.instances[i] = Instance { used: true, first: generation << 48 | i.to_u64() << 24 }
     i
 }
 priv fn Store.new_globals(mut s: Store, words: u32) -> u32 {
@@ -200,7 +199,8 @@ pub fn Store.global_alone(mut s: Store, typ: u8) -> u32 {
 
 pub fn Store.close(mut s: Store, i: u32) {
     if !s.instances[i].used { return }
-    let inst = std.mem.replace(mut s.instances[i], Instance {})
+    let first = s.instances[i].first
+    let inst = std.mem.replace(mut s.instances[i], Instance { first })
     if inst.own_memory {
         s.memories[inst.memory] = MemoryData {}
         s.free_memories.push(inst.memory)
@@ -212,7 +212,8 @@ pub fn Store.close(mut s: Store, i: u32) {
     }
     s.free_global(inst.globals, inst.global_words)
     if inst.module != NONE { s.drop_module(inst.module) }
-    s.free_instances.push(i)
+    // A place that has had every generation isn't used again: references to its first instance would be valid again.
+    if first >> 48 < 0xffff { s.free_instances.push(i) }
 }
 
 /// Makes an instance of a module. `given` has what each import is, checked with `import_error`; memories must be here.
@@ -433,7 +434,7 @@ pub fn Store.finish(mut s: Store, mut t: Task) {
 
 /// Runs until something of the caller is needed.
 pub fn Store.run(mut s: Store, mut t: Task) -> Event { s.run_with(mut t) { _, _, _, _, _, _ => false } }
-/// The same with machine code: `native` gets a module's number, the context that arm64.blood describes, the stack, the
+/// The same with machine code: `native` gets a module's number, the context that machine.blood describes, the stack, the
 /// memory, the globals and table 0. It runs the module's `Machine` with them, or returns false if it has none.
 @inline(always)
 pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> Event {
@@ -496,7 +497,7 @@ priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut
         let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
         if table != NONE { s.tables[table].elems = move elements }
         if !ran {
-            why = s.interpret(false, mut t, module, mut mem)
+            why = s.interpret(false, NOWHERE, mut t, module, mut mem)
             break
         }
         t.place.pc = c[CTX_PC]
@@ -504,14 +505,17 @@ priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut
         t.place.link = c[CTX_LINK]
         t.place.fuel = c[CTX_FUEL]
         why = byte_of(c[CTX_WHY])
-        if why == WHY_STEP { why = s.interpret(true, mut t, module, mut mem) }
+        if why == WHY_STEP || why == WHY_FUNCTION {
+            let home = if why == WHY_FUNCTION { t.place.fp } else { NOWHERE }
+            why = s.interpret(true, home, mut t, module, mut mem)
+        }
     }
     if d != NONE { s.memories[d].data = move mem }
     why
 }
 @inline(always)
-priv fn Store.interpret(mut s: Store, single: bool, mut t: Task, module: u32, mut mem: Vec<u8>) -> u8 {
-    exec(single, s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut t.place)
+priv fn Store.interpret(mut s: Store, single: bool, home: u64, mut t: Task, module: u32, mut mem: Vec<u8>) -> u8 {
+    exec(single, home, s.modules[module].m, s.instances[t.inst], mut s.tables, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut t.place)
 }
 priv fn Store.more_stack(mut s: Store, mut t: Task) -> bool {
     let had = t.stack.len()

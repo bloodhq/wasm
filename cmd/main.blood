@@ -10,7 +10,7 @@ const HELP: str = """
       --env NAME[=VALUE]       a variable; without a value, the one of this shell
       --max-memory MIB         the most memory it may have (default 4096)
       --timeout SECONDS        how long it may run
-      --compile                make machine code of the program first (arm64 Macs)
+      --compile                make machine code of the program first (64-bit ARM, x86-64 Linux)
 
     The status is the program's own. It is 134 when the program is stopped, by a trap, --timeout or a fault, 126 when the
     file can't be run, and 2 when the command line is wrong.

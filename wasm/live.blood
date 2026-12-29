@@ -1,7 +1,7 @@
 namespace wasm
 
-// Which slots of the frame are still needed, for arm64.blood: a value that nothing reads any more isn't written to the
-// frame. A slot is live at a pc if some way from there reads it before it is written.
+// Which slots of the frame are still needed, for arm64.blood and x64.blood: a value that nothing reads any more isn't written
+// to the frame. A slot is live at a pc if some way from there reads it before it is written.
 
 /// More slots than these, in words of 64, are always live.
 priv const MOST_WORDS: u64 = 16
@@ -140,8 +140,14 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
         }
         OP_BR_TABLE => {
             l.nothing()
-            for i in 0..w >> 32 { l.joins(m.code[pc + 1 + i] & 0xffff_ffff) }
+            let back = false
+            for i in 0..w >> 32 {
+                let to = m.code[pc + 1 + i] & 0xffff_ffff
+                l.joins(to)
+                if to <= pc { back = true }
+            }
             l.reads(a)
+            return back
         }
         // The function called has the frame from a on.
         OP_CALL => l.calls(m.types[m.funcs[function_at(m, w >> 32)]], a)

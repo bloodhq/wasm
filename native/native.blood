@@ -1,16 +1,24 @@
 namespace native
 
-// Puts the machine code that `wasm.generate` makes in executable memory, and calls it.
+// Puts the machine code that `wasm.generate_arm64` or `wasm.generate_x64` makes in executable memory, and calls it.
 
-/// What the system and the machine code provide.
-pub extern service Machine {
-    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
-    fn unmap(addr: u64, len: u64) -> i32 = "munmap";
-    fn copy(to: u64, @ptr words: [u32], bytes: u64) -> u64 = "memmove";
-    fn protect(on: i32) = "pthread_jit_write_protect_np";
-    fn flush(at: u64, len: u64) = "sys_icache_invalidate";
+/// What the system and the machine code provide. See host.c.
+pub shareable extern service Machine {
+    fn processor() -> i32 = "wasm_native_processor";
+    fn has() -> u32 = "wasm_native_has";
+    fn map(len: u64) -> u64 = "wasm_native_map";
+    fn unmap(addr: u64, len: u64) = "wasm_native_unmap";
+    fn copy(to: u64, @ptr from: [u32], bytes: u64) = "wasm_native_copy";
+    fn copy_bytes(to: u64, @ptr from: [u8], bytes: u64) = "wasm_native_copy";
+    fn seal(at: u64, len: u64) -> i32 = "wasm_native_seal";
     @indirect fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr at: [u32], @ptr funcs: [u64]);
 }
+
+priv const ARM64: i32 = 1
+priv const X64: i32 = 2
+
+/// The largest pages that a system may have: Macs and newer Android devices have 16 KiB, some arm64 servers 64.
+priv const PAGE: u64 = 65536
 
 /// A module's machine code in executable memory. `drop` gives the memory back.
 pub struct Code {
@@ -21,34 +29,39 @@ pub struct Code {
     funcs: Vec<u64> = []
 }
 
-/// Whether this system can run machine code of `wasm.generate`. Blood programs for macOS are always for 64-bit ARM.
-pub fn supported() -> bool { std.os.target_os() == 1 }
+/// Whether there is a compiler for this processor.
+pub fn supported() -> bool needs { Machine } { Machine.processor() == ARM64 || Machine.processor() == X64 }
 
 /// Makes machine code for the module, as long as `go_on` says so. None if that isn't possible: use the interpreter.
-pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } { compile_for(m, Machine.has(), go_on) }
+/// The same for an x86-64 processor that has only `has` (`wasm.HAS_SSE41` and the like), for tests.
+pub fn compile_for(m: wasm.Module, has: u32, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
     if !supported() { return .None }
-    // Memory to read, write and execute, private, of no file, MAP_JIT. A thread may either write to it or execute it. This
-    // is room for the most code there may be, and takes no memory until it is written to.
-    let room = wasm.MOST_CODE * 4
-    let at = Machine.map(0, room, 7, 0x1802, -1, 0)
-    if at == std.u64.MAX { return .None }
-    Machine.protect(0)
-    let made = wasm.generate(m, go_on) { to, words =>
-        let _ = Machine.copy(at + to * 4, words, words.len * 4)
+    // The most code there may be. It takes no memory until it is written to.
+    let room = pages(wasm.MOST_CODE * 4)
+    let at = Machine.map(room)
+    if at == 0 { return .None }
+    let made = if Machine.processor() == ARM64 {
+        wasm.generate_arm64(m, go_on) { to, words => Machine.copy(at + to, words, words.len * 4) }
+    } else {
+        wasm.generate_x64(m, has, go_on) { to, bytes => Machine.copy_bytes(at + to, bytes, bytes.len) }
     }
-    Machine.protect(1)
     let .Some(x) = made else {
-        let _ = Machine.unmap(at, room)
+        Machine.unmap(at, room)
         return .None
     }
-    let size = (x.size * 4 + 16383) & ~16383
-    if size < room { let _ = Machine.unmap(at + size, room - size) }
-    Machine.flush(at, x.size * 4)
+    let size = pages(x.size)
+    if size < room { Machine.unmap(at + size, room - size) }
+    if Machine.seal(at, size) != 0 {
+        Machine.unmap(at, size)
+        return .None
+    }
     .Some(Code { at, size, entry: x.entry, places: std.mem.take(mut x.at), funcs: std.mem.take(mut x.funcs) })
 }
+priv fn pages(size: u64) -> u64 { (size + PAGE - 1) & ~(PAGE - 1) }
 /// The code may not run any more.
 pub fn Code.drop(mut c: Code) needs { Machine } {
-    if c.size > 0 { let _ = Machine.unmap(c.at, c.size) }
+    if c.size > 0 { Machine.unmap(c.at, c.size) }
     c.size = 0
     c.at = 0
 }
@@ -63,6 +76,8 @@ pub fn Codes.set(mut c: Codes, k: u32, move code: Code) needs { Machine } {
     c.list[k].drop()
     c.list[k] = move code
 }
+/// Module `k` has none: for a module without machine code whose number another may have had before.
+pub fn Codes.remove(mut c: Codes, k: u32) needs { Machine } { if k.to_u64() < c.list.len() { c.list[k].drop() } }
 pub fn Codes.drop(mut c: Codes) needs { Machine } {
     for i in 0..c.list.len() { c.list[i].drop() }
     c.list.clear()

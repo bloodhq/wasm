@@ -2,8 +2,9 @@
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls and extended constant
-expressions. It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
+The runtime is an interpreter, with a compiler to machine code for 64-bit ARM (macOS, Linux, Android) and x86-64 (Linux) as an
+option. It runs WebAssembly 1 and 2 (including SIMD), tail calls and extended constant expressions. It started as a copy of
+`src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
 ## Install
@@ -87,9 +88,10 @@ has passed. It is asked every few thousand instructions.
 
 ### The package `native`
 
-The package `native` compiles a module to machine code for arm64 Macs. It works on the same stack as the interpreter, and leaves
-SIMD, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
-time limits are the same.
+The package `native` compiles a module to machine code for 64-bit ARM, on macOS, Linux and Android, and for x86-64 on Linux. It
+works on the same stack as the interpreter, and leaves SIMD, calls to the host, bulk memory and every trap to it, one instruction
+at a time. So results, traps, stack traces and time limits are the same. A function that would hand over too often, such as one
+with a loop of SIMD, is left to the interpreter whole.
 
 Blood 0.0.25 refuses its unsafe code in a package fetched from another repository, so `native` only works for packages in this
 repository's workspace, as in [cmd/package.blood](cmd/package.blood):
@@ -100,15 +102,17 @@ Dep { name: "native", caps: [], allow_ffi: true }
 
 ```blood
 let codes = native.Codes {}
-if native.compile(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) }
+if native.compile(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) } else { codes.remove(m) }
 // Then, instead of s.run(mut t):
 s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) })
 ```
 
-`native.compile` gives none where it can't work, and a module without machine code is interpreted. `codes.drop()` gives the memory
-back. The caller provides `native.Machine` inside `provide { std.Unsafe }`. An app that is signed with the hardened runtime needs the
-entitlement `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are
-part of what is generated, so a mistake in the compiler could let a module reach the host's memory.
+`native.compile` gives none where it can't work, or where the system refuses executable memory, and a module without machine
+code is interpreted. The store gives the number of a module that was dropped to a later one, so a module without machine
+code needs `codes.remove`: otherwise the old module's code would run in its place. `codes.drop()` gives the memory back. The caller
+provides `native.Machine` inside `provide { std.Unsafe }`. An app that is signed with the hardened runtime needs the entitlement
+`com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are part of
+what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
 `wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
 
@@ -153,7 +157,7 @@ It runs programs compiled for WASI preview 1, such as those of `zig cc -target w
 | `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
 | `--max-memory MIB` | the most memory it may have (default 4096) |
 | `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
-| `--compile` | make machine code of the program first, on arm64 Macs; elsewhere it is interpreted |
+| `--compile` | make machine code of the program first, on 64-bit ARM and x86-64 Linux; elsewhere it is interpreted |
 
 It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
 134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
@@ -196,11 +200,26 @@ a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out o
 72 programs for preview 1. All pass, as they do in wasmtime with the same script.
 
 `tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 1,500 generated
-modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
-modules are valid with `wasm-tools`.
+modules here and in V8 and compares the results, does the same with 4,000 modules made for the compilers (on x86-64, 1,000 of them
+with machine code that checks itself, with and without the processor's extensions), compiles and runs 300,000 damaged modules, and
+compares which of 2,000 damaged modules are valid with `wasm-tools`.
 
 With `COMPILE=1` before them, `tests/spec.sh`, `tests/wasi.sh`, `tests/wasi-suite.sh` and `tests/slow.sh` run everything as machine
 code, with the same results. `tests/fuzz.sh` always does both.
+
+`tests/shapes.sh [seed]` runs 300 other generated modules, which are made for the machine code: values in many registers where
+ways come together, loops with calls and instructions for the interpreter, long functions. They run interpreted, as machine code,
+interrupted every few branches, and with checks at run time of what the arm64 compiler takes for granted, and all that is
+compared with V8.
+
+`tests/attack.sh [from] [count]` runs modules that were made to get out of their memory, see tests/attack/README.md. It compares
+the same ways and V8, with 250 generated modules of each of four kinds.
+
+On an x86-64 Linux machine with Nix, the same scripts test the machine code for arm64 in qemu:
+
+```bash
+nix-shell tests/arm64.nix --run 'tests/native.sh; COMPILE=1 tests/spec.sh; tests/fuzz.sh; tests/shapes.sh; tests/attack.sh; COMPILE=1 tests/slow.sh'
+```
 
 `tests/slow.sh` runs small modules that are made to take long, and checks that a time limit of 2 seconds stops them.
 

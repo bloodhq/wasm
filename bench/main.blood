@@ -1,0 +1,80 @@
+namespace bench
+
+// The same protocol as bloody-wasm's wasmbench: _start once, then `run` over and over, timed between bench.start and bench.end.
+
+const START: u32 = 1000
+const END: u32 = 1001
+const NAMES_ARGS: u64 = 9
+
+struct Watch { from: u64 = 0, took: u64 = 0 }
+
+fn drive(mut s: wasm.Store, mut sys: wasi.System, codes: native.Codes, calls: [u32], f: u64, mut w: Watch) -> str needs { native.Machine, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(t) = s.begin(f) else { return "closed" }
+    let why = loop {
+        match s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) }) {
+            .Done => break ""
+            .Trap(x) => break wasm.trap_text(x)
+            // As a host that stops what takes too long would.
+            .Tick => if std.sys.Clock.now() == 0 { break "late" }
+            .Host { inst, func, base } => {
+                let c = calls[func]
+                if c == START { w.from = std.sys.Clock.now(); continue }
+                if c == END { w.took = std.sys.Clock.now() - w.from; continue }
+                let a: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+                for i in 0..NAMES_ARGS { if base + i < t.stack.len() { a[i] = t.stack[base + i] } }
+                let d = s.instances[inst].memory
+                let r = sys.call(c, mut s.memories[d].data, a)
+                if sys.status is .Some(x) { sys.status = .None; break if x == 0 { "" } else { "exit $x" } }
+                t.stack[base] = r.to_u64()
+            }
+            .Memory(_) => break "memory in use"
+            .Grow { memory, pages, to } => t.stack[to] = s.grow_memory(memory, pages) ?? 0xffff_ffff
+        }
+    }
+    s.finish(mut t)
+    why
+}
+
+/// bench FILE [RUNS] [--compile]
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    provide { std.Unsafe } { provide { native.Machine } { bench() } }
+}
+
+priv fn bench() -> u8 needs { native.Machine, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let argv = std.os.args()
+    let n = std.num.parse_u64(argv[1]) ?? 10
+    let file = std.sys.Fs.read(argv[0]) catch { std.sys.IoError { .. } => return 1 }
+    let began = std.sys.Clock.now()
+    let compiled = wasm.compile(file, 10_000_000) catch { wasm.Bad { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+    let s = wasm.Store { table_room: 10_000_000 }
+    let m = s.add_module(move compiled)
+    let codes = native.Codes {}
+    defer codes.drop()
+    if argv.len() > 2 && argv[2] == "--compile" {
+        if native.compile(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) } else { std.sys.Stdio.eprintln("not compiled") }
+    }
+    let calls: Vec<u32> = []
+    let given: Vec<wasm.Given> = []
+    for im in s.module(m).imports {
+        calls.push(if im.module == "bench" { if im.name == "start" { START } else { END } } else { wasi.function(im.name, s.module(m).types[im.ext.sig]) ?? 0 })
+        given.push(.Host)
+    }
+    let (inst, trap) = s.instantiate(m, given)
+    if trap != 0 { std.sys.Stdio.eprintln(wasm.trap_text(trap)); return 1 }
+    let load = std.sys.Clock.now() - began
+    let sys = wasi.System.new(["bench"], [], []) catch { std.sys.IoError { .. } => return 1 }
+    let w = Watch {}
+    let .Some(.Function(start)) = s.exported(inst, "_start") else { return 1 }
+    let .Some(.Function(run)) = s.exported(inst, "run") else { return 1 }
+    let why = drive(mut s, mut sys, codes, calls, start, mut w)
+    if !why.is_empty() { std.sys.Stdio.eprintln("_start: $why"); return 1 }
+    let all = ""
+    for _ in 0..n {
+        let why = drive(mut s, mut sys, codes, calls, run, mut w)
+        if !why.is_empty() { std.sys.Stdio.eprintln("run: $why"); return 1 }
+        all.push(if all.is_empty() { "${w.took}" } else { ",${w.took}" })
+    }
+    sys.close()
+    std.sys.Stdio.eprintln("RESULT {\"load_ns\":$load,\"all\":[$all]}")
+    0
+}

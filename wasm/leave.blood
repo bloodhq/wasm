@@ -1,0 +1,54 @@
+namespace wasm
+
+// Which functions run faster in the interpreter than as machine code, for the compilers: each instruction that machine code
+// leaves to the interpreter costs as much as many interpreted ones, so a loop full of them is better left as it is.
+
+/// What it costs to go from machine code to the interpreter and back, in interpreted instructions. The part outside of the
+/// machine code is 7 on x86-64.
+priv const CHANGE: i64 = 12
+
+/// Whether the function from `start` to `end` is better left to the interpreter with WHY_FUNCTION. `steps` are the places of
+/// the instructions that its machine code leaves to it, in order.
+fn better_interpreted(m: Module, start: u64, end: u64, steps: [u32]) -> bool {
+    if steps.len == 0 { return false }
+    let jumps: Vec<Jump> = []
+    let pc = start
+    while pc < end {
+        let w = m.code[pc]
+        let next = pc + length(w)
+        match byte_of(w) {
+            OP_JUMP | OP_BR_IF | OP_BR_UNLESS => jumps.push(Jump { end: next, to: w >> 32 })
+            OP_BR_TABLE => for i in 0..w >> 32 { jumps.push(Jump { end: next, to: m.code[pc + 1 + i] & 0xffff_ffff }) }
+            x if x >= OP_BR32 => jumps.push(Jump { end: next, to: m.code[pc + 1] & 0xffff_ffff })
+            _ => {}
+        }
+        pc = next
+    }
+    let loops: Vec<Loop> = []
+    find_loops(jumps.view_of(), mut loops)
+    // What each way costs more than the other. The interpreter also has to be entered.
+    let compiled: i64 = 0
+    let interpreted = CHANGE
+    let open: Vec<u64> = []
+    let k: u64 = 0
+    let step: u64 = 0
+    pc = start
+    while pc < end {
+        while k < loops.len() && loops[k].from <= pc {
+            open.push(loops[k].to)
+            k += 1
+        }
+        while !open.is_empty() && open[open.len() - 1] <= pc { let _ = open.try_pop() }
+        let once = weight(lo(open.len()))
+        let stepped = step < steps.len && steps[step].to_u64() == pc
+        if stepped { step += 1 }
+        match byte_of(m.code[pc]) {
+            // They go elsewhere, and come back, either way.
+            OP_CALL_IMPORT | OP_TAIL_CALL | OP_TAIL_INDIRECT | OP_UNREACHABLE | OP_MEMORY_GROW | OP_SLOW => {}
+            OP_CALL | OP_CALL_INDIRECT => if !stepped { interpreted += once * CHANGE }
+            _ => if stepped { compiled += once * CHANGE } else { interpreted += once }
+        }
+        pc += length(m.code[pc])
+    }
+    compiled > interpreted
+}

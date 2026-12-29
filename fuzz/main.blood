@@ -1,6 +1,9 @@
 namespace fuzz
 
-// With --compile first, the modules run as machine code.
+// With --compile first, the modules run as machine code. --has N instead is for an x86-64 processor with only these
+// extensions, the numbers of `wasm.HAS_SSE41` and the like added up; 2147483648 more is for `wasm.HAS_CHECKS`.
+// With --fuel N after that, for `run`, they are interrupted after a few branches each time, how many depends on N, so that
+// machine code stops and goes on in many places.
 // fuzz run LIST: runs every exported function of the modules that the file LIST names, and prints what each call does,
 // in the same words as tests/fuzz/run.mjs.
 // fuzz check LIST: prints whether each module is valid.
@@ -51,17 +54,20 @@ fn letter(why: u8) -> str {
 }
 
 /// Calls a function: its results, or a trap's name. None if it takes too long.
-fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<Result<Vec<u64>, str>> needs { native.Machine } {
+fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64], fuel: u32) -> Option<Result<Vec<u64>, str>> needs { native.Machine } {
     let .Some(t) = s.begin(f) else { return .Some(.Err("closed")) }
     for i in 0..args.len { t.stack[i] = args[i] }
     let ticks: u64 = 0
+    let short = Random { x: fuel }
+    if fuel != 0 { t.place.fuel = (short.next() % 300).to_u64() }
     let out: Option<Result<Vec<u64>, str>> = loop {
         match s.run_with(mut t, { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }) {
             .Done => break .Some(.Ok(t.stack.clone()))
             .Trap(why) => break .Some(.Err(letter(why)))
             .Tick => {
                 ticks += 1
-                if ticks == 20 { break .None }
+                if ticks == (if fuel == 0 { 20 } else { 1_000_000 }) { break .None }
+                if fuel != 0 { t.place.fuel = 1 + (short.next() % 300).to_u64() }
             }
             .Memory(_) => break .Some(.Err("away"))
             .Host { base, .. } => t.stack[base] = 0
@@ -99,7 +105,7 @@ fn hash(b: [u8]) -> u32 {
 }
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
-fn explore(move m: wasm.Module, compile: bool, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
+fn explore(move m: wasm.Module, has: Option<u32>, fuel: u32, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
     if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
@@ -109,8 +115,8 @@ fn explore(move m: wasm.Module, compile: bool, mut out: std.bytes.Bytes) -> bool
     let s = wasm.Store { table_room: ELEMENTS }
     let codes = native.Codes {}
     defer codes.drop()
-    if compile {
-        let .Some(code) = native.compile(m) { => true } else {
+    if has is .Some(x) {
+        let .Some(code) = native.compile_for(m, x) { => true } else {
             out.push_str("  no machine code\n")
             return true
         }
@@ -123,7 +129,7 @@ fn explore(move m: wasm.Module, compile: bool, mut out: std.bytes.Bytes) -> bool
         return true
     }
     if s.module(k).start is .Some(f) {
-        let .Some(end) = call(mut s, codes, s.reference(inst, f), []) else { return false }
+        let .Some(end) = call(mut s, codes, s.reference(inst, f), [], fuel) else { return false }
         if end is .Err(why) {
             out.push_str("  start $why\n")
             return true
@@ -150,7 +156,7 @@ fn explore(move m: wasm.Module, compile: bool, mut out: std.bytes.Bytes) -> bool
                     _ => 0
                 })
             }
-            let .Some(end) = call(mut s, codes, s.reference(inst, index), args) else { return false }
+            let .Some(end) = call(mut s, codes, s.reference(inst, index), args, fuel) else { return false }
             out.push_str("  $i.$round")
             match end {
                 .Ok(stack) => for j in 0..sig.results.len() { out.push_str(" ${show(sig.results[j], stack[j])}") }
@@ -204,8 +210,20 @@ fn damaged(b: [u8], n: u64) -> Vec<u8> {
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
-        let compile = args[0] == "--compile"
-        if compile { let _ = args.try_remove(0) }
+        let has: Option<u32> = .None
+        if args[0] == "--compile" {
+            let _ = args.try_remove(0)
+            has = .Some(native.Machine.has())
+        }
+        if args[0] == "--has" {
+            has = .Some(std.num.parse_u64(args[1])?.to_u32())
+            for _ in 0..2 { let _ = args.try_remove(0) }
+        }
+        let fuel: u32 = 0
+        if args[0] == "--fuel" {
+            fuel = std.num.parse_u64(args[1])?.to_u32()
+            for _ in 0..2 { let _ = args.try_remove(0) }
+        }
         let files = std.sys.Fs.read_text(args[1])?.trim().split("\n")
         let out = std.bytes.Bytes.new()
         if args[0] == "damage" {
@@ -221,7 +239,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 }
                 if (try wasm.compile(b, ELEMENTS)) is .Ok(m) {
                     valid += 1
-                    if !explore(move m, compile, mut out) { long += 1 }
+                    if !explore(move m, has, 0, mut out) { long += 1 }
                     out.clear()
                 }
             }
@@ -237,7 +255,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                         continue
                     }
                     out.push_str("$f\n")
-                    if !explore(move m, compile, mut out) { out.push_str("  long\n") }
+                    if !explore(move m, has, fuel, mut out) { out.push_str("  long\n") }
                 }
             }
             std.sys.Stdio.write_out(out.view_of())?

@@ -1,0 +1,39 @@
+namespace wasm
+
+// What the compilers for the different processors have in common: how the machine code and `native` see the interpreter's state.
+
+/// The context's words.
+pub const CTX_PC: u64 = 0
+pub const CTX_FP: u64 = 1
+pub const CTX_LINK: u64 = 2
+pub const CTX_FUEL: u64 = 3
+pub const CTX_WHY: u64 = 4
+pub const CTX_MEMORY: u64 = 5
+pub const CTX_SLOTS: u64 = 6
+/// Where the instance's globals start.
+pub const CTX_PLACES: u64 = 7
+/// The reference to the instance's function 0.
+pub const CTX_FIRST: u64 = 8
+/// How many elements table 0 has.
+pub const CTX_ELEMENTS: u64 = 9
+// Addresses, which the code puts there itself.
+const CTX_TABLE: u64 = 10
+const CTX_FUNCS: u64 = 11
+const CTX_GLOBALS: u64 = 12
+pub const CTX_WORDS: u64 = 13
+
+/// Machine code for a module.
+pub struct Machine {
+    /// How many bytes it has.
+    pub size: u64 = 0
+    /// For each word of the interpreter's code: where the machine code for it starts, in bytes, or 0 if that can't be
+    /// entered from outside. At 0 is code that leaves one instruction to the interpreter.
+    pub at: Vec<u32> = []
+    /// For each function its type, and in the upper half where its machine code starts, 0 for imported ones.
+    pub funcs: Vec<u64> = []
+    /// Where to call the code, in bytes: with the context, the stack, the memory, the globals, table 0, `at` and `funcs`.
+    pub entry: u64 = 0
+}
+
+/// The most words that a compiler makes, of 4 bytes.
+pub const MOST_CODE: u64 = 30_000_000
