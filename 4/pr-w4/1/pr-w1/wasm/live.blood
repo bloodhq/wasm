@@ -1,0 +1,220 @@
+namespace wasm
+
+// Which slots of the frame are still needed, for arm64.blood: a value that nothing reads any more isn't written to the
+// frame. A slot is live at a pc if some way from there reads it before it is written.
+
+/// More slots than these, in words of 64, are always live.
+priv const MOST_WORDS: u64 = 16
+/// With more words than this for a function, all slots are live everywhere.
+priv const MOST_LIVE: u64 = 250_000
+/// How often the code is gone through. Each loop in a loop may need one more.
+priv const ROUNDS: u32 = 10
+
+struct Live {
+    /// `width` words for each word of the function's code, those before the instruction there. 0 if all are live.
+    bits: Vec<u64> = []
+    width: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    /// Where the instructions start, and the state in progress.
+    pcs: Vec<u32> = []
+    now: Vec<u64> = []
+    /// Only the instructions themselves count, and not where they may go: for `look`.
+    alone: bool = false
+}
+
+/// Whether the slot is live before the instruction at pc.
+fn Live.at(l: Live, pc: u64, slot: u32) -> bool {
+    let i = slot.to_u64() >> 6
+    if i >= l.width || pc >= l.end { return true }
+    l.bits[(pc - l.start) * l.width + i] >> (slot & 63).to_u64() & 1 != 0
+}
+priv fn Live.reads(mut l: Live, slot: u32) {
+    let i = slot.to_u64() >> 6
+    if i < l.width { l.now[i] |= 1u64 << (slot & 63).to_u64() }
+}
+priv fn Live.writes(mut l: Live, slot: u32) {
+    let i = slot.to_u64() >> 6
+    if i < l.width { l.now[i] &= ~(1u64 << (slot & 63).to_u64()) }
+}
+/// Adds what is live at `to`.
+priv fn Live.joins(mut l: Live, to: u64) { if !l.alone { for i in 0..l.width { l.now[i] |= l.bits[(to - l.start) * l.width + i] } } }
+priv fn Live.nothing(mut l: Live) { for i in 0..l.width { l.now[i] = 0 } }
+
+/// Finds the live slots of the function from `start` to `end`.
+fn Live.find(mut l: Live, m: Module, start: u64, end: u64) {
+    l.start = start
+    l.end = end
+    l.width = std.num.min((m.code[start] >> 48) / 64 + 1, MOST_WORDS)
+    if (end - start) * l.width > MOST_LIVE {
+        l.width = 0
+        return
+    }
+    l.bits.clear()
+    for _ in 0..(end - start) * l.width { l.bits.push(0) }
+    l.now.clear()
+    for _ in 0..l.width { l.now.push(0) }
+    l.pcs.clear()
+    let pc = start
+    while pc < end {
+        l.pcs.push(lo(pc))
+        pc += length(m.code[pc])
+    }
+    for _ in 0..ROUNDS {
+        let again = false
+        let back = false
+        l.nothing()
+        let k = l.pcs.len()
+        while k > 0 {
+            k -= 1
+            let pc = l.pcs[k].to_u64()
+            if l.before(m, pc) { back = true }
+            let at = (pc - start) * l.width
+            for i in 0..l.width {
+                if l.bits[at + i] != l.now[i] {
+                    l.bits[at + i] = l.now[i]
+                    again = true
+                }
+            }
+        }
+        // Only a jump back has used what was found later.
+        if !again || !back { return }
+    }
+    l.width = 0
+}
+/// Finds the slots that the instructions from pc on read, up to the next call or place that jumps go to: see `soon`.
+fn Live.look(mut l: Live, m: Module, pc: u64, labels: [u32]) {
+    if l.width == 0 { return }
+    l.pcs.clear()
+    let at = pc
+    while at < l.end && l.pcs.len() < 32 && (at == pc || labels[at - l.start] == 0) {
+        l.pcs.push(lo(at))
+        let op = byte_of(m.code[at])
+        if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
+        at += length(m.code[at])
+    }
+    l.nothing()
+    l.alone = true
+    let k = l.pcs.len()
+    while k > 0 {
+        k -= 1
+        let _ = l.before(m, l.pcs[k].to_u64())
+    }
+    l.alone = false
+}
+/// Whether `look` found the slot.
+fn Live.soon(l: Live, slot: u32) -> bool {
+    let i = slot.to_u64() >> 6
+    i < l.width && l.now[i] >> (slot & 63).to_u64() & 1 != 0
+}
+/// Turns what is live after the instruction at pc into what is live before it. True for a jump back.
+priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
+    let w = m.code[pc]
+    let op = byte_of(w)
+    let a = lo(w >> 16) & 0xffff
+    let b = lo(w >> 32) & 0xffff
+    let c = lo(w >> 48)
+    let next = if pc + 1 < l.end { m.code[pc + 1] } else { 0 }
+    match op {
+        OP_ENTER => for i in 0..b + 1 { l.writes(a + i) }
+        OP_MOVE => {
+            l.writes(a)
+            l.reads(b)
+        }
+        OP_MOVE2 => {
+            l.writes(a)
+            l.writes(a + 1)
+            l.reads(b)
+            l.reads(b + 1)
+        }
+        OP_CONST32 | OP_CONST64 | OP_GLOBAL_GET | OP_GLOBAL_GET_REF | OP_MEMORY_SIZE => l.writes(a)
+        OP_JUMP => {
+            l.nothing()
+            l.joins(w >> 32)
+            return w >> 32 <= pc
+        }
+        OP_BR_IF | OP_BR_UNLESS => {
+            l.joins(w >> 32)
+            l.reads(a)
+            return w >> 32 <= pc
+        }
+        OP_BR_TABLE => {
+            l.nothing()
+            for i in 0..w >> 32 { l.joins(m.code[pc + 1 + i] & 0xffff_ffff) }
+            l.reads(a)
+        }
+        // The function called has the frame from a on.
+        OP_CALL => l.calls(m.types[m.funcs[function_at(m, w >> 32)]], a)
+        OP_CALL_INDIRECT => {
+            l.calls(m.types[lo(next)], a)
+            l.reads(b)
+        }
+        OP_RET0 => {
+            l.nothing()
+            l.reads(b)
+        }
+        OP_RET1 => {
+            l.nothing()
+            l.reads(a)
+            l.reads(b)
+        }
+        OP_RETN => {
+            l.nothing()
+            l.reads(b)
+            for i in 0..c { l.reads(a + i) }
+        }
+        OP_UNREACHABLE => l.nothing()
+        OP_SELECT => {
+            l.writes(a)
+            l.reads(b)
+            l.reads(c)
+            l.reads(lo(next))
+        }
+        OP_GLOBAL_SET | OP_GLOBAL_SET_REF => l.reads(a)
+        OP_MEMORY_GROW | OP_STORE32_N | OP_STORE64_N | OP_STORE8_N => l.reads(b)
+        OP_MEMORY_COPY | OP_MEMORY_FILL => for i in 0..3 { l.reads(a + lo(i)) }
+        OP_FAR | OP_STORE32_AT | OP_STORE64_AT | OP_STORE8_AT | 0x36 | 0x37 | 0x3a | 0x3b => {
+            l.reads(a)
+            l.reads(b)
+        }
+        OP_STORE32_SUM | OP_STORE64_SUM | OP_STORE8_SUM => {
+            l.reads(a)
+            l.reads(b)
+            l.reads(c)
+        }
+        OP_TRUNC_SAT | OP_LOAD32_AT | OP_LOAD64_AT | OP_LOAD8_AT | OP_ROTL32_N | OP_ROTL64_N | OP_ADD32_WIDE | 0x28 | 0x29 | 0x2c | 0x2d | 0x2e | 0x2f | 0x30 | 0x32 | 0x34 => {
+            l.writes(a)
+            l.reads(b)
+        }
+        // The operations with one or two operands. c is 0 or no slot with one, which does no harm.
+        x if (x >= 0x45 && x <= 0x82) || (x >= 0x86 && x <= 0xbb) || x == OP_LOAD32_SUM || x == OP_LOAD64_SUM || x == OP_LOAD8_SUM => {
+            l.writes(a)
+            l.reads(b)
+            l.reads(c)
+        }
+        0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc4 => {
+            l.writes(a)
+            l.reads(b)
+        }
+        x if x >= OP_IMM32 && x < OP_BR32 => {
+            l.writes(a)
+            l.reads(b)
+        }
+        x if x >= OP_BR32 => {
+            l.joins(next & 0xffff_ffff)
+            l.reads(a)
+            if (x - OP_BR32) / 10 % 2 == 0 { l.reads(b) }
+            return next & 0xffff_ffff <= pc
+        }
+        // The rest may read everything.
+        _ => for i in 0..l.width { l.now[i] = if l.alone { 0 } else { std.u64.MAX } }
+    }
+    false
+}
+priv fn Live.calls(mut l: Live, t: Sig, a: u32) {
+    let first = a.to_u64()
+    for i in 0..l.width {
+        if first <= i * 64 { l.now[i] = 0 } else if first < i * 64 + 64 { l.now[i] &= (1u64 << (first & 63)) - 1 }
+    }
+    for i in 0..widths(t.params) { l.reads(a + i) }
+}

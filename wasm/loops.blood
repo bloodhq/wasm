@@ -70,6 +70,8 @@ struct Pin {
 @derive(Copy)
 struct Tally {
     all: i64 = 0
+    /// What keeping it costs: loads after calls and stores before them.
+    breaks: i64 = 0
     ints: i64 = 0
     floats: i64 = 0
     written: bool = false
@@ -78,7 +80,7 @@ struct Tally {
 /// Farther slots need more than one instruction.
 priv const SLOTS: u32 = 4096
 /// Loops in more loops than this aren't looked at separately.
-priv const DEEPEST: u32 = 6
+priv const DEEPEST: u32 = 7
 /// Five more are for the instructions between, as INTS and FLOATS list them all.
 priv const PIN_INTS: [u32; 8] = [28, 27, 26, 25, 24, 23, 15, 14]
 priv const PIN_FLOATS: [u32; 12] = [31, 30, 29, 28, 27, 26, 25, 23, 22, 21, 20, 19]
@@ -129,17 +131,13 @@ priv fn first_use(uses: [Use], pc: u64) -> u64 {
 priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
     let l = g.loops[k]
     // Every call and every instruction for the interpreter: a load of each, and a store of those that are written.
-    let breaks: i64 = 0
     let touched: Vec<u32> = []
     let i = first_use(g.uses.view_of(), l.from)
     while i < g.uses.len() && g.uses[i].pc.to_u64() < l.to {
         let u = g.uses[i]
         let w = weight(depths[i])
         i += 1
-        if u.slot == NO_SLOT {
-            breaks += w
-            continue
-        }
+        if u.slot == NO_SLOT { continue }
         if u.slot >= SLOTS { continue }
         let t = g.tally[u.slot]
         if t.all == 0 { touched.push(u.slot) }
@@ -149,6 +147,13 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         t.written = t.written || u.write
         g.tally[u.slot] = t
     }
+    i = first_use(g.uses.view_of(), l.from)
+    while i < g.uses.len() && g.uses[i].pc.to_u64() < l.to {
+        let u = g.uses[i]
+        i += 1
+        if u.slot != NO_SLOT { continue }
+        for s in touched { if g.live.at(u.pc.to_u64(), s) { g.tally[s].breaks += weight(depths[i - 1]) } }
+    }
     let ints: Vec<u64> = []
     let floats: Vec<u64> = []
     let once = weight(l.depth)
@@ -156,7 +161,7 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         let t = g.tally[s]
         // A use as the other kind saves nothing, and moves the value between two registers.
         let float = t.floats > t.ints
-        let left = t.all - 2 * (if float { t.ints } else { t.floats }) - (breaks + once) * (if t.written { LOAD + 1 } else { LOAD })
+        let left = t.all - 2 * (if float { t.ints } else { t.floats }) - (t.breaks + once) * (if t.written { LOAD + 1 } else { LOAD })
         if left <= 0 { continue }
         // The one that saves most comes first.
         let key = (MOST - std.num.min(left, MOST)).to_u64() << 13 | s.to_u64()
@@ -250,6 +255,10 @@ priv fn Gen.choose_numbers(mut g: Gen, depths: [u32]) {
 /// Finds the regions of a function from its jumps and uses. False if there are none.
 fn Gen.choose(mut g: Gen) -> bool {
     find_loops(g.jumps.view_of(), mut g.loops)
+    // The whole function counts as one more, which is gone through once.
+    let all: Vec<Loop> = [Loop { from: g.start + 1, to: g.live.end }]
+    for x in g.loops { all.push(Loop { from: x.from, to: x.to, depth: x.depth + 1, parent: x.parent + 1 }) }
+    g.loops = move all
     if g.tally.is_empty() { g.tally = Vec.filled<Tally>(SLOTS.to_u64(), Tally {}) }
     // In how many loops each use is.
     let pcs: Vec<u32> = []

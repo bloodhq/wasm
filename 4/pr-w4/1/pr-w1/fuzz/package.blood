@@ -1,0 +1,9 @@
+/// Feeds the runtime damaged and generated modules. tests/fuzz.sh uses it.
+Package {
+    name: "fuzz"
+    version: "0.1.0"
+    entry: "fuzz.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "wasm", caps: [] }, Dep { name: "native", caps: [], allow_ffi: true }]
+    ffi: Ffi {}
+}

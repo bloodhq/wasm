@@ -1,0 +1,108 @@
+namespace wasi
+
+// Runs a whole program.
+
+pub struct Options {
+    /// The first one is the program's name.
+    pub args: Vec<str> = []
+    /// "name=value".
+    pub env: Vec<str> = []
+    pub folders: Vec<Folder> = []
+    /// The most memory the program may have, in bytes.
+    pub memory: u64 = 4_294_967_296
+    /// How long it may run, in nanoseconds.
+    pub time: Option<u64> = .None
+    /// For `native.compile_unchecked`: the memory gets address space, see `wasm.Store`.
+    pub reserve: bool = false
+}
+
+/// How a program ended.
+pub enum End {
+    /// The status that it exited with.
+    Exit(u32)
+    /// It was stopped: why, and the calls in progress, the last first.
+    Trap { why: str, trace: Vec<str> }
+}
+
+const MODULE: str = "wasi_snapshot_preview1"
+/// The most elements that tables may have.
+const ELEMENTS: u64 = 10_000_000
+
+/// Runs the program in `file`, a WebAssembly module with a function `_start`. Fails with `wasm.Bad` when it can't be
+/// started, and with `IoError` when a folder can't be opened.
+pub fn run(file: [u8], o: Options) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    let until = o.until()
+    let .Some(m) = load(file, until)? else { return late() }
+    run_module(move m, o, until) { _, _, _, _, _, _ => false }?
+}
+/// When a program that starts now has to end.
+pub fn Options.until(o: Options) -> u64 needs { std.sys.Clock } { if o.time is .Some(t) { std.sys.Clock.now().saturating_add(t) } else { std.u64.MAX } }
+/// The end of a program whose time is up before it runs.
+pub fn late() -> End { .Trap { why: "the time is up", trace: [] } }
+/// Reads and checks the module in `file`. None if the time is up before that is done.
+pub fn load(file: [u8], until: u64) -> Option<wasm.Module> needs { std.sys.Clock } fails { wasm.Bad } {
+    let m = wasm.compile_while(file, ELEMENTS) { => until == std.u64.MAX || std.sys.Clock.now() < until } catch {
+        wasm.Bad { msg } => {
+            if until != std.u64.MAX && std.sys.Clock.now() >= until { return .None }
+            fail wasm.Bad { msg }
+        }
+    }
+    .Some(move m)
+}
+/// Runs a module of `load`. `native` is what `wasm.Store.run_with` takes: it may run the module as machine code.
+pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    let s = wasm.Store { reserve: o.reserve, table_room: ELEMENTS }
+    let m = s.add_module(move compiled)
+    let calls: Vec<u32> = []
+    for im in s.module(m).imports {
+        let found: Option<u32> = if im.module == MODULE && im.ext.kind == wasm.FUNCTION { function(im.name, s.module(m).types[im.ext.sig]) } else { .None }
+        let .Some(f) = found else { fail wasm.Bad { msg: "the import ${im.module}.${im.name} isn't a function of WASI preview 1" } }
+        calls.push(f)
+    }
+    if !s.module(m).memories.is_empty() && s.module(m).memories[0].limits.min * wasm.PAGE > o.memory { fail wasm.Bad { msg: "the program starts with more memory than it may have" } }
+    let given: Vec<wasm.Given> = []
+    for _ in calls { given.push(.Host) }
+    let (inst, trap) = s.instantiate(m, given)
+    if trap != 0 { return .Trap { why: wasm.trap_text(trap), trace: [] } }
+    let .Some(item) = s.exported(inst, "_start") else { fail wasm.Bad { msg: "it has no function _start" } }
+    let .Function(start) = item else { fail wasm.Bad { msg: "_start isn't a function" } }
+
+    let sys = System.new(o.args, o.env, o.folders)?
+    defer sys.close()
+    sys.until = until
+    if s.module(m).start is .Some(f) {
+        let end = drive(mut s, mut sys, calls, s.reference(inst, f), o.memory, native)
+        if !(end is .Exit(0)) || sys.status is .Some(_) { return end }
+    }
+    drive(mut s, mut sys, calls, start, o.memory, native)
+}
+
+/// Runs one function to its end.
+priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(t) = s.begin(f) else { return .Trap { why: "the instance is closed", trace: [] } }
+    let end: End = loop {
+        match s.run_with(mut t, native) {
+            .Done => break .Exit(0)
+            .Trap(why) => break .Trap { why: wasm.trap_text(why), trace: s.trace(t) }
+            .Tick => if sys.until != std.u64.MAX && std.sys.Clock.now() >= sys.until { break .Trap { why: "the time is up", trace: s.trace(t) } }
+            .Host { inst, func, base } => {
+                let a: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+                for i in 0..wasi_args(calls[func]) { a[i] = t.stack[base + i] }
+                let d = s.instances[inst].memory
+                if s.memories.is_empty() { break .Trap { why: "the program has no memory", trace: [] } }
+                let r = sys.call(calls[func], mut s.memories[d].data, a)
+                if sys.status is .Some(status) { break .Exit(status) }
+                if sys.late { break .Trap { why: "the time is up", trace: s.trace(t) } }
+                t.stack[base] = r.to_u64()
+            }
+            .Memory(_) => break .Trap { why: "the memory is in use", trace: [] }
+            .Grow { memory, pages, to } => {
+                let size = s.memories[memory].data.len() + pages * wasm.PAGE
+                t.stack[to] = if size > most { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
+            }
+        }
+    }
+    s.finish(mut t)
+    end
+}
+priv fn wasi_args(f: u32) -> u64 { PARAMS[f].len() }

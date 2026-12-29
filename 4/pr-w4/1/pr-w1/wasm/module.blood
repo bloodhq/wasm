@@ -1,0 +1,209 @@
+namespace wasm
+
+// A WebAssembly runtime: a decoder and validator (decode.blood, compile.blood), an interpreter (exec.blood, simd.blood)
+// and the instances with what they share (store.blood). It knows nothing of the rest of the program: imported
+// functions, memory limits and time limits are its caller's.
+
+pub const I32: u8 = 0x7f
+pub const I64: u8 = 0x7e
+pub const F32: u8 = 0x7d
+pub const F64: u8 = 0x7c
+pub const V128: u8 = 0x7b
+pub const FUNCREF: u8 = 0x70
+pub const EXTERNREF: u8 = 0x6f
+/// A value of code that never runs: it passes for any type.
+const ANY: u8 = 0
+
+pub const FUNCTION: u8 = 0
+pub const TABLE: u8 = 1
+pub const MEMORY: u8 = 2
+pub const GLOBAL: u8 = 3
+pub const TAG: u8 = 4
+
+pub const PAGE: u64 = 65536
+pub const MAX_PAGES: u64 = 65536
+
+/// Why a module is refused.
+pub struct Bad { pub msg: str }
+
+pub struct Sig {
+    pub params: Vec<u8>
+    pub results: Vec<u8>
+}
+
+/// A memory's size in pages, or a table's in elements.
+@derive(Copy)
+pub struct Limits {
+    pub min: u64 = 0
+    pub max: u64 = 0
+    pub has_max: bool = false
+}
+
+/// What an import, a table, a memory or a global is.
+@derive(Copy)
+pub struct Extern {
+    pub kind: u8
+    /// A function's type.
+    pub sig: u32 = 0
+    pub limits: Limits = Limits {}
+    /// A table's elements, or a global's value.
+    pub typ: u8 = 0
+    pub mutable: bool = false
+}
+pub struct Import {
+    pub module: str
+    pub name: str
+    pub ext: Extern
+}
+pub struct Export {
+    pub name: str
+    pub kind: u8
+    pub index: u32
+}
+pub struct Custom {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// One step of a constant expression: the opcode, and its constant or index.
+@derive(Copy)
+pub struct ConstOp {
+    op: u8
+    lo: u64 = 0
+    hi: u64 = 0
+}
+
+const ACTIVE: u8 = 0
+const PASSIVE: u8 = 1
+const DECLARED: u8 = 2
+
+/// An element of a segment: a function's index, `ITEM_NULL`, or `ITEM_GLOBAL` and a global's index.
+const ITEM_NULL: u64 = 0x1_0000_0000
+const ITEM_GLOBAL: u64 = 0x2_0000_0000
+pub struct Elements {
+    mode: u8
+    table: u32 = 0
+    offset: Vec<ConstOp> = []
+    typ: u8 = FUNCREF
+    items: Vec<u64> = []
+}
+pub struct Data {
+    mode: u8
+    offset: Vec<ConstOp> = []
+    bytes: Vec<u8> = []
+}
+
+/// A validated module. Nothing changes it, and it holds nothing of the script engine, so instances on any thread may
+/// use the same one. The lists by kind have the imported ones first.
+pub struct Module {
+    /// The file it was made of.
+    pub source: Vec<u8> = []
+    pub types: Vec<Sig> = []
+    /// For each type the first one equal to it.
+    same: Vec<u32> = []
+    pub imports: Vec<Import> = []
+    pub exports: Vec<Export> = []
+    /// The functions' types.
+    pub funcs: Vec<u32> = []
+    pub tables: Vec<Extern> = []
+    pub memories: Vec<Extern> = []
+    pub globals: Vec<Extern> = []
+    pub custom: Vec<Custom> = []
+    pub start: Option<u32> = .None
+
+    /// How many of each are imported.
+    pub imported_funcs: u32 = 0
+    pub imported_tables: u32 = 0
+    pub imported_memories: u32 = 0
+    pub imported_globals: u32 = 0
+
+    inits: Vec<Vec<ConstOp>> = []
+    elements: Vec<Elements> = []
+    data: Vec<Data> = []
+    data_count: Option<u32> = .None
+    /// Functions that may be referred to from code.
+    declared: Vec<bool> = []
+    /// Where each global is among an instance's values: a v128 takes two.
+    places: Vec<u32> = []
+    global_words: u32 = 0
+
+    /// The translated code of all functions, and where each starts. See compile.blood.
+    code: Vec<u64> = []
+    entries: Vec<u32> = []
+}
+
+pub fn Module.sig(m: Module, f: u32) -> Sig { Sig { params: m.types[m.funcs[f]].params.clone(), results: m.types[m.funcs[f]].results.clone() } }
+
+/// About how many bytes it takes.
+pub fn Module.size(m: Module) -> u64 {
+    let n = 4096 + m.source.len() + m.code.len() * 8 + m.funcs.len() * 8 + m.imports.len() * 80 + m.exports.len() * 48
+    for e in m.elements { n += 64 + e.items.len() * 8 }
+    for d in m.data { n += 64 + d.bytes.len() }
+    for c in m.custom { n += 64 + c.data.len() }
+    n
+}
+
+pub fn sig_equal(a: Sig, b: Sig) -> bool { same_bytes(a.params, b.params) && same_bytes(a.results, b.results) }
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+pub fn type_name(t: u8) -> str {
+    match t {
+        0x7f => "i32"
+        0x7e => "i64"
+        0x7d => "f32"
+        0x7c => "f64"
+        0x7b => "v128"
+        0x70 => "funcref"
+        0x6f => "externref"
+        _ => "any"
+    }
+}
+pub fn kind_name(k: u8) -> str {
+    match k {
+        0 => "function"
+        1 => "table"
+        2 => "memory"
+        3 => "global"
+        4 => "tag"
+        _ => "unknown"
+    }
+}
+/// Slots a value takes.
+@inline(always)
+fn width(t: u8) -> u32 { if t == V128 { 2 } else { 1 } }
+fn widths(ts: [u8]) -> u32 {
+    let n: u32 = 0
+    for t in ts { n += width(t) }
+    n
+}
+
+/// The names of the functions, from the custom section "name", for stack traces. Bad data ends the list.
+fn function_names(m: Module) -> Map<u32, str> {
+    let out: Map<u32, str> = Map.new()
+    for c in m.custom {
+        if c.name == "name" { if (try read_names(c.data, mut out)) is .Err(_) { break } }
+    }
+    out
+}
+priv fn read_names(b: [u8], mut out: Map<u32, str>) fails { Bad } {
+    let r = Reader { at: 0, end: b.len }
+    while r.at < r.end {
+        let id = r.byte(b)?
+        let size = r.u32(b)?.to_u64()
+        if size > r.end - r.at { return }
+        let next = r.at + size
+        if id == 1 {
+            let n = r.u32(b)?
+            for _ in 0..n {
+                let f = r.u32(b)?
+                out.insert(f, r.name(b)?)
+            }
+            return
+        }
+        r.at = next
+    }
+}

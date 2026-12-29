@@ -1,0 +1,9 @@
+/// WASI preview 1: runs whole programs with the arguments, variables and folders they are given.
+Package {
+    name: "wasi"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [Dep { name: "wasm", caps: [] }]
+    ffi: Ffi {}
+}

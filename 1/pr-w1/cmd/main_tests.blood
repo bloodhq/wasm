@@ -1,0 +1,24 @@
+namespace blood_wasm
+
+test "the command line" {
+    provide { std.sys.Env.Test } {
+        let job = parse(["--dir", "a/b::/c", "--read-dir=x", "--env", "K=v=w", "--env=NOT_THERE", "--max-memory", "2", "--timeout=3", "d/p.wasm", "--", "one", "--two"])?
+        assert job.file == "d/p.wasm"
+        assert std.text.join(job.o.args, " ") == "p.wasm one --two"
+        assert job.o.folders[0].path == "a/b" && job.o.folders[0].name == "/c" && !job.o.folders[0].read_only
+        assert job.o.folders[1].path == "x" && job.o.folders[1].name == "x" && job.o.folders[1].read_only
+        assert std.text.join(job.o.env, " ") == "K=v=w"
+        assert job.o.memory == 2_097_152 && job.o.time == .Some(3_000_000_000)
+        // What follows the file is the program's.
+        assert std.text.join(parse(["p.wasm", "--dir", "/"])?.o.args, " ") == "p.wasm --dir /"
+    }
+}
+
+test "command lines that are wrong" {
+    provide { std.sys.Env.Test } {
+        for line in ["--dir", "--what p.wasm", "--timeout 0 p.wasm", "--max-memory 5000 p.wasm", "--env A=1"] {
+            let r: Option<Job> = try parse(line.split(" "))
+            assert r is .None
+        }
+    }
+}

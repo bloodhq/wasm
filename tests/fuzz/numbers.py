@@ -1,4 +1,5 @@
-# A module with constants on the right of every integer operation, in loops with calls. numbers.py seed
+# A module with constants on the right of every integer operation, choices by comparisons, and loops with calls. One in ten
+# has very long functions. numbers.py seed
 import random, sys
 R = random.Random(int(sys.argv[1]))
 OPS = "add sub mul and or xor shl shr_s shr_u rotl rotr div_s div_u rem_s rem_u".split()
@@ -21,6 +22,12 @@ def value(t, d):
         return f"({u}.{R.choice(COMPARE)} {value(u, d - 1)} ({u}.const {const(u)}))"
     if k < .45: return f"(i32.wrap_i64 {value('i64', d - 1)})" if t == 'i32' else f"(i64.extend_i32_{R.choice('su')} {value('i32', d - 1)})"
     if k < .5: return f"({t}.load offset={R.choice([0, 8, 5000, 40000])} (i32.and {value('i32', d - 1)} (i32.const 1023)))"
+    if k < .58:
+        u = R.choice(['i32', 'i64'])
+        test = f"({u}.{R.choice(COMPARE)} {value(u, d - 1)} {R.choice([f'({u}.const {const(u)})', value(u, 0)])})"
+        # Sometimes something else needs the comparison too.
+        if R.random() < .4: test = f"(local.tee {R.choice(LOCALS['i32'])} {test})"
+        return f"(select {value(t, d - 1)} {value(t, d - 1)} {test})"
     op = R.choice(OPS)
     v = const(t)
     # Only the one near the end traps, in some modules.
@@ -29,12 +36,15 @@ def value(t, d):
 def step(d):
     k = R.random()
     t = R.choice(['i32', 'i64'])
-    if d and k < .15: return f"(if {value('i32', 2)} (then {body(d - 1)}) (else {body(d - 1)}))"
-    if k < .25: return f"(local.set {R.choice(LOCALS['i32'])} (call $g (local.get 0) (local.get 3)))"
-    if k < .35: return f"({t}.store offset={R.choice([0, 8, 5000, 40000])} (i32.and {value('i32', 1)} (i32.const 1023)) {value(t, 1)})"
-    if k < .4: return f"({t}.store (i32.and {value('i32', 1)} (i32.const 1023)) ({t}.const {const(t)}))"
+    if d and k < .2: return f"(block (br_if 0 {value('i32', 2)}) {body(d - 1)} (br_if 0 {value('i32', 1)}) {body(d - 1)})"
+    if d and k < .3: return f"(if {value('i32', 2)} (then {body(d - 1)}) (else {body(d - 1)}))"
+    if k < .35: return f"(local.set {R.choice(LOCALS['i32'])} (call $g (local.get 0) (local.get 3)))"
+    if k < .45: return f"({t}.store offset={R.choice([0, 8, 5000, 40000])} (i32.and {value('i32', 1)} (i32.const 1023)) {value(t, 1)})"
+    if k < .47: return f"(i32.store8 (i32.wrap_i64 (i64.{R.choice(['or', 'xor'])} (i64.and {value('i64', 1)} (i64.const {0xffffffff000003ff - (1 << 64)})) (i64.const {R.choice([0x8000, 0xf000, 0x7000, 0xc000])}))) {value('i32', 1)})"
+    if k < .5: return f"({t}.store (i32.and {value('i32', 1)} (i32.const 1023)) ({t}.const {const(t)}))"
     return f"(local.set {R.choice(LOCALS[t])} {value(t, 3)})"
-def body(d): return ' '.join(step(d) for _ in range(R.randrange(1, 5)))
+LONG = int(sys.argv[1]) % 10 == 0
+def body(d): return ' '.join(step(d) for _ in range(R.randrange(1, 5) * (R.choice([20, 40]) if LONG and d == 2 else 1)))
 def loop(c, n, inside): return f"(local.set {c} (i32.const 0)) (loop {inside} (br_if 0 (i32.lt_u (local.tee {c} (i32.add (local.get {c}) (i32.const 1))) (i32.const {n}))))"
 t = R.choice(['i32', 'i64'])
 least = R.choice([f"({t}.const {-(1 << int(t[1:]) - 1)})", f"(local.get {LOCALS[t][0]})"])
