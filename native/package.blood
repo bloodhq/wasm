@@ -1,8 +1,12 @@
-/// Runs WebAssembly as machine code, on Macs with Apple's processors. It needs memory that code can be put in and called.
+/// Runs WebAssembly as machine code, on 64-bit ARM and x86-64. It needs memory that code can be put in and called.
 Package {
     name: "native"
     version: "0.1.0"
     caps: []
+    test_caps: [.Scheduler]
     deps: [Dep { name: "wasm", caps: [] }]
-    ffi: Ffi { symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "pthread_jit_write_protect_np", "sys_icache_invalidate", "@indirect"] }
+    ffi: Ffi {
+        symbols: ["wasm_native_*", "mprotect", "sigaction", "dlsym", "@indirect"]
+        common: Link { c_sources: ["host.c"] }
+    }
 }

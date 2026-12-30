@@ -1,6 +1,6 @@
 namespace wasm
 
-// Which slots of a function's frame stay in registers during its loops, for arm64.blood.
+// Which slots of a function's frame stay in registers during its loops, for arm64.blood and x64.blood.
 //
 // Loops are stretches of the interpreter's code: from the target of a jump back to the last such jump. The function is
 // first turned into machine code without this, which records each load and store of a slot. From that follows what
@@ -81,20 +81,17 @@ struct Tally {
 priv const SLOTS: u32 = 4096
 /// Loops in more loops than this aren't looked at separately.
 priv const DEEPEST: u32 = 7
-/// Five more are for the instructions between, as INTS and FLOATS list them all.
-priv const PIN_INTS: [u32; 8] = [28, 27, 26, 25, 24, 23, 15, 14]
-priv const PIN_FLOATS: [u32; 12] = [31, 30, 29, 28, 27, 26, 25, 23, 22, 21, 20, 19]
-/// For numbers. Code with checks has the limits there.
+/// For numbers, on arm64. Code with checks has the limits there.
 priv const NUMBERS: [u32; 3] = [20, 21, 22]
 /// What a load costs. A store costs 1.
 priv const LOAD: i64 = 3
 priv const MOST: i64 = 0x2_0000_0000_0000
 
 /// How often something in `depth` loops is done, as a guess.
-priv fn weight(depth: u32) -> i64 { 1i64 << (3 * std.num.min(depth, 7)).to_i64() }
+fn weight(depth: u32) -> i64 { 1i64 << (3 * std.num.min(depth, 7)).to_i64() }
 
 /// The loops of the function, from its jumps, in the order of their starts.
-priv fn find_loops(jumps: [Jump], mut loops: Vec<Loop>) {
+fn find_loops(jumps: [Jump], mut loops: Vec<Loop>) {
     let back: Vec<u64> = []
     for j in jumps { if j.to < j.end { back.push(j.to << 32 | j.end) } }
     back.sort_u64()
@@ -152,7 +149,7 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         let u = g.uses[i]
         i += 1
         if u.slot != NO_SLOT { continue }
-        for s in touched { if g.live.at(u.pc.to_u64(), s) { g.tally[s].breaks += weight(depths[i - 1]) } }
+        for s in touched { if !g.whole || g.live.at(u.pc.to_u64(), s) { g.tally[s].breaks += weight(depths[i - 1]) } }
     }
     let ints: Vec<u64> = []
     let floats: Vec<u64> = []
@@ -169,8 +166,8 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
     }
     ints.sort_u64()
     floats.sort_u64()
-    ints.truncate(PIN_INTS.len())
-    floats.truncate(PIN_FLOATS.len())
+    ints.truncate(g.pin_ints.len())
+    floats.truncate(g.pin_floats.len())
     let total: i64 = 0
     for key in ints { total += MOST - (key >> 13).to_i64() }
     for key in floats { total += MOST - (key >> 13).to_i64() }
@@ -178,11 +175,11 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         let first = g.pins.len()
         for n in 0..ints.len() {
             let slot = lo(ints[n] & 0x1fff)
-            g.pins.push(Pin { slot, reg: PIN_INTS[n], written: g.tally[slot].written })
+            g.pins.push(Pin { slot, reg: g.pin_ints[n], written: g.tally[slot].written })
         }
         for n in 0..floats.len() {
             let slot = lo(floats[n] & 0x1fff)
-            g.pins.push(Pin { slot, reg: PIN_FLOATS[n] + 32, written: g.tally[slot].written })
+            g.pins.push(Pin { slot, reg: g.pin_floats[n] + 32, written: g.tally[slot].written })
         }
         g.regions.push(Region { from: l.from, to: l.to, first, count: g.pins.len() - first })
     }
@@ -256,9 +253,11 @@ priv fn Gen.choose_numbers(mut g: Gen, depths: [u32]) {
 fn Gen.choose(mut g: Gen) -> bool {
     find_loops(g.jumps.view_of(), mut g.loops)
     // The whole function counts as one more, which is gone through once.
-    let all: Vec<Loop> = [Loop { from: g.start + 1, to: g.live.end }]
-    for x in g.loops { all.push(Loop { from: x.from, to: x.to, depth: x.depth + 1, parent: x.parent + 1 }) }
-    g.loops = move all
+    if g.whole {
+        let all: Vec<Loop> = [Loop { from: g.start + 1, to: g.live.end }]
+        for x in g.loops { all.push(Loop { from: x.from, to: x.to, depth: x.depth + 1, parent: x.parent + 1 }) }
+        g.loops = move all
+    }
     if g.tally.is_empty() { g.tally = Vec.filled<Tally>(SLOTS.to_u64(), Tally {}) }
     // In how many loops each use is.
     let pcs: Vec<u32> = []

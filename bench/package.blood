@@ -1,0 +1,12 @@
+Package {
+    name: "bench"
+    version: "0.1.0"
+    entry: "bench.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "wasm", caps: [] }
+        Dep { name: "native", caps: [], allow_ffi: true }
+        Dep { name: "wasi", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

@@ -1,0 +1,6 @@
+(module (memory (export "mem") 0 0)
+  (func (export "sz") (result i32) (memory.size))
+  (func (export "grow1") (result i32) (memory.grow (i32.const 1)))
+  (func (export "load") (param i32) (result i32) (i32.load (local.get 0)))
+  (func (export "store") (param i32 i32) (i32.store (local.get 0) (local.get 1)))
+)

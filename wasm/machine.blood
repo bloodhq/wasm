@@ -1,0 +1,85 @@
+namespace wasm
+
+// What the compilers for the different processors have in common: how the machine code and `native` see the interpreter's state.
+
+/// The context's words.
+pub const CTX_PC: u64 = 0
+pub const CTX_FP: u64 = 1
+pub const CTX_LINK: u64 = 2
+pub const CTX_FUEL: u64 = 3
+pub const CTX_WHY: u64 = 4
+pub const CTX_MEMORY: u64 = 5
+pub const CTX_SLOTS: u64 = 6
+/// Where the instance's globals start.
+pub const CTX_PLACES: u64 = 7
+/// The reference to the instance's function 0.
+pub const CTX_FIRST: u64 = 8
+/// How many elements table 0 has.
+pub const CTX_ELEMENTS: u64 = 9
+/// How many bytes from the memory's start can be used at the moment. Those from there to `ROOM` are protected.
+pub const CTX_OPEN: u64 = 10
+// Addresses, which the code puts there itself.
+const CTX_TABLE: u64 = 11
+const CTX_FUNCS: u64 = 12
+const CTX_GLOBALS: u64 = 13
+/// Where to go on in the machine code, in bytes: what `Machine.place` has for CTX_PC.
+pub const CTX_ENTRY: u64 = 14
+/// The end of the stack, and the instance's globals: addresses that the x86-64 code puts there. The words they are made from
+/// stay as they are, as the code may be entered again with the same context.
+const CTX_END: u64 = 15
+const CTX_OWN: u64 = 16
+pub const CTX_WORDS: u64 = 17
+
+/// Machine code for a module.
+pub struct Machine {
+    /// How many bytes it has.
+    pub size: u64 = 0
+    /// How many bytes follow at `MOST_CODE` words: the list of the loads and stores without checks.
+    pub listed: u64 = 0
+    places: Places = Places {}
+    /// For each function its type, and in the upper half where its machine code starts. NO_CODE for imported ones, which the
+    /// interpreter calls.
+    pub funcs: Vec<u64> = []
+    /// Where to call the code, in bytes: with the context, the stack, the memory, the globals, table 0 and `funcs`.
+    pub entry: u64 = 0
+}
+/// CTX_ENTRY for this pc, or 0: the interpreter has to do the instruction there.
+pub fn Machine.place(m: Machine, pc: u64) -> u64 {
+    let k = pc / 64
+    if k >= m.places.marks.len() { return 0 }
+    let below = m.places.marks[k] & ((1 << (pc % 64)) - 1)
+    if m.places.marks[k] >> (pc % 64) & 1 == 0 { return 0 }
+    m.places.entries[m.places.before[k].to_u64() + std.u64.popcount(below)].to_u64()
+}
+
+const NO_CODE: u64 = 0xffff_ffff
+
+/// The most words of 4 bytes that a compiler makes, and that a module for it may have. A link has 24 bits for each, see
+/// `pc_mask`. These are whole pages, as the list of `HEADER` starts there.
+pub const MOST_CODE: u64 = 4096 * 4096
+
+/// Where machine code can be entered from outside.
+struct Places {
+    /// Which words of the interpreter's code have such a place: a bit for each. For every 64 words, how many there are before
+    /// them. And where the code of each one starts, in bytes.
+    marks: Vec<u64> = []
+    before: Vec<u32> = []
+    entries: Vec<u32> = []
+}
+/// For entries: room for all, which takes no memory before it is used. Growing would leave the smaller ones behind.
+fn Places.new(m: Module) -> Places { Places { marks: Vec.filled<u64>(m.code.len() / 64 + 1, 0), entries: Vec.with_capacity(m.code.len()) } }
+/// The places of the function that starts at `start`: for each word one, or 0. Functions come in order.
+fn Places.add(mut p: Places, start: u64, at: [u32]) {
+    for i in 0..at.len {
+        if at[i] == 0 { continue }
+        p.marks[(start + i) / 64] |= 1 << ((start + i) % 64)
+        p.entries.push(at[i])
+    }
+}
+fn Places.done(mut p: Places) {
+    let n: u64 = 0
+    for w in p.marks {
+        p.before.push(lo(n))
+        n += std.u64.popcount(w)
+    }
+}

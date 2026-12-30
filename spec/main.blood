@@ -358,6 +358,7 @@ priv fn run_file(dir: str, name: str, compile: bool, reserve: bool, mut failures
     defer r.codes.drop()
     r.compile = compile
     r.s.reserve = reserve
+    if reserve { r.s.lead = native.lead() }
     let i: u64 = 0
     let .Some(all) = json.get_view("commands") else { return t }
     while all.at_view(i) is .Some(c) {

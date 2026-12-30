@@ -20,8 +20,34 @@ const CALLS: str = "0061736d01000000011f0560067f7e7c7f7e7d017e60017c017c60027f7f
 /// come from too. It is large enough that these cost fuel. The answers in the test are V8's.
 const JOINS: str = "0061736d01000000010e0260047f7f7e7c017f60017f017e03030200010503010001070501016600010a891c0220002000200148047f20012002a76a052000200344000000000000084064730b0be51b04067f047e037c017f024002400240200aa74103710e03000102010b2000200341ff07712802146c2105200221042005ac2009200a7c4201847f21080b200742375341ff07712802142102420e200a5341ff0771200420066a360234440000000000004240210b02402000ac20084201847f210702400240024020024103710e03000102010b200420056b200020066b2006ac200d10002102200dbd210a41c400200241ff077128020c200a20077c440000000000004240100021060b200241ff077128023c0d022008200753b7210d0b200a2008530d000240200141d00020066c6c2101200820077d20082009855321052008a741ff0771200141ff077128023c360220200441ff07712903082000ac5321030b2006ac2006ac4201847f21090b0b41ce0041ff07712802002104200120026a04402002ac2007421d7e7c210941e00041ff077128020c0440024002400240200aa74103710e03000102010b412620026bb7210c2003aca721002002ac21082005b7200b200da1a1210b0b200641ff0771280200200a2008532008200d440000000000004140a1100021012003b7200b200da1a4210c41c50020036a41ff0771200241ff077128020c3602242004ac20074238844201847f21092009a721030b200604402002b7200ba4210b200541ff077128023841d60020006c772105413c422e200a53200441ff07712903002002b71000210020074178ac4201847f210705200b210c2006b7210b200821072007a7410f200541ff07712903302002b710002103200320067341ff077129030821090b200420016a41ff07712007a736022c200241ff077128021c2104050240024002402008a74103710e03000102010b2009a7b7210b200241ff07712802200d022008a7b7210d4214a72006200720077e200c200ba410002102200041ff077128022021010b440000000000003a40200da1200da4210b2007200a5341ff077128023021000b2007a7ac210a200220027741ff0771411a41ff077128022c360204200520017741ff077129033021090240024002402007a74103710e03000102010b200c200da1210c200220047141ff0771200a200753360210200b200d200ca4a4210c2001ac20084201847f21070b200020036c0d00200942217ca7210441df0020016a0d00200241ff077128022420026b21000b0b200241ff0771290328417dac4201847f21082004412a6a41ff0771200441ff07712802243602242007a7200473210505200241ff077142e000200953360208200041ff0771280204413a6b2102200120047141ff077128022421050b20032103024041d20020036ab7210b412b2006710d000240200dbd42174201847f21082001ac200641ff07712903304201847f2107200441ff0771280238b7210d200641ff0771290300a7210302400240024020044103710e03000102010b200920075341ff07712802002103200920087d200a2008854201847f21080b2000aca72100200241ff0771200120036a36022c20062002730d02413a2105200842db007c4133ac5321010b0b0240200842cd005320046a2100200dbd21090b200321060b200541ff077128021cb7210d0240024002402009a74103710e03000102010b200b200ba4200ba4210d02400240024020034103710e03000102010b200321060240440000000000804740bd2000ac7e2107200720077e200920077e532102200020067741ff077128021421010b41c300b72003b7a1210b200120002008200a7e2003b7100021050b2008200a530440200341ff0771290330427a200785532104200a200885200a5321012003210420072005ac5321040520052002770d0020092007530d022006b72001b7a1210c200820087e422720097c4201847f21072009a72008420d536b21030b200041776a41ff0771200620056b360208200020056b0d00200041cb00730440200120057741ff0771200a200a5336023c2001b7200da1210c200a2007532000200477200dbd440000000000003740200da410002104200d210c05200041ff077128020421052003413e6b411720036a200dbd440000000000001040200ca0100021002009420485a721060b0b200a427b7e20092009854201847f21080b41c80020017120022005716b210102400240024020082007534103710e03000102010b41342100200c210b2009a70440200641ff077128021c20006b210620022101200341ff0771290310a721040541d40041ff07712802142104200241ff077128023821060b200041ff0771290338200dbd532105200cbd21090b200320066a200a200953200a2005b7100021042007a70440200620006c41ff0771290338210a20092109200c440000000000003140a0200c200ca4a0210d200b200ca4200b200ba0a1210c200641ff077128021c41ff077141d90041ff077128023c36022405200320047341ff07712006360224200220016a200520026b6a21054136413241ff07712802146a21062006200141ff077128020c6b21040b20060d014101ac200720087e4201847f210a0b200620026c0d0042d700200a7d20084237844201847f21080b0240200420046c04404105ac200920087e5321000240024002404219a74103710e03000102010b200aa74217a76a2102200520046c41ff0771421ea7360220200341ff0771280230200041d8006a7721042007200884200720087d842109200a20077da721060b2008a741ff0771200020007136020c200cbd2007200a7c5321060b200321062008423153044041db0020047341ff077128020c2104200241ff0771280210200aa7772101200aa72001412b6c2004ac200d200ba4100021010541cc0041ff0771290300200820087d7e210820012105200cbd2007200a7d4201847f21080b200441ff07712802300d0005024002400240200520016a4103710e03000102010b2007200984200a20077c532100417a42c800a77321002002412c6a0d032007200884200842ca007e7e21080b41c90041ff077128021441ff0771200041ff077128020436022c2009a72009a773210520092009200885532105200041d3006b2006410d736c21060b200141ff077128021c2009200853200bbd200b10002101200b2001b7a0210c0240024002402009a74103710e03000102010b42d300a7ac210720072008532008200853440000000000805640bd200d440000000000001840a010002103200620066b200220046a2006ac2005b710002105440000000000003840bd210a2007a70d030b200320046c41ff0771421ca7360210200520036c41ff0771200320056a36022c200b200da1200d200ca1a1210c0b0b2008a70d000b02400240024020044103710e03000102010b2008210a200c200ba0440000000000805640200ba0a1210d440000000000005140bda7210020072007852001ac4201847f2109200341ff077128023cb7210b0b200a2009852002ac4201847f2108200320066a200520016a732103200441ff07712802240440200420027341ff077129033021092008a70d01200d210b02400240024020082009534103710e03000102010b200641ff0771280200200241ff077128022c772103200020026c2001440000000000003940bd417cb710002106413d41ff077128023c41ff077128023c2101200041ff077128021c200aa7200820087d200b440000000000005740a110002106421a21070b200520037741ff077142d400427c533602102003210242dc00422953b7210b200921070b0542db002008530d014103413773413141ff077128022477210602400240024020014103710e03000102010b200b210c200aa741ff0771200236021c200341ff0771280228200aa72008200c200ca0100021032007a741ff077141ca00200573360224200541ff07712903302001ac5321000b42d2002008532007200a53732100200041ff07712903002004ac5321000b0b20072009530440200341ff07712903082008200785532102411c210505200721070240024002402009a74103710e03000102010b200bbd2108410641ff077129030021090b2004ac200a4201847f2108200cbd200742017e852108440000000000804440bd2107200220006c2007a7200bbd200c200ca1100021010b4235200720098585210a4213200985a7210202402009a7200a2009537721062004ac200cbd4201847f210a440000000000004240bd21070b0b0b03400240200320026c0d00200a20077ea72104200a422d84200720097d4201847f210a200a42cf007e200cbd7c210a2004ac200cbd4201847f21090b0240024002402009a74103710e03000102010b0240024002402009a74103710e03000102010b2009a7411e417c77200dbd200b200da1100021052004ac2003ac4201847f21070b2008200985200341ff07712903187e2107440000000000004d40200ca1200c200da1a4210b200041ff077128021441ff07712802382103200241ff0771290300200820097c7c21080b02402007a721044111b7200c440000000000003440a0a0210b200541ff0771200541ff077128023c3602340b0b20092007530d002009420c4201847f2109200541377720022006736b21040b4130b7200da4210d2007a741ff077141c900200071360200200641ff0771280200b7210c200e41016a210e200e4105490d000b2007421f7e2000ad7c21072007421f7e2001ad7c21072007421f7e2002ad7c21072007421f7e2003ad7c21072007421f7e2004ad7c21072007421f7e2005ad7c21072007421f7e2006ad7c21072007421f7e20077c21072007421f7e20087c21072007421f7e20097c21072007421f7e200a7c21072007421f7e200b44000000000000e03fa0bd7c21072007421f7e200c44000000000000e03fa0bd7c21072007421f7e200d44000000000000e03fa0bd7c210720070b"
 
+/// (func (export "f") (param i32) (result i64): the end of a block is reached with many values in registers, and then from a
+/// loop in it that has others there. The answer in the test is V8's.
+const LEAVES: str = "0061736d01000000010e0260047f7f7e7c017f60017f017e03030200010503010001070501016600010adc030220002000200148047f20012002a76a052000200344000000000000084064730b0bb80304067f047e057c047f0240200d44000000000000e03fa2210b2007200a5441cf0020042002417d481b772104200f210f200041ff077128020cac2109412c21002007a7b7210d200f210e200a210a2000450d0003404123200220026b712103200c200d200820075a1b9c210e200e99bda72104200020034a0d0120052100201041016a22104104490d000b0b2007421f7e2000ad7c21072007421f7e2001ad7c21072007421f7e2002ad7c21072007421f7e2003ad7c21072007421f7e2004ad7c21072007421f7e2005ad7c21072007421f7e2006ad7c21072007421f7e20077c21072007421f7e20087c21072007421f7e20097c21072007421f7e200a7c21072007421f7e440000000000c05840200b44000000000000e03fa0200b200b621bbd7c21072007421f7e440000000000c05840200c44000000000000e03fa0200c200c621bbd7c21072007421f7e440000000000c05840200d44000000000000e03fa0200d200d621bbd7c21072007421f7e440000000000c05840200e44000000000000e03fa0200e200e621bbd7c21072007421f7e440000000000c05840200f44000000000000e03fa0200f200f621bbd7c210720070b000b046e616d65010401000167"
+
+// Modules of the tests from "a loop that hands over" on. All but the last three export f with one parameter.
+
+/// A loop with an if: x = s * 7 in one arm, memory.grow in the other. Then s += x.
+const HANDS_OVER: str = "0061736d0100000001060160017f017e0302010005040101010a070501016600000a39013702017f027e42032103034020014101710440200342077e210205410040001a0b200320027c2103200141016a22014109490d000b20030b"
+/// The same with x = s & 1020 and s += (i32.load offset=4 (local.get $x)) + 12.
+const HANDS_OVER_ADDRESS: str = "0061736d0100000001060160017f017f0302010005040101010a070501016600000a3a013801037f034020014101710440200341fc0771210205410040001a0b20022802042003410c6a6a2103200141016a22014109490d000b20030b"
+/// An if that leaves a double's bits in an integer register in one arm, and in a floating-point one in the other.
+const TWO_REGISTERS: str = "0061736d0100000001060160017e017e03020100070501016600000a35013302017c0a7e4100044042002103420121044200b9210120022001bd852102052000bf21010b44000000000000f03f2001a0bd0b"
+/// The same for the registers that the arm64 compiler takes.
+const TWO_REGISTERS_ARM64: str = "0061736d0100000001060160017f017e03020100070501016600000a8e01018b0102027c017e0240200144000000000000f03fa021022002bd42037c210320004101710d00200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf2102200342017cbf21020b200244000000000000e03fa0bd0b"
+/// A loop that only a br_table goes back to, with values that are live around it.
+const TABLE_LOOP: str = "0061736d01000000010b0260017f017f60017f017e0303020001070501016600010a3c02040020000b3502017f027e02400340200320027c2103200242057c2102200141016a10002101200242037e2102200141064b0e0100010b0b20030b"
+/// A loop with an if: one arm makes a double from an integer, the other calls a function that uses all the registers.
+const CALLS_IN_ONE_ARM: str = "0061736d01000000010b0260017f017f60017f017c0303020001070501016600010ad101023001037c03402001440000000000000840a0210120012001a2210220022003a12103200041017622000d000b2003fc020b9d0102017f027c4400000000000000402102034020032002200244000000000000f03fa0a2a02103200244000000000000f83fa02102200344000000000000e03fa220022002a2a1210302400340200320022003a2a021032003440000000065cdcdc1630d000b0b200141017104402001ad428080808080808080c00084bf210205200110001a0b20032002a02103200141016a22014109490d000b20030b"
+/// Imports a table, and puts its function 39 there.
+const OWNER: str = "0061736d010000000105016000017f020901016d017401700001032928000000000000000000000000000000000000000000000000000000000000000000000000000000000907010041000b01270ac90128040041000b040041010b040041020b040041030b040041040b040041050b040041060b040041070b040041080b040041090b0400410a0b0400410b0b0400410c0b0400410d0b0400410e0b0400410f0b040041100b040041110b040041120b040041130b040041140b040041150b040041160b040041170b040041180b040041190b0400411a0b0400411b0b0400411c0b0400411d0b0400411e0b0400411f0b040041200b040041210b040041220b040041230b040041240b040041250b040041260b040041270b"
+/// Imports a table, and calls what is at the parameter.
+const CALLER: str = "0061736d01000000010a026000017f60017f017f020901016d01740170000103020101070501016600000a0901070020001100000b"
+/// f gives 1, and 2.
+const ONE: str = "0061736d010000000105016000017f03020100070501016600000a0601040041010b"
+const TWO: str = "0061736d010000000105016000017f03020100070501016600000a0601040041020b"
+
 /// (func (export "f") (param i32) (result i64): one branch has a local's value as a double and as an integer, the other only
-/// as an integer. Shrunk from what `tests/fuzz/joins.py 315` writes.
+/// as an integer. Shrunk from what `tests/fuzz/joins.py 315` wrote once.
 const BOTH: str = "0061736d0100000001060160017f017e030201000503010001070501016600000a68016604067f047e037c047f20010440052008a7044002402004b7210d200dbd42017f21070b0240200a20097ca7210042d000210844000000000000f03f210b0b05200742005341ff0771290300210744000000000000f03f210d0b410121050b200dbd210720070b"
 
 /// (memory 0) (func (export "f") (param i64) (result i64) stores 5 at the address in the lower half and loads it, with
@@ -42,6 +68,7 @@ fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8>
             .Done => break .Ok(t.stack[0])
             .Trap(why) => break .Err(why)
             .Tick => {}
+            .Grow { memory, pages, to } => t.stack[to] = s.grow_memory(memory, pages) ?? 0xffff_ffff
             _ => break .Err(2)
         }
     }
@@ -53,12 +80,13 @@ fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8>
 /// that fails. Then it adds 1 to the 8 bytes at the lower half and 8, and loads them.
 const GROWS: str = "0061736d0100000001060160017e017e03020100050401010105070501016600000a38013601017f2000422088a704402000422088a74000417f46044042e3000f0b0b2000a721012001200129030842017c37030820012903080b"
 
+fn lead_of(reserve: bool) -> u64 needs { Machine } { if reserve { lead() } else { 0 } }
 fn made(m: wasm.Module, unchecked: bool) -> Option<Code> needs { Machine } {
     if unchecked { compile_unchecked(m) { => true } } else { compile(m) { => true } }
 }
 priv fn two_modules_of_a_store_with_traps(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
-    let s = wasm.Store { reserve: unchecked }
+    if !supported() || (unchecked && !guards()) { return }
+    let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
     let codes = Codes {}
     defer codes.drop()
     let insts: Vec<u32> = []
@@ -83,12 +111,12 @@ test "native: two modules of a store, with traps" {
 }
 
 priv fn loops_with_slots_in_registers(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     let b: Vec<u8> = []
     let _ = b.push_hex_decoded(LOOPS)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -110,12 +138,12 @@ test "native: loops with slots in registers" {
 }
 
 priv fn copies_fills_arguments_and_results(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     let b: Vec<u8> = []
     let _ = b.push_hex_decoded(CALLS)?
     let m = wasm.compile(b, 10)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -138,13 +166,134 @@ test "native: copies, fills, arguments and results" {
     provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { copies_fills_arguments_and_results(unchecked)? } } }
 }
 
+test "native: out of a loop to where other registers are expected" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let b: Vec<u8> = []
+        let _ = b.push_hex_decoded(LEAVES)?
+        let m = wasm.compile(b, 0)?
+        let .Some(code) = compile(m) { => true } else { assert false }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        let inst = s.instantiate(k, []).0
+        assert answer(mut s, codes, inst, 7) is .Ok(x) && x == 3154327809640916352
+        assert answer(mut s, Codes {}, inst, 7) is .Ok(x) && x == 3154327809640916352
+    } }
+}
+
+fn module(hex: str) -> Option<wasm.Module> {
+    let b: Vec<u8> = []
+    if (try b.push_hex_decoded(hex)) is .Err(_) { return .None }
+    match try wasm.compile(b, 0) {
+        .Ok(m) => .Some(move m)
+        .Err(_) => .None
+    }
+}
+
+/// Whether f of the module gives `want`: interpreted, and as machine code for this processor and for one without extensions,
+/// with and without the checks.
+fn gives(hex: str, x: u64, want: u64) -> bool needs { Machine } {
+    for i in 0..5u64 {
+        let .Some(m) = module(hex) else { return false }
+        let codes = Codes {}
+        if i < 4 {
+            let has = (if i < 2 { Machine.has() } else { 0 }) | (if i & 1 != 0 { wasm.HAS_CHECKS } else { 0 })
+            let .Some(code) = compile_for(m, has) { => true } else { return false }
+            codes.set(0, move code)
+        }
+        let s = wasm.Store {}
+        let k = s.add_module(move m)
+        let inst = s.instantiate(k, []).0
+        let got = answer(mut s, codes, inst, x)
+        codes.drop()
+        if !(got is .Ok(y) && y == want) { return false }
+    }
+    true
+}
+
+test "native: a loop that hands over or calls in one arm of an if" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        assert gives(HANDS_OVER, 0, 151875)
+        assert gives(HANDS_OVER_ADDRESS, 0, 108)
+        assert gives(CALLS_IN_ONE_ARM, 0, 13908614879444467724)
+    } }
+}
+
+test "native: a slot in two registers where branches meet" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        assert gives(TWO_REGISTERS, 4611686018427387904, 4613937818241073152)
+        assert gives(TWO_REGISTERS_ARM64, 0, 4609434218613702660)
+    } }
+}
+
+test "native: a loop that only a br_table goes back to" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        assert gives(TABLE_LOOP, 0, 8145)
+    } }
+}
+
+test "native: a reference to a function of an instance that is closed" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let host = s.table_alone(wasm.FUNCREF, wasm.Limits { min: 1 })
+        let table = s.instances[host].tables[0]
+        let .Some(a) = module(OWNER) else { assert false }
+        let owner = s.add_module(move a)
+        let first = s.instantiate(owner, [.Table(table)]).0
+        s.close(first)
+        // As many instances as there are generations: the next one had the place and the generation of the first.
+        let .Some(b) = module(ONE) else { assert false }
+        let one = s.add_module(move b)
+        for _ in 0..65534 { s.close(s.instantiate(one, []).0) }
+        let .Some(m) = module(CALLER) else { assert false }
+        let .Some(code) = compile(m) { => true } else { assert false }
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        let inst = s.instantiate(k, [.Table(table)]).0
+        // It has no function 39.
+        assert answer(mut s, codes, inst, 0) is .Err(wasm.TRAP_ELEMENT)
+    } }
+}
+
+test "native: a module that gets the number of another" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !supported() { return }
+        let s = wasm.Store {}
+        let codes = Codes {}
+        defer codes.drop()
+        let .Some(one) = module(ONE) else { assert false }
+        let .Some(code) = compile(one) { => true } else { assert false }
+        let k = s.add_module(move one)
+        codes.set(k, move code)
+        let inst = s.instantiate(k, []).0
+        assert answer(mut s, codes, inst, 0) is .Ok(x) && x == 1
+        s.close(inst)
+        s.drop_module(k)
+        // This one gets no machine code.
+        let .Some(two) = module(TWO) else { assert false }
+        assert s.add_module(move two) == k
+        codes.remove(k)
+        let next = s.instantiate(k, []).0
+        assert answer(mut s, codes, next, 0) is .Ok(x) && x == 2
+    } }
+}
+
 priv fn values_only_in_registers_when_it_stops(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     let b: Vec<u8> = []
     let _ = b.push_hex_decoded(JOINS)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -175,12 +324,12 @@ test "native: values only in registers when it stops" {
 }
 
 priv fn a_join_with_a_value_in_registers_of_both_kinds(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     let b: Vec<u8> = []
     let _ = b.push_hex_decoded(BOTH)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -193,7 +342,7 @@ test "native: a join with a value in registers of both kinds" {
 }
 
 priv fn the_first_and_last_bytes_of_memories(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     for pages in [0u64, 1, 2] {
         let b: Vec<u8> = []
         let _ = b.push_hex_decoded(EDGES)?
@@ -201,7 +350,7 @@ priv fn the_first_and_last_bytes_of_memories(unchecked: bool) needs { Machine } 
         for i in 0..b.len() - 4 { if b[i] == 5 && b[i + 1] == 3 && b[i + 2] == 1 && b[i + 3] == 0 { b[i + 4] = pages.to_u8() } }
         let m = wasm.compile(b, 0)?
         let .Some(code) = made(m, unchecked) else { assert false }
-        let s = wasm.Store { reserve: unchecked }
+        let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
         let codes = Codes {}
         defer codes.drop()
         let k = s.add_module(move m)
@@ -222,12 +371,12 @@ test "native: the first and last bytes of memories" {
 }
 
 priv fn loads_near_each_other_with_one_check(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     let b: Vec<u8> = []
     let _ = b.push_hex_decoded(SHARED)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked, lead: lead_of(unchecked) }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -260,7 +409,7 @@ fn grown(mut s: wasm.Store, codes: Codes, inst: u32, x: u64, most: u64) -> Resul
             .Done => break .Ok(t.stack[0])
             .Trap(why) => break .Err(why)
             .Grow { memory, pages, to } => {
-                let had = s.memories[memory].data.len() / wasm.PAGE
+                let had = s.memories[memory].size() / wasm.PAGE
                 t.stack[to] = if had + pages > most { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
             }
             _ => {}
@@ -270,12 +419,12 @@ fn grown(mut s: wasm.Store, codes: Codes, inst: u32, x: u64, most: u64) -> Resul
     out
 }
 priv fn memories_that_grow(unchecked: bool, reserve: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
-    if !supported() { return }
+    if !supported() || (unchecked && !guards()) { return }
     let b: Vec<u8> = []
     let _ = b.push_hex_decoded(GROWS)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve }
+    let s = wasm.Store { reserve, lead: lead_of(reserve) }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -305,6 +454,49 @@ priv fn memories_that_grow(unchecked: bool, reserve: bool) needs { Machine } fai
     assert grown(mut s, codes, inst, 5 * page - 15, 5) is .Err(wasm.TRAP_MEMORY)
     assert grown(mut s, codes, inst, 0xffff_ffff, 5) is .Err(wasm.TRAP_MEMORY)
     assert s.grow_memory(d, 1) is .None
+}
+test "native: memories start on a page" {
+    provide { std.Unsafe } { provide { Machine } {
+        if !guards() { return }
+        for _ in 0..3 {
+            let data = Vec.zeroed_u8(lead() + wasm.ROOM)
+            assert (Machine.address(mut data) + lead()) % 4096 == 0
+        }
+    } }
+}
+priv fn fails_often() -> bool needs { Machine } {
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(EDGES) catch { _ => return false }
+    // One page instead of none.
+    for i in 0..b.len() - 4 { if b[i] == 5 && b[i + 1] == 3 && b[i + 2] == 1 && b[i + 3] == 0 { b[i + 4] = 1 } }
+    let m = wasm.compile(b, 0) catch { _ => return false }
+    let .Some(code) = compile_unchecked(m, { => true }) else { return false }
+    let s = wasm.Store { reserve: true, lead: lead() }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let inst = s.instantiate(k, []).0
+    let size = s.memories[s.instances[inst].memory].size()
+    for i in 0..2000 {
+        if !(answer(mut s, codes, inst, size + i * 4096) is .Err(wasm.TRAP_MEMORY)) { return false }
+        if !(answer(mut s, codes, inst, 0) is .Ok(5)) { return false }
+    }
+    true
+}
+test "native: failing on several threads" {
+    provide { std.Unsafe } { provide { Machine, std.tasks.PoolTasks } {
+        if !guards() { return }
+        scope {
+            let a = fork { fails_often() }
+            let b = fork { fails_often() }
+            let c = fork { fails_often() }
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            let third = std.tasks.Task.join_ok(move c)
+            assert first && second && third
+        }
+    } }
 }
 test "native: memories that grow" {
     provide { std.Unsafe } { provide { Machine } {

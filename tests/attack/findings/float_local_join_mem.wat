@@ -1,0 +1,10 @@
+(module (memory (export "mem") 1 100)
+  (data (i32.const 0x40) "\11\22\33\44")
+  (func (export "f") (result i32)
+    (local $d f64)
+    (local.set $d (f64.reinterpret_i64 (i64.const 0x4000000000000040)))
+    (block $B
+      (drop (f64.add (local.get $d) (f64.const 1.0)))
+      (br_if $B (i32.const 0))
+      (local.set $d (f64.add (local.get $d) (f64.const 0.0))))
+    (i32.load (i32.wrap_i64 (i64.reinterpret_f64 (local.get $d))))))

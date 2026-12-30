@@ -1,0 +1,232 @@
+namespace wasm
+
+// Writes x86-64 instructions, for x64.blood.
+//
+// An instruction is: a prefix that some have, the REX byte, one to three bytes for the operation, the operands, a number.
+// The operations here are numbers with the prefix in bits 24-31 and the operation's bytes below, the last one lowest. `rex`
+// is W for 64 bits, 0 for 32, and R8 where one of the registers is used as a byte: without a REX byte, 4 to 7 would be
+// the second bytes of others then.
+
+const RAX: u32 = 0
+const RCX: u32 = 1
+const RDX: u32 = 2
+const RBX: u32 = 3
+const RSP: u32 = 4
+const RBP: u32 = 5
+const RSI: u32 = 6
+const RDI: u32 = 7
+
+const W: u32 = 0x48
+const R8: u32 = 0x40
+
+// The first operand is `reg`, and also the result.
+const ADD: u32 = 0x03
+const OR: u32 = 0x0b
+const AND: u32 = 0x23
+const SUB: u32 = 0x2b
+const XOR: u32 = 0x33
+const CMP: u32 = 0x3b
+const TEST: u32 = 0x85
+const IMUL: u32 = 0x0faf
+const LEA: u32 = 0x8d
+const MOV: u32 = 0x8b
+const LOAD_U8: u32 = 0x0fb6
+const LOAD_U16: u32 = 0x0fb7
+const LOAD_S8: u32 = 0x0fbe
+const LOAD_S16: u32 = 0x0fbf
+const LOAD_S32: u32 = 0x63
+/// With a condition added.
+const CMOV: u32 = 0x0f40
+const SETCC: u32 = 0x0f90
+// These write `reg` to the other operand.
+const STORE: u32 = 0x89
+const STORE8: u32 = 0x88
+const STORE16: u32 = 0x6600_0089
+const XCHG: u32 = 0x87
+
+// Operations with a number, whose own is in the place of `reg`. The first eight of 0x81 are in the order of the others.
+const BY_NUMBER: u32 = 0x81
+const N_ADD: u32 = 0
+const N_OR: u32 = 1
+const N_AND: u32 = 4
+const N_SUB: u32 = 5
+const N_XOR: u32 = 6
+const N_CMP: u32 = 7
+const SHIFT_BY: u32 = 0xc1
+const SHIFT_CL: u32 = 0xd3
+const S_ROL: u32 = 0
+const S_ROR: u32 = 1
+const S_SHL: u32 = 4
+const S_SHR: u32 = 5
+const S_SAR: u32 = 7
+
+// Numbers of 32 bits, F3, and of 64 bits, F2. `f64_op` gives the latter.
+const FLOAT_LOAD: u32 = 0xf300_0f10
+const FLOAT_STORE: u32 = 0xf300_0f11
+const FLOAT_ADD: u32 = 0xf300_0f58
+const FLOAT_MUL: u32 = 0xf300_0f59
+const FLOAT_SUB: u32 = 0xf300_0f5c
+const FLOAT_MIN: u32 = 0xf300_0f5d
+const FLOAT_DIV: u32 = 0xf300_0f5e
+const FLOAT_MAX: u32 = 0xf300_0f5f
+const FLOAT_SQRT: u32 = 0xf300_0f51
+/// To the other size: from 32 bits, and with `f64_op` from 64.
+const FLOAT_OTHER: u32 = 0xf300_0f5a
+const FLOAT_FROM_INT: u32 = 0xf300_0f2a
+const FLOAT_TO_INT: u32 = 0xf300_0f2c
+/// Compares: the flags are as after a comparison of unsigned integers, or all of ZF, PF and CF for a NaN.
+const FLOAT_COMPARE: u32 = 0x0f2e
+const FLOAT_COMPARE_DOUBLE: u32 = 0x6600_0f2e
+// All of a register.
+const FLOAT_MOVE: u32 = 0x0f28
+const FLOAT_AND: u32 = 0x0f54
+const FLOAT_OR: u32 = 0x0f56
+const FLOAT_XOR: u32 = 0x0f57
+/// Between a general register (the second operand) and a floating-point one, 32 or 64 bits.
+const TO_FLOAT: u32 = 0x6600_0f6e
+const FROM_FLOAT: u32 = 0x6600_0f7e
+
+// Conditions.
+const C_O: u32 = 0
+const C_NO: u32 = 1
+const C_B: u32 = 2
+const C_AE: u32 = 3
+const C_E: u32 = 4
+const C_NE: u32 = 5
+const C_BE: u32 = 6
+const C_A: u32 = 7
+const C_S: u32 = 8
+const C_NS: u32 = 9
+const C_P: u32 = 10
+const C_NP: u32 = 11
+const C_L: u32 = 12
+const C_GE: u32 = 13
+
+@inline(always)
+fn w64(yes: bool) -> u32 { if yes { W } else { 0 } }
+@inline(always)
+fn f64_op(op: u32, yes: bool) -> u32 { if yes { op - 0x100_0000 } else { op } }
+
+@inline(always)
+fn X64.here(g: X64) -> u64 { g.base + g.code.len() }
+@inline(always)
+fn X64.byte(mut g: X64, b: u32) { g.code.push((b & 0xff).to_u8()) }
+fn X64.put32(mut g: X64, v: u32) { for k in 0..4u32 { g.byte(v >> (k * 8)) } }
+fn X64.put64(mut g: X64, v: u64) {
+    g.put32(lo(v))
+    g.put32(lo(v >> 32))
+}
+fn X64.set32(mut g: X64, at: u64, v: u32) { for k in 0..4u64 { g.code[at - g.base + k] = byte_of(v.to_u64() >> (k * 8)) } }
+
+fn X64.head(mut g: X64, op: u32, reg: u32, index: u32, base: u32, rex: u32) {
+    if op >> 24 != 0 { g.byte(op >> 24) }
+    let r = rex | (reg >> 3) << 2 | (index >> 3) << 1 | base >> 3
+    if r != 0 { g.byte(r | 0x40) }
+    if op >> 16 & 0xff != 0 { g.byte(op >> 16) }
+    if op >> 8 & 0xff != 0 { g.byte(op >> 8) }
+    g.byte(op)
+}
+/// Two registers.
+fn X64.rr(mut g: X64, op: u32, reg: u32, other: u32, rex: u32) {
+    g.head(op, reg, 0, other, rex)
+    g.byte(0xc0 | (reg & 7) << 3 | other & 7)
+}
+/// A register and the memory at base + disp.
+fn X64.rm(mut g: X64, op: u32, reg: u32, base: u32, disp: i64, rex: u32) {
+    g.head(op, reg, 0, base, rex)
+    let mode = mode_of(base, disp)
+    g.byte(mode | (reg & 7) << 3 | base & 7)
+    if base & 7 == 4 { g.byte(0x24) }
+    g.distance(mode, disp)
+}
+/// The same with base + index, which can't be RSP.
+fn X64.rx(mut g: X64, op: u32, reg: u32, base: u32, index: u32, disp: i64, rex: u32) {
+    g.head(op, reg, index, base, rex)
+    let mode = mode_of(base, disp)
+    g.byte(mode | (reg & 7) << 3 | 4)
+    g.byte((index & 7) << 3 | base & 7)
+    g.distance(mode, disp)
+}
+/// RBP and R13 always have a distance: without one they mean something else.
+priv fn mode_of(base: u32, disp: i64) -> u32 { if disp == 0 && base & 7 != 5 { 0 } else if disp >= -128 && disp < 128 { 0x40 } else { 0x80 } }
+priv fn X64.distance(mut g: X64, mode: u32, disp: i64) { if mode == 0x40 { g.byte(lo(ul(disp))) } else if mode == 0x80 { g.put32(lo(ul(disp))) } }
+
+/// d = s. With 32 bits the upper half gets 0, also if they are the same.
+fn X64.mov(mut g: X64, d: u32, s: u32, rex: u32) { if d != s || rex == 0 { g.rr(MOV, d, s, rex) } }
+fn X64.move_float(mut g: X64, d: u32, s: u32) { if d != s { g.rr(FLOAT_MOVE, d, s, 0) } }
+/// Leaves the flags alone.
+fn X64.constant(mut g: X64, d: u32, v: u64) {
+    if v >> 32 != 0 && v >> 31 == 0x1_ffff_ffff {
+        g.rr(0xc7, 0, d, W)
+        return g.put32(lo(v))
+    }
+    g.head(0xb8 | d & 7, 0, 0, d, if v >> 32 != 0 { W } else { 0 })
+    if v >> 32 != 0 { g.put64(v) } else { g.put32(lo(v)) }
+}
+/// r = r op v, for the first eight operations.
+fn X64.number(mut g: X64, op: u32, r: u32, v: i64, rex: u32) {
+    let short = v >= -128 && v < 128
+    g.rr(if short { 0x83 } else { BY_NUMBER }, op, r, rex)
+    if short { g.byte(lo(ul(v))) } else { g.put32(lo(ul(v))) }
+}
+fn X64.shift(mut g: X64, op: u32, r: u32, by: u32, rex: u32) {
+    g.rr(SHIFT_BY, op, r, rex)
+    g.byte(by)
+}
+/// An operation with three registers, d = x op y, in the form that BMI2 brought. `pp`: 1 to 3 for 66, F3 and F2.
+fn X64.three(mut g: X64, pp: u32, d: u32, x: u32, y: u32, wide: bool) {
+    g.byte(0xc4)
+    g.byte((~(d >> 3) & 1) << 7 | 0x40 | (~(x >> 3) & 1) << 5 | 2)
+    g.byte((if wide { 0x80 } else { 0 }) | (~y & 15) << 3 | pp)
+    g.byte(0xf7)
+    g.byte(0xc0 | (d & 7) << 3 | x & 7)
+}
+
+// Jumps give the place of their distance, for `aim`.
+fn X64.jump_if(mut g: X64, cond: u32) -> u64 {
+    g.byte(0x0f)
+    g.byte(0x80 | cond)
+    g.put32(0)
+    g.here() - 4
+}
+fn X64.jump_far(mut g: X64) -> u64 {
+    g.byte(0xe9)
+    g.put32(0)
+    g.here() - 4
+}
+fn X64.jump_to(mut g: X64, to: u64) {
+    let at = g.jump_far()
+    g.aim(at, to)
+}
+fn X64.call_far(mut g: X64) -> u64 {
+    g.byte(0xe8)
+    g.put32(0)
+    g.here() - 4
+}
+@overflow(wrap)
+fn gap(from: u64, to: u64) -> u32 { lo(to - from) }
+fn X64.aim(mut g: X64, at: u64, to: u64) { g.set32(at, gap(at + 4, to)) }
+/// A jump over less than 128 bytes, up to `past`.
+fn X64.skip_if(mut g: X64, cond: u32) -> u64 {
+    g.byte(0x70 | cond)
+    g.byte(0)
+    g.here()
+}
+fn X64.skip(mut g: X64) -> u64 {
+    g.byte(0xeb)
+    g.byte(0)
+    g.here()
+}
+fn X64.past(mut g: X64, from: u64) {
+    let by = g.here() - from
+    assert by < 128
+    g.code[from - g.base - 1] = byte_of(by)
+}
+/// d = the address of the code at `to`.
+fn X64.address(mut g: X64, d: u32, to: u64) {
+    g.head(LEA, d, 0, 0, W)
+    g.byte((d & 7) << 3 | 5)
+    g.put32(0)
+    let at = g.here() - 4
+    g.aim(at, to)
+}

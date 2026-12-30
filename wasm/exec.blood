@@ -18,8 +18,10 @@ const WHY_GROW: u8 = 5
 const WHY_SLOW: u8 = 6
 /// Machine code leaves the instruction at pc to the interpreter. See arm64.blood.
 pub const WHY_STEP: u8 = 7
+/// Machine code leaves the function at pc to the interpreter until it calls another or ends. See leave.blood.
+pub const WHY_FUNCTION: u8 = 8
 /// Only of machine code: it has to be entered at the pc.
-pub const WHY_AGAIN: u8 = 8
+pub const WHY_AGAIN: u8 = 9
 /// Traps: what the message is, see `trap_text`.
 pub const TRAP_UNREACHABLE: u8 = 20
 pub const TRAP_MEMORY: u8 = 21
@@ -60,6 +62,8 @@ struct Place {
 }
 
 const FUEL: u64 = 200_000
+/// No frame.
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
 
 /// The bits of a link that are the pc to return to. In the upper 16 it has how far the caller's frame is below that of the
 /// function. In a module that is small enough for machine code the pc has 24 bits, and those above are where the machine
@@ -120,10 +124,12 @@ priv fn fill(mut mem: [u8], at: u64, x: u8, n: u64) {
     }
 }
 
-/// Runs from `p`, only one instruction if `single`. `regs` is the stack, `globals` and `tables` are the store's.
+/// Runs from `p`. If `single`, it stops with WHY_STEP after an instruction, unless the frame is `home` still and it was no
+/// tail call. A function that gets called hasn't done its enter then, so that machine code can start with it. `regs` is the
+/// stack, `globals` and `tables` are the store's.
 @overflow(wrap)
 @inline(always)
-fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
+fn exec(single: bool, home: u64, m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
     let code = m.code.view_of()
     let pc = p.pc
     let fp = p.fp
@@ -135,9 +141,10 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
     let slots = regs.len
     let mask = pc_mask(m)
     let ran = false
+    let stay = home
     loop {
         if single {
-            if ran {
+            if ran && fp != stay {
                 why = WHY_STEP
                 break
             }
@@ -210,6 +217,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                 link = pc | (a - fp) << 48
                 fp = a
                 pc = w >> 32
+                if single { continue }
                 let e = code[pc]
                 if fp + (e >> 48) > slots || fuel == 0 {
                     why = if fuel == 0 { WHY_TICK } else { WHY_STACK }
@@ -258,6 +266,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                     break
                 }
                 if tail {
+                    stay = NOWHERE
                     let n = (next >> 32) & 0xffff
                     link = regs[fp + (next >> 48)]
                     for k in 0..n { regs[fp + k] = regs[a + k] }
@@ -268,6 +277,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                 pc = m.entries[f].to_u64()
             }
             14 => {
+                stay = NOWHERE
                 let n = (w >> 32) & 0xffff
                 link = regs[fp + c]
                 for k in 0..n { regs[fp + k] = regs[a + k] }

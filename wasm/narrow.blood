@@ -1,0 +1,112 @@
+namespace wasm
+
+// Which slots of a function never have anything in their upper halves, for x64.blood: those that only get values of 32
+// bits. An address in such a slot needs no copy with its upper half cleared. The compiler loads these slots with 0 in the
+// upper half whatever the frame has, so that a mistake here, or a caller's, gives a wrong number and no wrong address.
+
+/// How often the moves are gone through.
+priv const PASSES: u32 = 8
+priv const OP_IMM64_AND: u8 = 210
+priv const OP_IMM64_SHR: u8 = 215
+
+struct Narrow {
+    wide: Vec<bool> = []
+    /// Moves from a slot to another: the target in the upper half.
+    moves: Vec<u64> = []
+    /// For each of the instance's words for globals.
+    globals: Vec<bool> = []
+}
+
+fn is_wide(typ: u8) -> bool { typ != I32 && typ != F32 }
+fn Narrow.at(n: Narrow, slot: u32) -> bool { slot.to_u64() < n.wide.len() && !n.wide[slot] }
+
+/// Which globals have values of 32 bits. Done once for a module.
+fn Narrow.prepare(mut n: Narrow, m: Module) {
+    for i in 0..m.globals.len() {
+        // An imported one that can change is only a place here, but the instructions for those are others.
+        let p = m.places[i].to_u64()
+        while n.globals.len() <= p { n.globals.push(false) }
+        n.globals[p] = !is_wide(m.globals[i].typ)
+    }
+}
+priv fn Narrow.widen(mut n: Narrow, slot: u32) { if slot.to_u64() < n.wide.len() { n.wide[slot] = true } }
+priv fn Narrow.follow(mut n: Narrow, to: u32, from: u32) { if to != from { n.moves.push(to.to_u64() << 32 | from.to_u64()) } }
+priv fn Narrow.values(mut n: Narrow, types: [u8], from: u32) {
+    let slot = from
+    for t in types {
+        if is_wide(t) { n.widen(slot) }
+        if t == V128 { n.widen(slot + 1) }
+        slot += width(t)
+    }
+}
+
+/// Looks at the function from `start` to `end`, of type t.
+fn Narrow.find(mut n: Narrow, m: Module, t: Sig, start: u64, end: u64) {
+    n.wide.clear()
+    n.moves.clear()
+    for _ in 0..m.code[start] >> 48 { n.wide.push(false) }
+    n.values(t.params, 0)
+    let pc = start
+    while pc < end {
+        let w = m.code[pc]
+        let op = byte_of(w)
+        let a = lo(w >> 16) & 0xffff
+        let b = lo(w >> 32) & 0xffff
+        let c = lo(w >> 48)
+        match op {
+            OP_ENTER => n.widen(a)
+            OP_MOVE => n.follow(a, b)
+            OP_MOVE2 => {
+                n.follow(a, b)
+                n.follow(a + 1, b + 1)
+            }
+            OP_SELECT => {
+                n.follow(a, c)
+                n.follow(a, lo(m.code[pc + 1]))
+            }
+            0x71 | 0x72 | 0x73 => {
+                n.follow(a, b)
+                n.follow(a, c)
+            }
+            OP_GLOBAL_GET => if w >> 32 >= n.globals.len() || !n.globals[w >> 32] { n.widen(a) }
+            OP_FAR => if wide_load(byte_of(c.to_u64())) { n.widen(a) }
+            OP_TRUNC_SAT => if c >= 4 { n.widen(a) }
+            OP_CALL => n.values(m.types[m.funcs[function_at(m, w >> 32)]].results, a)
+            OP_CALL_IMPORT => n.values(m.types[m.funcs[w >> 32]].results, a)
+            OP_CALL_INDIRECT | OP_TAIL_INDIRECT => n.values(m.types[lo(m.code[pc + 1])].results, a)
+            OP_IMM64_AND => if sl(number(w)) < 0 { n.widen(a) }
+            OP_IMM64_SHR => if c & 63 < 32 { n.widen(a) }
+            // Nothing is written, or 32 bits, or a comparison's 0 or 1.
+            OP_EXIT | OP_CONST32 | OP_JUMP | OP_BR_IF | OP_BR_UNLESS | OP_BR_TABLE | OP_TAIL_CALL | OP_RET0 | OP_RET1 | OP_RETN | OP_UNREACHABLE => {}
+            OP_GLOBAL_SET | OP_GLOBAL_SET_REF | OP_GLOBAL_SET2 | OP_GLOBAL_SET2_REF | OP_TABLE_SET => {}
+            OP_MEMORY_SIZE | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL | OP_ADD32_WIDE | OP_ROTL32_N => {}
+            0x28 | 0x2c | 0x2d | 0x2e | 0x2f | OP_LOAD32_AT | OP_LOAD8_AT | OP_LOAD32_SUM | OP_LOAD8_SUM => {}
+            0x36 | 0x37 | 0x3a | 0x3b | OP_STORE32_AT | OP_STORE64_AT | OP_STORE8_AT | OP_STORE32_SUM | OP_STORE64_SUM | OP_STORE8_SUM | OP_STORE32_N | OP_STORE64_N | OP_STORE8_N => {}
+            x if (x >= 0x45 && x <= 0x70) || (x >= 0x74 && x <= 0x78) || (x >= 0x8b && x <= 0x98) => {}
+            x if (x >= 0xa7 && x <= 0xab) || (x >= 0xb2 && x <= 0xb6) || x == 0xc0 || x == 0xc1 => {}
+            x if (x >= OP_IMM32 && x < OP_IMM64) || x >= OP_BR32 => {}
+            OP_SIMD | OP_CONST128 | OP_SELECT2 | OP_GLOBAL_GET2 | OP_GLOBAL_GET2_REF => {
+                n.widen(a)
+                n.widen(a + 1)
+            }
+            _ => n.widen(a)
+        }
+        pc += length(w)
+    }
+    for _ in 0..PASSES {
+        let again = false
+        for p in n.moves {
+            if n.at(lo(p)) || !n.at(lo(p >> 32)) { continue }
+            n.widen(lo(p >> 32))
+            again = true
+        }
+        if !again { return }
+    }
+    for p in n.moves { n.widen(lo(p >> 32)) }
+}
+priv fn wide_load(op: u8) -> bool {
+    match plain(op).0 {
+        0x29 | 0x30 | 0x32 | 0x34 => true
+        _ => false
+    }
+}
