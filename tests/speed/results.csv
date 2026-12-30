@@ -1,0 +1,63 @@
+set,program,engine,ms,mb
+compilers,calls,blood-wasm,7.6,2.2
+compilers,calls,wasmtime,8.2,3.7
+compilers,calls,wazero,9.9,44.6
+compilers,calls,native C,7.0,1.1
+compilers,sieve,blood-wasm,8.5,3.3
+compilers,sieve,wasmtime,8.0,4.7
+compilers,sieve,wazero,17.0,44.3
+compilers,sieve,native C,8.4,2.1
+compilers,matrix,blood-wasm,5.8,2.5
+compilers,matrix,wasmtime,5.7,3.8
+compilers,matrix,wazero,10.6,44.6
+compilers,matrix,native C,7.3,1.3
+compilers,sha256,blood-wasm,3.8,2.3
+compilers,sha256,wasmtime,4.3,3.6
+compilers,sha256,wazero,5.0,44.5
+compilers,sha256,native C,4.2,1.1
+compilers,sqlite,blood-wasm,12.2,9.5
+compilers,sqlite,wasmtime,11.9,4.8
+compilers,sqlite,wazero,30.7,54.4
+compilers,sqlite,native C,7.9,2.5
+interpreters,calls,blood-wasm,76.3,1.4
+interpreters,calls,wasm3,91.5,18.7
+interpreters,calls,"wasmtime, Pulley",126.3,3.5
+interpreters,calls,wazero,587.2,60.0
+interpreters,sieve,blood-wasm,110.9,2.4
+interpreters,sieve,wasm3,47.7,18.7
+interpreters,sieve,"wasmtime, Pulley",183.4,4.6
+interpreters,sieve,wazero,636.5,46.4
+interpreters,matrix,blood-wasm,103.0,1.6
+interpreters,matrix,wasm3,74.4,18.7
+interpreters,matrix,"wasmtime, Pulley",402.3,3.8
+interpreters,matrix,wazero,757.1,40.6
+interpreters,sha256,blood-wasm,78.6,1.4
+interpreters,sha256,wasm3,51.3,18.7
+interpreters,sha256,"wasmtime, Pulley",95.0,3.5
+interpreters,sha256,wazero,496.0,36.9
+interpreters,sqlite,blood-wasm,392.5,5.0
+interpreters,sqlite,wasm3,359.1,24.4
+interpreters,sqlite,"wasmtime, Pulley",666.0,4.6
+interpreters,sqlite,wazero,1649.0,126.0
+loading,"the module of the four above, 23 KB","blood-wasm, interpreter",3.5,2.6
+loading,"the module of the four above, 23 KB","blood-wasm, compiler",4.8,3.4
+loading,"the module of the four above, 23 KB","wazero, interpreter",14.0,48.9
+loading,"the module of the four above, 23 KB","wazero, compiler",26.0,55.2
+loading,"the module of the four above, 23 KB",wasmtime,28.4,19.7
+loading,"the module of the four above, 23 KB",native,2.3,1.6
+loading,"SQLite, 1 MB","blood-wasm, interpreter",12.7,5.6
+loading,"SQLite, 1 MB","blood-wasm, compiler",80.3,10.1
+loading,"SQLite, 1 MB","wazero, interpreter",56.8,83.1
+loading,"SQLite, 1 MB","wazero, compiler",426.2,96.4
+loading,"SQLite, 1 MB",wasmtime,913.4,89.7
+loading,"SQLite, 1 MB",native,2.5,1.7
+loading,"gofmt, 4.8 MB","blood-wasm, interpreter",41.9,26.4
+loading,"gofmt, 4.8 MB","blood-wasm, compiler",146.8,34.7
+loading,"gofmt, 4.8 MB","wazero, interpreter",141.0,131.8
+loading,"gofmt, 4.8 MB","wazero, compiler",1185.7,89.9
+loading,"gofmt, 4.8 MB",wasmtime,2612.7,185.1
+loading,an empty module,"blood-wasm, interpreter",2.5,2.3
+loading,an empty module,"blood-wasm, compiler",2.5,2.4
+loading,an empty module,"wazero, interpreter",3.6,6.0
+loading,an empty module,"wazero, compiler",3.8,6.7
+loading,an empty module,wasmtime,6.8,10.8

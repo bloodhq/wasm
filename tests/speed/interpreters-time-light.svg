@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 248" width="760" height="248" role="img" aria-label="Interpreters: processor time compared with wasm3 (less is better)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+<rect width="760" height="248" fill="#ffffff"/>
+<text x="12" y="24" font-size="15" font-weight="600" fill="#1f2328">Interpreters: processor time compared with wasm3 (less is better)</text>
+<circle cx="19.0" cy="44" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="32" y="48.5" fill="#59636e">blood-wasm</text>
+<rect x="111.0" y="39" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<text x="129.0" y="48.5" fill="#59636e">wasmtime, Pulley</text>
+<path d="M249.6 37l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<text x="262.6" y="48.5" fill="#59636e">wazero</text>
+<path d="M320.2 37v14" stroke="#59636e" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="329.2" y="48.5" fill="#59636e">wasm3</text>
+<text x="193.3" y="79" text-anchor="middle" font-size="12" fill="#59636e">1x</text>
+<text x="295.0" y="79" text-anchor="middle" font-size="12" fill="#59636e">2x</text>
+<text x="429.4" y="79" text-anchor="middle" font-size="12" fill="#59636e">5x</text>
+<text x="531.1" y="79" text-anchor="middle" font-size="12" fill="#59636e">10x</text>
+<text x="748" y="79" text-anchor="end" font-size="12" fill="#59636e">blood-wasm</text>
+<path d="M193.3 88V238" stroke="#59636e" stroke-width="2" stroke-dasharray="5 4"/>
+<g><title>Recursive calls: blood-wasm 76.3 ms, wasm3 91.5 ms, wasmtime, Pulley 126.3 ms, wazero 587.2 ms</title>
+<path d="M12 88H748" stroke="#d8dee4"/>
+<text x="12" y="107.5" font-weight="600" fill="#1f2328">Recursive calls</text>
+<path d="M466.0 96l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="235.6" y="98" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="166.6" cy="103" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="107.5" text-anchor="end" fill="#1f2328">76.3 ms, 0.83x</text></g>
+<g><title>Prime sieve: blood-wasm 110.9 ms, wasm3 47.7 ms, wasmtime, Pulley 183.4 ms, wazero 636.5 ms</title>
+<path d="M12 118H748" stroke="#d8dee4"/>
+<text x="12" y="137.5" font-weight="600" fill="#1f2328">Prime sieve</text>
+<path d="M573.4 126l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="385.8" y="128" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="317.0" cy="133" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="137.5" text-anchor="end" fill="#1f2328">111 ms, 2.32x</text></g>
+<g><title>Matrix product: blood-wasm 103 ms, wasm3 74.4 ms, wasmtime, Pulley 402.3 ms, wazero 757.1 ms</title>
+<path d="M12 148H748" stroke="#d8dee4"/>
+<text x="12" y="167.5" font-weight="600" fill="#1f2328">Matrix product</text>
+<path d="M533.6 156l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="435.9" y="158" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="241.0" cy="163" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="167.5" text-anchor="end" fill="#1f2328">103 ms, 1.38x</text></g>
+<g><title>SHA-256: blood-wasm 78.6 ms, wasm3 51.3 ms, wasmtime, Pulley 95 ms, wazero 496 ms</title>
+<path d="M12 178H748" stroke="#d8dee4"/>
+<text x="12" y="197.5" font-weight="600" fill="#1f2328">SHA-256</text>
+<path d="M526.1 186l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="278.7" y="188" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="255.9" cy="193" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="197.5" text-anchor="end" fill="#1f2328">78.6 ms, 1.53x</text></g>
+<g><title>SQLite: blood-wasm 392.5 ms, wasm3 359.1 ms, wasmtime, Pulley 666 ms, wazero 1649 ms</title>
+<path d="M12 208H748" stroke="#d8dee4"/>
+<text x="12" y="227.5" font-weight="600" fill="#1f2328">SQLite</text>
+<path d="M416.9 216l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="278.9" y="218" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="206.3" cy="223" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="227.5" text-anchor="end" fill="#1f2328">392 ms, 1.09x</text></g>
+</svg>

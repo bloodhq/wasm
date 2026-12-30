@@ -3,9 +3,9 @@
 
 It needs zig and wat2wasm. An engine that isn't installed is left out; wazero is also looked for in build/. SQLITE names a folder with
 sqlite3.c, without which SQLite isn't measured. Times are processor time, the least of ROUNDS runs (5), as the machine may be busy.
-speed.py [part of a row's name]: only those rows.
+speed.py [part of a row's name]: only those rows. `speed.py start` measures loading alone and writes build/speed/loading.json too.
 """
-import os, resource, shutil, subprocess, sys
+import json, os, resource, shutil, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__)); top = os.path.dirname(os.path.dirname(here)); out = top + "/build/speed"
 os.makedirs(out, exist_ok=True)
 rounds = int(os.environ.get("ROUNDS", 5)); sqlite = os.environ.get("SQLITE")
@@ -55,6 +55,7 @@ def once(cmd):
 print("load averages:", *("%.0f" % x for x in os.getloadavg()))
 names = [*engines, "native"]
 print("| Program | " + " | ".join(names) + " |\n|---|" + "---|" * len(names))
+loading = []
 for name, args in jobs:
     all = {n: [] for n in names}
     for _ in range(rounds):
@@ -64,6 +65,8 @@ for name, args in jobs:
                 r = once([native[args[0]], *args[1:]])
             else: r = once([*engines[n], *args])
             if r: all[n].append(r)
+    if name.startswith("start: "): loading += [dict(program=name[7:], engine=n, ms=min(r[0] for r in rs), mb=min(r[1] for r in rs)) for n, rs in all.items() if rs]
     said = {r[2] for rs in all.values() for r in rs}
     cells = [f"{min(r[0] for r in rs):.0f} ms, {min(r[1] for r in rs):.0f} MB" if rs else "" for rs in all.values()]
     print(f"| {name} | " + " | ".join(cells) + " |" + ("" if len(said) == 1 else f"  <- they differ: {said}"), flush=True)
+if loading: json.dump(loading, open(out + "/loading.json", "w"), indent=1)

@@ -6,6 +6,33 @@ The runtime is an interpreter, with a compiler to machine code for arm64 Macs as
 expressions and [custom page sizes](https://github.com/WebAssembly/custom-page-sizes). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
+The charts compare it with other engines on five small programs that are already loaded, on an Apple M1 Max on 2026-12-29. With the
+compiler, blood-wasm takes 0.88 to 1.06 times as long as wasmtime. When running SQLite, blood-wasm uses 9.5 MB and wasmtime uses 4.8 MB; on
+the other four programs blood-wasm uses less. With the interpreter, it takes 0.83 to 2.32 times as long as wasm3 and uses 0.07 to 0.20 times
+the memory.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="tests/speed/compilers-time-dark.svg">
+  <img alt="Processor time of the compilers compared with wasmtime: blood-wasm takes from 0.88 times for SHA-256 to 1.06 times for the prime sieve, and wazero from 1.16 to 2.58 times" src="tests/speed/compilers-time-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="tests/speed/compilers-memory-dark.svg">
+  <img alt="Memory of the compilers compared with wasmtime: blood-wasm uses from 0.59 times for recursive calls to 1.98 times for SQLite, and wazero from 9.43 to 12.36 times" src="tests/speed/compilers-memory-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="tests/speed/interpreters-time-dark.svg">
+  <img alt="Processor time of the interpreters compared with wasm3: blood-wasm takes from 0.83 times for recursive calls to 2.32 times for the prime sieve, wasmtime with Pulley from 1.38 to 5.41 times and wazero from 4.59 to 13.34 times" src="tests/speed/interpreters-time-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="tests/speed/interpreters-memory-dark.svg">
+  <img alt="Memory of the interpreters compared with wasm3: blood-wasm uses from 0.07 times for recursive calls to 0.20 times for SQLite, wasmtime with Pulley from 0.19 to 0.25 times and wazero from 1.97 to 5.16 times" src="tests/speed/interpreters-memory-light.svg">
+</picture>
+
+[tests/speed](tests/speed/README.md) has the measurements, the time that loading takes, and how to run them again.
+
 ## Install
 
 There are two packages: `wasm` is the runtime, and `wasi` runs whole programs. Install the ones you use.
@@ -230,32 +257,6 @@ code, with the same results. `tests/fuzz.sh` always does both.
 shares a memory with a module and calls in both directions. It needs wat2wasm. With `tests/other.sh times` it also measures the calls.
 
 `tests/slow.sh` runs small modules that are made to take long, and checks that a time limit of 2 seconds stops them.
-
-## Speed and memory
-
-Processor time and the most memory of a whole run, the least of 4 runs, on an Apple M1 Max with macOS 27.2 on 2026-12-28.
-Other programs kept the machine busy: the load average was 57 to 107 on 10 cores. wazero is 1.12.0; wasmtime is 52.0.1 with its cache
-off. "Native" is the same C compiled by clang.
-
-| Program | blood-wasm, interpreter | blood-wasm, compiler | wazero, interpreter | wazero, compiler | wasmtime | native |
-|---|---|---|---|---|---|---|
-| Recursive calls | 313 ms, 3 MB | 73 ms, 3 MB | 2250 ms, 89 MB | 62 ms, 55 MB | 69 ms, 21 MB | 31 ms, 2 MB |
-| Prime sieve | 342 ms, 4 MB | 105 ms, 4 MB | 2046 ms, 49 MB | 80 ms, 55 MB | 59 ms, 22 MB | 29 ms, 3 MB |
-| Matrix product, doubles | 290 ms, 3 MB | 53 ms, 3 MB | 1993 ms, 49 MB | 54 ms, 55 MB | 50 ms, 21 MB | 24 ms, 2 MB |
-| SHA-256 | 321 ms, 3 MB | 34 ms, 3 MB | 2000 ms, 49 MB | 45 ms, 55 MB | 47 ms, 19 MB | 19 ms, 2 MB |
-| SQLite: 10,000 inserts and a join | 735 ms, 8 MB | 90 ms, 16 MB | 3198 ms, 100 MB | 497 ms, 96 MB | 842 ms, 92 MB | 19 ms, 4 MB |
-
-Each figure includes loading the module. This is what loading takes alone:
-
-| Module | blood-wasm, interpreter | blood-wasm, compiler | wazero, interpreter | wazero, compiler | wasmtime |
-|---|---|---|---|---|---|
-| Empty | 3 ms, 2 MB | 3 ms, 2 MB | 5 ms, 6 MB | 5 ms, 7 MB | 8 ms, 11 MB |
-| The first four programs, 23 KB | 3 ms, 3 MB | 4 ms, 3 MB | 14 ms, 49 MB | 25 ms, 55 MB | 34 ms, 21 MB |
-| SQLite, 1 MB | 13 ms, 6 MB | 25 ms, 13 MB | 60 ms, 81 MB | 456 ms, 96 MB | 860 ms, 90 MB |
-| gofmt, 4.8 MB | 44 ms, 30 MB | 68 ms, 52 MB | 149 ms, 132 MB | 1298 ms, 93 MB | 2515 ms, 182 MB |
-
-After loading, SQLite takes 65 ms with the compiler, 722 ms with the interpreter and about 41 ms with wazero's compiler.
-`tests/speed/speed.py` repeats the measurement. It needs zig and wat2wasm, and `SQLITE` set to a folder with `sqlite3.c`.
 
 ## License
 

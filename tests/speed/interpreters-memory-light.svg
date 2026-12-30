@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 248" width="760" height="248" role="img" aria-label="Interpreters: memory compared with wasm3 (less is better)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+<rect width="760" height="248" fill="#ffffff"/>
+<text x="12" y="24" font-size="15" font-weight="600" fill="#1f2328">Interpreters: memory compared with wasm3 (less is better)</text>
+<circle cx="19.0" cy="44" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="32" y="48.5" fill="#59636e">blood-wasm</text>
+<rect x="111.0" y="39" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<text x="129.0" y="48.5" fill="#59636e">wasmtime, Pulley</text>
+<path d="M249.6 37l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<text x="262.6" y="48.5" fill="#59636e">wazero</text>
+<path d="M320.2 37v14" stroke="#59636e" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="329.2" y="48.5" fill="#59636e">wasm3</text>
+<text x="189.7" y="79" text-anchor="middle" font-size="12" fill="#59636e">0.1x</text>
+<text x="258.1" y="79" text-anchor="middle" font-size="12" fill="#59636e">0.2x</text>
+<text x="348.5" y="79" text-anchor="middle" font-size="12" fill="#59636e">0.5x</text>
+<text x="416.9" y="79" text-anchor="middle" font-size="12" fill="#59636e">1x</text>
+<text x="485.3" y="79" text-anchor="middle" font-size="12" fill="#59636e">2x</text>
+<text x="575.6" y="79" text-anchor="middle" font-size="12" fill="#59636e">5x</text>
+<text x="748" y="79" text-anchor="end" font-size="12" fill="#59636e">blood-wasm</text>
+<path d="M416.9 88V238" stroke="#59636e" stroke-width="2" stroke-dasharray="5 4"/>
+<g><title>Recursive calls: blood-wasm 1.4 MB, wasm3 18.7 MB, wasmtime, Pulley 3.5 MB, wazero 60 MB</title>
+<path d="M12 88H748" stroke="#d8dee4"/>
+<text x="12" y="107.5" font-weight="600" fill="#1f2328">Recursive calls</text>
+<path d="M531.9 96l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="246.6" y="98" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="161.2" cy="103" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="107.5" text-anchor="end" fill="#1f2328">1.4 MB, 0.07x</text></g>
+<g><title>Prime sieve: blood-wasm 2.4 MB, wasm3 18.7 MB, wasmtime, Pulley 4.6 MB, wazero 46.4 MB</title>
+<path d="M12 118H748" stroke="#d8dee4"/>
+<text x="12" y="137.5" font-weight="600" fill="#1f2328">Prime sieve</text>
+<path d="M506.5 126l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="273.5" y="128" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="214.3" cy="133" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="137.5" text-anchor="end" fill="#1f2328">2.4 MB, 0.13x</text></g>
+<g><title>Matrix product: blood-wasm 1.6 MB, wasm3 18.7 MB, wasmtime, Pulley 3.8 MB, wazero 40.6 MB</title>
+<path d="M12 148H748" stroke="#d8dee4"/>
+<text x="12" y="167.5" font-weight="600" fill="#1f2328">Matrix product</text>
+<path d="M493.3 156l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="254.7" y="158" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="174.4" cy="163" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="167.5" text-anchor="end" fill="#1f2328">1.6 MB, 0.09x</text></g>
+<g><title>SHA-256: blood-wasm 1.4 MB, wasm3 18.7 MB, wasmtime, Pulley 3.5 MB, wazero 36.9 MB</title>
+<path d="M12 178H748" stroke="#d8dee4"/>
+<text x="12" y="197.5" font-weight="600" fill="#1f2328">SHA-256</text>
+<path d="M483.9 186l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="246.6" y="188" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="161.2" cy="193" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="197.5" text-anchor="end" fill="#1f2328">1.4 MB, 0.07x</text></g>
+<g><title>SQLite: blood-wasm 5 MB, wasm3 24.4 MB, wasmtime, Pulley 4.6 MB, wazero 126 MB</title>
+<path d="M12 208H748" stroke="#d8dee4"/>
+<text x="12" y="227.5" font-weight="600" fill="#1f2328">SQLite</text>
+<path d="M578.8 216l7 7l-7 7l-7 -7z" fill="#ffffff" stroke="#878787" stroke-width="2"/>
+<rect x="247.3" y="218" width="10" height="10" fill="#878787" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="260.5" cy="223" r="7" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="748" y="227.5" text-anchor="end" fill="#1f2328">5.0 MB, 0.20x</text></g>
+</svg>

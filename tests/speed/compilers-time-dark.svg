@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 248" width="760" height="248" role="img" aria-label="Compilers: processor time compared with wasmtime (less is better)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+<rect width="760" height="248" fill="#0d1117"/>
+<text x="12" y="24" font-size="15" font-weight="600" fill="#f0f6fc">Compilers: processor time compared with wasmtime (less is better)</text>
+<circle cx="19.0" cy="44" r="7" fill="#4a9af5" stroke="#0d1117" stroke-width="1.5"/>
+<text x="32" y="48.5" fill="#9198a1">blood-wasm</text>
+<rect x="111.0" y="39" width="10" height="10" fill="#878787" stroke="#0d1117" stroke-width="1.5"/>
+<text x="129.0" y="48.5" fill="#9198a1">wazero</text>
+<path d="M188.6 37l7 7l-7 7l-7 -7z" fill="#0d1117" stroke="#878787" stroke-width="2"/>
+<text x="201.6" y="48.5" fill="#9198a1">native C</text>
+<path d="M271.4 37v14" stroke="#9198a1" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="280.4" y="48.5" fill="#9198a1">wasmtime</text>
+<text x="295.3" y="79" text-anchor="middle" font-size="12" fill="#9198a1">1x</text>
+<text x="487.8" y="79" text-anchor="middle" font-size="12" fill="#9198a1">2x</text>
+<text x="748" y="79" text-anchor="end" font-size="12" fill="#9198a1">blood-wasm</text>
+<path d="M295.3 88V238" stroke="#9198a1" stroke-width="2" stroke-dasharray="5 4"/>
+<g><title>Recursive calls: blood-wasm 7.6 ms, wasmtime 8.2 ms, wazero 9.9 ms, native C 7 ms</title>
+<path d="M12 88H748" stroke="#30363d"/>
+<text x="12" y="107.5" font-weight="600" fill="#f0f6fc">Recursive calls</text>
+<path d="M251.3 96l7 7l-7 7l-7 -7z" fill="#0d1117" stroke="#878787" stroke-width="2"/>
+<rect x="342.6" y="98" width="10" height="10" fill="#878787" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="274.2" cy="103" r="7" fill="#4a9af5" stroke="#0d1117" stroke-width="1.5"/>
+<text x="748" y="107.5" text-anchor="end" fill="#f0f6fc">7.6 ms, 0.93x</text></g>
+<g><title>Prime sieve: blood-wasm 8.5 ms, wasmtime 8 ms, wazero 17 ms, native C 8.4 ms</title>
+<path d="M12 118H748" stroke="#30363d"/>
+<text x="12" y="137.5" font-weight="600" fill="#f0f6fc">Prime sieve</text>
+<path d="M308.8 126l7 7l-7 7l-7 -7z" fill="#0d1117" stroke="#878787" stroke-width="2"/>
+<rect x="499.6" y="128" width="10" height="10" fill="#878787" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="312.1" cy="133" r="7" fill="#4a9af5" stroke="#0d1117" stroke-width="1.5"/>
+<text x="748" y="137.5" text-anchor="end" fill="#f0f6fc">8.5 ms, 1.06x</text></g>
+<g><title>Matrix product: blood-wasm 5.8 ms, wasmtime 5.7 ms, wazero 10.6 ms, native C 7.3 ms</title>
+<path d="M12 148H748" stroke="#30363d"/>
+<text x="12" y="167.5" font-weight="600" fill="#f0f6fc">Matrix product</text>
+<path d="M364.0 156l7 7l-7 7l-7 -7z" fill="#0d1117" stroke="#878787" stroke-width="2"/>
+<rect x="462.6" y="158" width="10" height="10" fill="#878787" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="300.1" cy="163" r="7" fill="#4a9af5" stroke="#0d1117" stroke-width="1.5"/>
+<text x="748" y="167.5" text-anchor="end" fill="#f0f6fc">5.8 ms, 1.02x</text></g>
+<g><title>SHA-256: blood-wasm 3.8 ms, wasmtime 4.3 ms, wazero 5 ms, native C 4.2 ms</title>
+<path d="M12 178H748" stroke="#30363d"/>
+<text x="12" y="197.5" font-weight="600" fill="#f0f6fc">SHA-256</text>
+<path d="M288.7 186l7 7l-7 7l-7 -7z" fill="#0d1117" stroke="#878787" stroke-width="2"/>
+<rect x="332.2" y="188" width="10" height="10" fill="#878787" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="260.9" cy="193" r="7" fill="#4a9af5" stroke="#0d1117" stroke-width="1.5"/>
+<text x="748" y="197.5" text-anchor="end" fill="#f0f6fc">3.8 ms, 0.88x</text></g>
+<g><title>SQLite: blood-wasm 12.2 ms, wasmtime 11.9 ms, wazero 30.7 ms, native C 7.9 ms</title>
+<path d="M12 208H748" stroke="#30363d"/>
+<text x="12" y="227.5" font-weight="600" fill="#f0f6fc">SQLite</text>
+<path d="M181.5 216l7 7l-7 7l-7 -7z" fill="#0d1117" stroke="#878787" stroke-width="2"/>
+<rect x="553.5" y="218" width="10" height="10" fill="#878787" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="302.2" cy="223" r="7" fill="#4a9af5" stroke="#0d1117" stroke-width="1.5"/>
+<text x="748" y="227.5" text-anchor="end" fill="#f0f6fc">12.2 ms, 1.03x</text></g>
+</svg>
