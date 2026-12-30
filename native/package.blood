@@ -5,7 +5,7 @@ Package {
     caps: []
     deps: [Dep { name: "wasm", caps: [] }]
     ffi: Ffi {
-        symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "pthread_jit_write_protect_np", "sys_icache_invalidate", "blood_wasm_call"]
+        symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "blood_wasm_call", "blood_wasm_protect", "blood_wasm_flush"]
         common: Link { c_sources: ["call.c"], c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"] }
     }
 }

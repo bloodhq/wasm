@@ -7,14 +7,14 @@ pub shareable extern service Machine {
     priv fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
     priv fn unmap(addr: u64, len: u64) -> i32 = "munmap";
     priv fn copy(to: u64, @ptr words: [u32], bytes: u64) -> u64 = "memmove";
-    priv fn protect(on: i32) = "pthread_jit_write_protect_np";
+    priv fn protect(on: i32) = "blood_wasm_protect";
     priv fn guard(at: u64, len: u64, prot: i32) -> i32 = "mprotect";
     priv fn address(@ptr mut of: [u8], from: u64, bytes: u64) -> u64 = "memmove";
     priv fn read(@ptr mut to: [u32], from: u64, bytes: u64) -> u64 = "memmove";
     priv fn handler(signal: i32, new: u64, @ptr mut old: [u64]) -> i32 = "sigaction";
     priv fn handle(signal: i32, @ptr new: [u64], old: u64) -> i32 = "sigaction";
     priv fn symbol(of: i64, @ptr name: [u8]) -> u64 = "dlsym";
-    priv fn flush(at: u64, len: u64) = "sys_icache_invalidate";
+    priv fn flush(at: u64, len: u64) = "blood_wasm_flush";
     priv fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]) = "blood_wasm_call";
 }
 
