@@ -466,6 +466,29 @@ pub fn Store.begin(mut s: Store, r: u64) -> Option<Task> {
     t.place.fuel = s.between
     .Some(move t)
 }
+/// Begins another call with the task of one that is over and wasn't finished: that takes less time than `finish` and
+/// `begin`. False if the function's instance is closed.
+pub fn Store.restart(mut s: Store, mut t: Task, r: u64) -> bool {
+    let .Some((inst, f)) = s.resolve(r) else { return false }
+    let m = s.modules[s.instances[inst].module].m
+    let typ = m.funcs[f]
+    let need = std.num.max(widths(m.types[typ].params), widths(m.types[typ].results)).to_u64() + 2
+    while t.stack.len() < need {
+        t.stack.push(0)
+        s.stack_slots += 1
+    }
+    t.inst = inst
+    t.waiting.clear()
+    t.place = Place { fuel: s.between }
+    if f < m.imported_funcs {
+        t.host = 1
+        t.place.b = f.to_u64()
+    } else {
+        t.host = 0
+        t.place.pc = m.entries[f].to_u64()
+    }
+    true
+}
 /// The call is over, one way or another.
 pub fn Store.finish(mut s: Store, mut t: Task) {
     s.stack_slots -= t.stack.len()
@@ -522,6 +545,34 @@ pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u
             _ => return .Trap(why)
         }
     }
+}
+/// Runs a call that has just begun, but only its machine code and only once. True if that was all of it. If not, `run_with`
+/// goes on. It takes less time than `run_with` alone when most calls end this way.
+@inline(always)
+pub fn Store.run_quick(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> bool {
+    if t.host != 0 || !t.waiting.is_empty() { return false }
+    let d = s.instances[t.inst].memory
+    if d != NONE && !s.memories[d].here { return false }
+    let module = s.instances[t.inst].module
+    let mem: Vec<u8> = if d == NONE { [] } else { std.mem.take(mut s.memories[d].data) }
+    let open = if d == NONE { 0 } else if mem.cap() >= ROOM { s.memories[d].open } else { NO_ROOM }
+    let table = if s.instances[t.inst].tables.is_empty() { NONE } else { s.instances[t.inst].tables[0] }
+    let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
+    let p = t.place
+    let c: [u64; 15] = [p.pc, p.fp, p.link, p.fuel, 0, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0, 0]
+    let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
+    if table != NONE { s.tables[table].elems = move elements }
+    if d != NONE {
+        if open != NO_ROOM { s.memories[d].open = c[CTX_OPEN] }
+        s.memories[d].data = move mem
+    }
+    if !ran { return false }
+    t.place.pc = c[CTX_PC]
+    t.place.fp = c[CTX_FP]
+    t.place.link = c[CTX_LINK]
+    t.place.fuel = c[CTX_FUEL]
+    // If not, it stopped before an instruction that it doesn't have, and can begin there again.
+    byte_of(c[CTX_WHY]) == WHY_DONE
 }
 @inline(always)
 priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> u8 {

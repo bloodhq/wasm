@@ -33,20 +33,32 @@ const EDGES: str = "0061736d0100000001060160017e017e0302010005030100000705010166
 /// The additions are i32.add, which starts at 0 again after 4 GB.
 const SHARED: str = "0061736d0100000001060160017e017e030201000503010001070501016600000a46014401017f2000a72101200042208850047e200141186a290300200141106a2903007c200141086a29030020012903007c7c05200141186a290300200141106a2903007d0b0b0b16010041000b100102030405060708090a0b0c0d0e0f10"
 
+/// Calls "f" twice, the second time with the same task and with `run_quick`: that has to give the same.
 fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8> needs { Machine } {
     let .Some(.Function(f)) = s.exported(inst, "f") else { return .Err(0) }
     let .Some(t) = s.begin(f) else { return .Err(1) }
     t.stack[0] = x
-    let out: Result<u64, u8> = loop {
-        match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
-            .Done => break .Ok(t.stack[0])
-            .Trap(why) => break .Err(why)
-            .Tick => {}
-            _ => break .Err(2)
-        }
+    let first = go_on(mut s, codes, mut t)
+    assert s.restart(mut t, f)
+    t.stack[0] = x
+    let is_done = s.run_quick(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) })
+    let again: Result<u64, u8> = if is_done { .Ok(t.stack[0]) } else { go_on(mut s, codes, mut t) }
+    match first {
+        .Ok(v) => assert again is .Ok(w) && w == v
+        .Err(v) => assert again is .Err(w) && w == v
     }
     s.finish(mut t)
-    out
+    first
+}
+fn go_on(mut s: wasm.Store, codes: Codes, mut t: wasm.Task) -> Result<u64, u8> needs { Machine } {
+    loop {
+        match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+            .Done => return .Ok(t.stack[0])
+            .Trap(why) => return .Err(why)
+            .Tick => {}
+            _ => return .Err(2)
+        }
+    }
 }
 
 /// (memory 1 5) (func (export "f") (param i64) (result i64) grows the memory by the pages in the upper half, if any: 99 if
@@ -77,6 +89,20 @@ priv fn two_modules_of_a_store_with_traps(unchecked: bool) needs { Machine } fai
     assert answer(mut s, codes, insts[1], 0) is .Err(wasm.TRAP_DIVIDE)
     // A module without machine code is interpreted.
     assert answer(mut s, Codes {}, insts[1], 7) is .Ok(x) && x == 14
+    // One task for functions of both, after a trap and for a closed instance too
+    let .Some(.Function(sum)) = s.exported(insts[0], "f") else { assert false }
+    let .Some(.Function(divide)) = s.exported(insts[1], "f") else { assert false }
+    let .Some(t) = s.begin(sum) else { assert false }
+    let calls: [(u64, u64, u64); 5] = [(sum, 65537, 0), (divide, 5, 20), (sum, 3, 21), (divide, 0, 0), (divide, 4, 25)]
+    for (f, x, want) in calls {
+        assert s.restart(mut t, f)
+        t.stack[0] = x
+        let is_done = s.run_quick(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) })
+        assert is_done == (want != 0) && (!is_done || t.stack[0] == want)
+    }
+    s.close(insts[1])
+    assert !s.restart(mut t, divide) && s.restart(mut t, sum)
+    s.finish(mut t)
 }
 test "native: two modules of a store, with traps" {
     provide { Machine } { for unchecked in [false, true] { two_modules_of_a_store_with_traps(unchecked)? } }
