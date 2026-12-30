@@ -14,6 +14,7 @@ pub struct Options {
     pub time: Option<u64> = .None
     /// For `native.compile_unchecked`: the memory gets address space, see `wasm.Store`.
     pub reserve: bool = false
+    pub lead: u64 = 0
 }
 
 /// How a program ended.
@@ -51,7 +52,7 @@ pub fn load(file: [u8], until: u64) -> Option<wasm.Module> needs { std.sys.Clock
 }
 /// Runs a module of `load`. `native` is what `wasm.Store.run_with` takes: it may run the module as machine code.
 pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
-    let s = wasm.Store { reserve: o.reserve, table_room: ELEMENTS }
+    let s = wasm.Store { reserve: o.reserve, lead: o.lead, table_room: ELEMENTS }
     let m = s.add_module(move compiled)
     let calls: Vec<u32> = []
     for im in s.module(m).imports {
@@ -90,14 +91,15 @@ priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u6
                 for i in 0..wasi_args(calls[func]) { a[i] = t.stack[base + i] }
                 let d = s.instances[inst].memory
                 if s.memories.is_empty() { break .Trap { why: "the program has no memory", trace: [] } }
-                let r = sys.call(calls[func], mut s.memories[d].data, a)
+                let (from, to) = (s.memories[d].lead, s.memories[d].data.len())
+                let r = sys.call(calls[func], mut s.memories[d].data[from..to], a)
                 if sys.status is .Some(status) { break .Exit(status) }
                 if sys.late { break .Trap { why: "the time is up", trace: s.trace(t) } }
                 t.stack[base] = r.to_u64()
             }
             .Memory(_) => break .Trap { why: "the memory is in use", trace: [] }
             .Grow { memory, pages, to } => {
-                let size = s.memories[memory].data.len() + pages * wasm.PAGE
+                let size = s.memories[memory].size() + pages * wasm.PAGE
                 t.stack[to] = if size > most { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
             }
         }

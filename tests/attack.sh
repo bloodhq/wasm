@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Modules that try to get out of their memory, or to make machine code do something else than the interpreter: those of
 # tests/attack/cases and findings, and generated ones (tests/attack/gen). As tests/shapes.sh does, it compares what they do
-# interpreted, as machine code, as machine code that looks whether what the compiler took for granted holds, and in V8.
+# interpreted, as machine code, as machine code that looks whether what the compiler took for granted holds, the same without checks at loads and stores, and in V8.
 # findings/nan_minmax.wat is left out: WebAssembly leaves open which NaN those give. This needs wasm-tools, python3 and node.
 # Everything it makes is in build/attack.
 #
@@ -34,6 +34,7 @@ part() {
     awk "NR % 4 == $1" "$out/list" >"$out/list.$1"
     ${RUN:-} "$out/fuzz" run "$out/list.$1" >"$out/interpreted.$1" || echo "crashed" >>"$out/interpreted.$1"
     ${RUN:-} "$out/fuzz" --compile run "$out/list.$1" >"$out/compiled.$1" || echo "crashed" >>"$out/compiled.$1"
+    ${RUN:-} "$out/fuzz-checked" --unchecked --has 2147483679 --fuel 10 run "$out/list.$1" >"$out/unchecked.$1" || echo "crashed" >>"$out/unchecked.$1"
     ${RUN:-} "$out/fuzz-checked" --has 2147483679 --fuel 9 run "$out/list.$1" >"$out/checked.$1" || echo "crashed" >>"$out/checked.$1"
     # For an x86-64 processor without extensions.
     ${RUN:-} "$out/fuzz-checked" --has 2147483648 run "$out/list.$1" >"$out/plain.$1" || echo "crashed" >>"$out/plain.$1"
@@ -42,8 +43,8 @@ part() {
 for k in 0 1 2 3; do part $k & done
 wait
 # V8 has one name for two of the traps.
-for way in interpreted compiled checked plain v8; do cat "$out"/$way.[0-3] | sed 's/ conversion$/ overflow/' >"$out/$way"; done
-for way in compiled checked plain v8; do
+for way in interpreted compiled checked unchecked plain v8; do cat "$out"/$way.[0-3] | sed 's/ conversion$/ overflow/' >"$out/$way"; done
+for way in compiled checked unchecked plain v8; do
     if diff "$out/interpreted" "$out/$way" >"$out/$way.diff"; then echo "ok: $way"; else echo "FAILED: $way, see $out/$way.diff"; failed=1; fi
 done
 echo "$(wc -l <"$out/list") modules, $(grep -c '^  [0-9]' "$out/interpreted") calls; $(grep -c 'no machine code\|long' "$out/compiled" || true) not compiled or too long"

@@ -75,7 +75,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64], fuel: u32) 
             .Memory(_) => break .Some(.Err("away"))
             .Host { base, .. } => t.stack[base] = 0
             .Grow { memory, pages, to } => {
-                let had = s.memories[memory].data.len() / wasm.PAGE
+                let had = s.memories[memory].size() / wasm.PAGE
                 t.stack[to] = if had + pages > PAGES { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
             }
         }
@@ -116,11 +116,11 @@ fn explore(move m: wasm.Module, has: Option<u32>, reserve: bool, between: u64, f
         if im.ext.kind != wasm.FUNCTION { return true }
         given.push(.Host)
     }
-    let s = wasm.Store { reserve, between, table_room: ELEMENTS }
+    let s = wasm.Store { reserve, lead: if reserve { native.lead() } else { 0 }, between, table_room: ELEMENTS }
     let codes = native.Codes {}
     defer codes.drop()
     if has is .Some(x) {
-        let made: Option<native.Code> = if reserve { native.compile_unchecked(m) { => true } } else { native.compile_for(m, x) { => true } }
+        let made: Option<native.Code> = if reserve { native.compile_unchecked_for(m, x) { => true } } else { native.compile_for(m, x) { => true } }
         let .Some(code) = made else {
             out.push_str("  no machine code\n")
             return true
@@ -178,7 +178,7 @@ fn explore(move m: wasm.Module, has: Option<u32>, reserve: bool, between: u64, f
     }
     if s.instances[inst].memory < s.memories.len().to_u32() {
         let d = s.instances[inst].memory
-        out.push_str("  memory ${s.memories[d].data.len()} ${hash(s.memories[d].data)}\n")
+        out.push_str("  memory ${s.memories[d].size()} ${hash(s.memories[d].bytes())}\n")
     }
     s.close(inst)
     true

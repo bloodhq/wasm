@@ -7,6 +7,8 @@ pub shareable extern service Machine {
     fn processor() -> i32 = "wasm_native_processor";
     fn has() -> u32 = "wasm_native_has";
     fn guards() -> i32 = "wasm_native_guards";
+    fn lead() -> i64 = "wasm_native_lead";
+    fn catch_faults() -> i32 = "wasm_native_catch_faults";
     fn map(len: u64) -> u64 = "wasm_native_map";
     fn unmap(addr: u64, len: u64) = "wasm_native_unmap";
     fn copy(to: u64, @ptr from: [u32], bytes: u64) = "wasm_native_copy";
@@ -19,6 +21,7 @@ pub shareable extern service Machine {
     fn handle(signal: i32, @ptr new: [u64], old: u64) -> i32 = "sigaction";
     fn symbol(of: i64, @ptr name: [u8]) -> u64 = "dlsym";
     @indirect fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]);
+    fn run(at: u64, size: u64, list: u64, listed: u64, entry: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]) = "wasm_native_run";
 }
 
 priv const ARM64: i32 = 1
@@ -34,6 +37,8 @@ pub struct Code {
     listed: u64 = 0
     made: wasm.Machine = wasm.Machine {}
     unchecked: bool = false
+    /// The handler of host.c has to know what runs.
+    watched: bool = false
 }
 
 /// Whether there is a compiler for this processor.
@@ -43,14 +48,21 @@ pub fn supported() -> bool needs { Machine } { Machine.processor() == ARM64 || M
 pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } { make(m, Machine.has(), false, go_on) }
 /// The same for an x86-64 processor that has only `has` (`wasm.HAS_SSE41` and the like), for tests.
 pub fn compile_for(m: wasm.Module, has: u32, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } { make(m, has, false, go_on) }
-/// Whether `compile_unchecked` works on this system: only on Macs so far.
+/// Whether `compile_unchecked` works on this system: on Macs, and on Linux with glibc where a program may have that much
+/// address space.
 pub fn guards() -> bool needs { Machine } { Machine.guards() != 0 }
+/// For `wasm.Store.lead`: how far memory from the system is from the start of a page.
+pub fn lead() -> u64 needs { Machine } { std.num.max(Machine.lead(), 0).to_u64() }
 /// The same without checks at loads and stores, which is faster. What follows the memory is protected instead, and a handler
-/// of SIGBUS turns failures into traps. It passes on others to the handler there was. Only for a store with `reserve`: with
-/// a memory from elsewhere the module is interpreted.
+/// of SIGBUS, or SIGSEGV on Linux, turns failures into traps. It passes on others to the handler there was. Only for a store
+/// with `reserve` and `lead`: with a memory from elsewhere the module is interpreted.
 pub fn compile_unchecked(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+    compile_unchecked_for(m, Machine.has(), go_on)
+}
+/// As `compile_for`.
+pub fn compile_unchecked_for(m: wasm.Module, has: u32, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
     if !guards() || !handle_faults() { return .None }
-    make(m, 0, true, go_on)
+    make(m, has, true, go_on)
 }
 priv fn make(m: wasm.Module, has: u32, unchecked: bool, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
     if !supported() { return .None }
@@ -62,7 +74,7 @@ priv fn make(m: wasm.Module, has: u32, unchecked: bool, go_on: () -> bool from {
     let made = if Machine.processor() == ARM64 {
         wasm.generate_arm64(m, unchecked, go_on) { to, words => Machine.copy(at + to, words, words.len * 4) }
     } else {
-        wasm.generate_x64(m, has, go_on) { to, bytes => Machine.copy_bytes(at + to, bytes, bytes.len) }
+        wasm.generate_x64(m, has, unchecked, go_on) { to, bytes => Machine.copy_bytes(at + to, bytes, bytes.len) }
     }
     let .Some(x) = made else {
         Machine.unmap(at, room)
@@ -77,9 +89,9 @@ priv fn make(m: wasm.Module, has: u32, unchecked: bool, go_on: () -> bool from {
         if listed > 0 { Machine.unmap(at + most, listed) }
         return .None
     }
-    .Some(Code { at, size, listed, made: move x, unchecked })
+    .Some(Code { at, size, listed, made: move x, unchecked, watched: unchecked && Machine.catch_faults() == 1 })
 }
-priv const SIGBUS: i32 = 10
+priv const SIGBUS: i32 = 10 // on Macs
 /// The handler, from tests/fault.s: if the instruction is in the list of a module's code, it goes on where that says. Before
 /// SIGNAL it has the handler there was, and there the function `signal`, for when there was none.
 priv const FAULT: [u32; 54] = [
@@ -94,6 +106,8 @@ priv const FAULT: [u32; 54] = [
 priv const SIGNAL: u64 = 52
 /// Has the handler installed, once for the process. It stays.
 priv fn handle_faults() -> bool needs { Machine } {
+    let elsewhere = Machine.catch_faults()
+    if elsewhere >= 0 { return elsewhere == 1 }
     let old: [u64; 2] = [0, 0]
     if Machine.handler(SIGBUS, 0, mut old) != 0 { return false }
     if old[0] > 1 {
@@ -157,7 +171,11 @@ pub fn Codes.run(c: Codes, k: u32, mut context: [u64], mut stack: [u64], mut mem
             return true
         }
         context[wasm.CTX_ENTRY] = to
-        Machine.call(c.list[k].at + c.list[k].made.entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].made.funcs.view_of())
+        if c.list[k].watched {
+            Machine.run(c.list[k].at, c.list[k].made.size, c.list[k].at + wasm.MOST_CODE * 4, c.list[k].made.listed / 8, c.list[k].at + c.list[k].made.entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].made.funcs.view_of())
+        } else {
+            Machine.call(c.list[k].at + c.list[k].made.entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].made.funcs.view_of())
+        }
         if context[wasm.CTX_WHY] != wasm.WHY_AGAIN.to_u64() { return true }
     }
 }
@@ -166,7 +184,7 @@ priv fn protect(mut context: [u64], mut memory: [u8]) -> bool needs { Machine } 
     let open = context[wasm.CTX_OPEN]
     if open > wasm.ROOM { return false }
     let at = Machine.address(mut memory)
-    if at == 0 || at & 16383 != 0 { return false }
+    if at == 0 || at & 4095 != 0 { return false }
     let want = context[wasm.CTX_WHY]
     let len = if want != 0 { want } else { context[wasm.CTX_MEMORY] }
     let failed = if len < open { Machine.guard(at + len, open - len, 0) } else { Machine.guard(at + open, len - open, 3) }

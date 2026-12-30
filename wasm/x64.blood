@@ -70,12 +70,21 @@ priv const ENTERS: u8 = 2
 priv const LEAVE: u8 = 0
 priv const AT_START: u8 = 1
 priv const CLEAR: u8 = 2
+/// For a load or store without a check: from there, if a signal's handler finds it in the list.
+priv const FAULTS: u8 = 3
 
 struct X64 {
     /// The code since the last function was handed over. All places in the code count from before it: `base`.
     code: Vec<u8> = []
     base: u64 = 0
     has: u32 = 0
+    /// Loads and stores aren't checked. `unsure` has where those are that may fail, and where to go then, 4 bytes each, and
+    /// `listed` how many bytes of that there were for the functions before.
+    unchecked: bool = false
+    unsure: Vec<u8> = []
+    listed: u64 = 0
+    /// The last exit is for the next load or store.
+    may_fail: bool = false
     /// Where the code for each word of the function can be entered from outside, in bytes, or 0.
     at: Vec<u32> = []
     /// Places with the distance to somewhere in the function, or to another function's start (`pc` is its number).
@@ -671,8 +680,9 @@ priv fn X64.place_exits(mut g: X64) {
     for i in 0..g.exits.len() {
         let e = g.exits[i]
         // In an instruction the values that the frame doesn't have only get fewer.
-        if i > 0 && e.how == LEAVE && g.exits[i - 1].how == LEAVE && e.pc == g.exits[i - 1].pc && e.owes == g.exits[i - 1].owes {
-            g.aim(e.at, place)
+        let leaves = (e.how == LEAVE || e.how == FAULTS) && i > 0 && (g.exits[i - 1].how == LEAVE || g.exits[i - 1].how == FAULTS)
+        if leaves && e.pc == g.exits[i - 1].pc && e.owes == g.exits[i - 1].owes {
+            g.goes(e, place)
             continue
         }
         if e.zone != zone {
@@ -682,7 +692,7 @@ priv fn X64.place_exits(mut g: X64) {
             g.jump_to(g.leave)
         }
         place = g.here()
-        g.aim(e.at, place)
+        g.goes(e, place)
         if e.how == CLEAR {
             g.context(MOV, RSP, CTX_BOTTOM)
             g.jump_to(e.at + 4)
@@ -718,6 +728,11 @@ priv fn X64.place_exits(mut g: X64) {
     }
     g.edges.clear()
     g.ways.clear()
+}
+
+priv fn X64.goes(mut g: X64, e: Fix, to: u64) {
+    if e.how != FAULTS { return g.aim(e.at, to) }
+    for x in [e.at, to] { for i in 0..4 { g.unsure.push(byte_of(x >> (8 * i))) } }
 }
 
 /// Whether a branch to `to` costs fuel.
@@ -846,7 +861,7 @@ priv fn X64.arguments(mut g: X64, t: Sig, a: u32) {
 // ---- memory ----
 
 /// Checks that `more` bytes from the address r on, the offset and the size, are in the memory, unless an earlier check
-/// covers it. r's upper half is 0. Uses RAX, or RCX if r is RAX.
+/// covers it. r's upper half is 0. Uses RAX, or RCX if r is RAX. Unchecked code only notes that the access may fail.
 priv fn X64.check(mut g: X64, r: u32, more: u64) {
     let from = if r == RAX { g.copied } else { r }
     let t = if r == RAX { RCX } else { RAX }
@@ -858,10 +873,21 @@ priv fn X64.check(mut g: X64, r: u32, more: u64) {
         }
         return
     }
-    g.rm(LEA, t, r, sl(more), W)
-    g.context(CMP, t, CTX_MEMORY)
-    g.leave_if(C_A)
+    if g.unchecked {
+        g.exit(g.here())
+        g.exits[g.exits.len() - 1].how = FAULTS
+        g.may_fail = true
+    } else {
+        g.rm(LEA, t, r, sl(more), W)
+        g.context(CMP, t, CTX_MEMORY)
+        g.leave_if(C_A)
+    }
     if from < 16 { g.safe[from] = more }
+}
+/// The next instruction is the load or store.
+priv fn X64.fails_here(mut g: X64) {
+    if g.may_fail { g.exits[g.exits.len() - 1].at = g.here() }
+    g.may_fail = false
 }
 /// Checks the address in r with an offset. What the instruction has to use is the register and the distance that come back.
 priv fn X64.address_of(mut g: X64, r: u32, offset: u64, size: u64) -> (u32, i64) {
@@ -883,6 +909,7 @@ priv fn X64.address_of(mut g: X64, r: u32, offset: u64, size: u64) -> (u32, i64)
 priv fn X64.access(mut g: X64, op: u8, r: u32, offset: u64, a: u32, value: u32) {
     let (index, d) = g.address_of(r, offset, size_of(op))
     if op >= 0x36 {
+        g.fails_here()
         if value >= 32 { return g.rx(f64_op(FLOAT_STORE, op == 0x37), value - 32, MEMORY_AT, index, d, 0) }
         return match op {
             0x36 => g.rx(STORE, value, MEMORY_AT, index, d, 0)
@@ -893,10 +920,12 @@ priv fn X64.access(mut g: X64, op: u8, r: u32, offset: u64, a: u32, value: u32) 
     }
     if value == 1 {
         let to = g.dest_float(a)
+        g.fails_here()
         g.rx(f64_op(FLOAT_LOAD, op == 0x29), to, MEMORY_AT, index, d, 0)
         return g.set_float(a, to)
     }
     let to = if index == RAX { g.dest(a) } else { g.dest_over(a, index) }
+    g.fails_here()
     match op {
         0x28 => g.rx(MOV, to, MEMORY_AT, index, d, 0)
         0x29 => g.rx(MOV, to, MEMORY_AT, index, d, W)
@@ -1681,6 +1710,7 @@ priv fn X64.instruction(mut g: X64, m: Module, w: u64) {
         OP_STORE32_N | OP_STORE64_N | OP_STORE8_N => {
             let r = g.index(b)
             let (index, d) = g.address_of(r, c.to_u64(), if op == OP_STORE32_N { 4 } else if op == OP_STORE64_N { 8 } else { 1 })
+            g.fails_here()
             g.rx(if op == OP_STORE8_N { 0xc6 } else { 0xc7 }, 0, MEMORY_AT, index, d, w64(op == OP_STORE64_N))
             let v = lo(number(w << 32))
             if op == OP_STORE8_N { g.byte(v) } else { g.put32(v) }
@@ -2099,6 +2129,7 @@ priv fn X64.undo(mut g: X64, code: u64, calls: u64) {
     g.code.truncate(code - g.base)
     g.calls.truncate(calls)
     g.fixes.clear()
+    g.unsure.clear()
     for i in 0..g.end - g.start { g.at[i] = 0 }
 }
 
@@ -2117,14 +2148,19 @@ priv fn X64.hand_over(mut g: X64, f: u64, out: (u64, [u8]) -> () from { out }) {
     out(g.base, g.code.view_of())
     g.base += g.code.len()
     g.code.clear()
+    if !g.unsure.is_empty() { out(MOST_CODE * 4 + g.listed, g.unsure.view_of()) }
+    g.listed += g.unsure.len()
+    g.unsure.clear()
 }
 
 /// Makes machine code for the module, for a processor that has `has`, as long as `go_on` says so. `out` gets it in pieces:
 /// where one goes, and its bytes. Later pieces may replace bytes of those before. None if it was stopped, or if the module
 /// is too large.
-pub fn generate_x64(m: Module, has: u32, go_on: () -> bool from { go_on }, out: (u64, [u8]) -> () from { out }) -> Option<Machine> {
+/// `unchecked` loads and stores aren't checked: what follows the memory has to be protected, and a signal's handler has to
+/// go on where the list says that comes MOST_CODE * 4 bytes after the code. See `Machine.listed`.
+pub fn generate_x64(m: Module, has: u32, unchecked: bool, go_on: () -> bool from { go_on }, out: (u64, [u8]) -> () from { out }) -> Option<Machine> {
     if m.code.len() > MOST_CODE { return .None }
-    let g = X64 { has }
+    let g = X64 { has, unchecked }
     g.plan.whole = false
     g.plan.pin_ints = [RBX, 12, 11, 10, 9, 8]
     g.plan.pin_floats = [13, 12, 11, 10, 9, 8, 7, 6]
@@ -2144,7 +2180,7 @@ pub fn generate_x64(m: Module, has: u32, go_on: () -> bool from { go_on }, out: 
             if !go_on() { return .None }
         }
         g.f = f.to_u32()
-        if !g.function(m, start, end) || g.here() > MOST_CODE * 4 { return .None }
+        if !g.function(m, start, end) || g.here() > MOST_CODE * 4 || g.listed + g.unsure.len() > MOST_CODE * 4 { return .None }
         places.add(start, g.at.view_of())
         g.hand_over(f, out)
     }
@@ -2156,5 +2192,5 @@ pub fn generate_x64(m: Module, has: u32, go_on: () -> bool from { go_on }, out: 
     let funcs: Vec<u64> = []
     for f in 0..m.funcs.len() { funcs.push(if g.natives[f] == 0 { NO_CODE } else { m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() << 32) }) }
     places.done()
-    .Some(Machine { size: g.here(), places: move places, funcs: move funcs, entry })
+    .Some(Machine { size: g.here(), listed: g.listed, places: move places, funcs: move funcs, entry })
 }

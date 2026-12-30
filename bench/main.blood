@@ -23,7 +23,8 @@ fn drive(mut s: wasm.Store, mut sys: wasi.System, codes: native.Codes, calls: [u
                 let a: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
                 for i in 0..NAMES_ARGS { if base + i < t.stack.len() { a[i] = t.stack[base + i] } }
                 let d = s.instances[inst].memory
-                let r = sys.call(c, mut s.memories[d].data, a)
+                let (from, to) = (s.memories[d].lead, s.memories[d].data.len())
+                let r = sys.call(c, mut s.memories[d].data[from..to], a)
                 if sys.status is .Some(x) { sys.status = .None; break if x == 0 { "" } else { "exit $x" } }
                 t.stack[base] = r.to_u64()
             }
@@ -35,7 +36,7 @@ fn drive(mut s: wasm.Store, mut sys: wasi.System, codes: native.Codes, calls: [u
     why
 }
 
-/// bench FILE [RUNS] [--compile]
+/// bench FILE [RUNS] [--compile | --unchecked]
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } {
     provide { std.Unsafe } { provide { native.Machine } { bench() } }
 }
@@ -46,12 +47,16 @@ priv fn bench() -> u8 needs { native.Machine, std.sys.Fs, std.sys.Stdio, std.sys
     let file = std.sys.Fs.read(argv[0]) catch { std.sys.IoError { .. } => return 1 }
     let began = std.sys.Clock.now()
     let compiled = wasm.compile(file, 10_000_000) catch { wasm.Bad { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
-    let s = wasm.Store { table_room: 10_000_000 }
+    let unchecked = argv.len() > 2 && argv[2] == "--unchecked"
+    let s = wasm.Store { reserve: unchecked, lead: if unchecked { native.lead() } else { 0 }, table_room: 10_000_000 }
     let m = s.add_module(move compiled)
     let codes = native.Codes {}
     defer codes.drop()
     if argv.len() > 2 && argv[2] == "--compile" {
         if native.compile(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) } else { std.sys.Stdio.eprintln("not compiled") }
+    }
+    if unchecked {
+        if native.compile_unchecked(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) } else { std.sys.Stdio.eprintln("not compiled") }
     }
     let calls: Vec<u32> = []
     let given: Vec<wasm.Given> = []

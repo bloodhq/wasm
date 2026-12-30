@@ -92,6 +92,7 @@ priv fn start(mut job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std
     let codes = native.Codes {}
     defer codes.drop()
     job.o.reserve = native.guards()
+    if job.o.reserve { job.o.lead = native.lead() }
     let made = if job.o.reserve {
         native.compile_unchecked(m) { => until == std.u64.MAX || std.sys.Clock.now() < until }
     } else {

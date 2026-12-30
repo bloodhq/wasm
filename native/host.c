@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -53,6 +54,102 @@ uint32_t wasm_native_has(void) {
 #endif
 }
 
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+// As wasm.ROOM.
+#define ROOM 0x200010000ull
+
+// Not on Android: its allocators may keep a memory that was given back, and with it the protection.
+static _Atomic int64_t lead = -2;
+// How many bytes `calloc` leaves from one after which a page starts, for something as large as a memory's address space. -1 if
+// that isn't always the same, or if there isn't that much.
+int64_t wasm_native_lead(void) {
+    int64_t known = atomic_load(&lead);
+    if (known != -2) return known;
+    uint64_t mask = (uint64_t)sysconf(_SC_PAGESIZE) - 1;
+    char *p = calloc(1, ROOM);
+    known = p ? (int64_t)(-(uint64_t)p & mask) : -1;
+    free(p);
+    // Twice, as the allocator of musl, which moves what it gives by a few bytes each time, may have the same by chance.
+    for (int i = 0; i < 2 && known >= 0; i++) {
+        p = calloc(1, ROOM + known);
+        if (!p || (((uint64_t)p + known) & mask) != 0) known = -1;
+        free(p);
+    }
+    atomic_store(&lead, known);
+    return known;
+}
+int32_t wasm_native_guards(void) { return wasm_native_lead() >= 0; }
+
+// The machine code without checks that this thread is in, and its list: where each load and store is that may fail, and where
+// to go then.
+static _Thread_local struct {
+    uint64_t at, size, memory, listed;
+    const uint32_t (*list)[2];
+} running;
+static struct sigaction before;
+
+static void on_fault(int signal, siginfo_t *info, void *context) {
+#ifdef __x86_64__
+    greg_t *pc = &((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
+    const uint64_t unit = 1;
+#else
+    __typeof__(((ucontext_t *)0)->uc_mcontext.pc) *pc = &((ucontext_t *)context)->uc_mcontext.pc;
+    const uint64_t unit = 4;
+#endif
+    uint64_t from = (uint64_t)*pc - running.at;
+    if (info->si_code > 0 && from < running.size && (uint64_t)info->si_addr - running.memory < ROOM) {
+        uint64_t low = 0, high = running.listed;
+        while (low < high) {
+            uint64_t middle = (low + high) / 2;
+            if (running.list[middle][0] * unit < from) low = middle + 1; else high = middle;
+        }
+        if (low < running.listed && running.list[low][0] * unit == from) {
+            *pc = running.at + running.list[low][1] * unit;
+            return;
+        }
+    }
+    if (!(before.sa_flags & SA_RESETHAND)) {
+        if (before.sa_flags & SA_SIGINFO) { before.sa_sigaction(signal, info, context); return; }
+        if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) { before.sa_handler(signal); return; }
+    }
+    // The handler there was gets it when the instruction fails again. One that was sent doesn't come again by itself.
+    sigaction(signal, &before, 0);
+    if (info->si_code <= 0) raise(signal);
+}
+static int32_t caught;
+static void catch_once(void) {
+    struct sigaction new = {0};
+    new.sa_sigaction = on_fault;
+    new.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (sigaction(SIGSEGV, 0, &before) != 0) return;
+    new.sa_mask = before.sa_mask;
+    caught = sigaction(SIGSEGV, &new, 0) == 0;
+}
+// Has the handler installed, once for the process. 1 if it is there.
+int32_t wasm_native_catch_faults(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, catch_once);
+    return caught;
+}
+// Calls machine code without checks.
+void wasm_native_run(uint64_t at, uint64_t size, uint64_t list, uint64_t listed, uint64_t entry, void *context, void *stack, void *memory, void *globals, void *table, const void *funcs) {
+    running.at = at;
+    running.memory = (uint64_t)memory;
+    running.listed = listed;
+    running.list = (const uint32_t (*)[2])list;
+    running.size = size;
+    atomic_signal_fence(memory_order_seq_cst);
+    ((void (*)(void *, void *, void *, void *, void *, const void *))entry)(context, stack, memory, globals, table, funcs);
+    atomic_signal_fence(memory_order_seq_cst);
+    running.size = 0;
+}
+#else
 // Whether the handler of `native.FAULT` works here.
 int32_t wasm_native_guards(void) {
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -61,6 +158,10 @@ int32_t wasm_native_guards(void) {
     return 0;
 #endif
 }
+int64_t wasm_native_lead(void) { return 0; }
+int32_t wasm_native_catch_faults(void) { return -1; }
+void wasm_native_run(uint64_t at, uint64_t size, uint64_t list, uint64_t listed, uint64_t entry, void *context, void *stack, void *memory, void *globals, void *table, const void *funcs) {}
+#endif
 uint64_t wasm_native_address(void *of) { return (uint64_t)of; }
 void wasm_native_read(void *to, uint64_t from, uint64_t len) { memcpy(to, (const void *)from, len); }
 
