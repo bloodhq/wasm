@@ -5,7 +5,12 @@ namespace other
 struct Host {
     s: wasm.Store
     inst: u32 = 0
+    /// The shared memory, and its bytes while the host has them, as a JavaScript engine would for an ArrayBuffer.
+    d: u32 = 0
+    bytes: Vec<u8> = []
 }
+fn Host.take(mut h: Host) { if h.s.take_memory(h.d) is .Some(b) { h.bytes = move b } }
+fn Host.put(mut h: Host) { if !h.s.memories[h.d].here { assert h.s.put_memory(h.d, std.mem.take(mut h.bytes)) } }
 
 /// Calls an exported function, and answers the calls that it makes.
 fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u64, str> needs { native.Machine } {
@@ -16,8 +21,9 @@ fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u6
             .Done => break .Ok(t.stack[0])
             .Trap(why) => break .Err(wasm.trap_text(why).clone())
             .Tick => {}
-            .Memory(_) => break .Err("the memory is in use")
+            .Memory(_) => h.put()
             .Host { func, base, .. } => {
+                h.take()
                 if func == 0 {
                     t.stack[base] = t.stack[base].to_u32().wrapping_add(t.stack[base + 1].to_u32()).to_u64()
                 } else {
@@ -30,6 +36,7 @@ fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u6
         }
     }
     h.s.finish(mut t)
+    h.take()
     out
 }
 fn Host.named(mut h: Host, codes: native.Codes, name: str, args: [u64]) -> Result<u64, str> needs { native.Machine } {
@@ -57,21 +64,23 @@ priv fn try_mode(file: [u8], mode: Mode, name: str, times: bool) needs { native.
     let (inst, trap) = h.s.instantiate(m, given)
     assert trap == 0
     h.inst = inst
+    h.d = d
 
     assert h.named(codes, "sum", [40, 2]) is .Ok(42)
     assert h.named(codes, "ask_host", [1000]) is .Ok(1000)
     assert h.named(codes, "through", [21]) is .Ok(42)
+    assert h.bytes.len() == 65536
     // Both sides see what the other writes, also after the memory grew.
-    h.s.memories[d].data[5] = 9
+    h.bytes[5] = 9
     assert h.named(codes, "raise", [10]) is .Ok(_)
-    assert h.s.memories[d].data[5] == 10
+    assert h.bytes[5] == 10
     for pages in 2..20 {
         assert h.named(codes, "grow", []) is .Ok(n) && n == pages
         let len = pages * 65536
-        assert h.s.memories[d].data.len() == len && h.s.memories[d].data[len - 1] == 7
-        h.s.memories[d].data[len - 2] = 3
+        assert h.bytes.len() == len && h.bytes[len - 1] == 7
+        h.bytes[len - 2] = 3
         assert h.named(codes, "raise", [len]) is .Ok(_)
-        assert h.s.memories[d].data[len - 2] == 4 && h.s.memories[d].data[len - 1] == 8
+        assert h.bytes[len - 2] == 4 && h.bytes[len - 1] == 8
     }
     std.sys.Stdio.write_out("ok: $name\n")?
     if !times { return }

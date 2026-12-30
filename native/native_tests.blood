@@ -305,6 +305,20 @@ priv fn memories_that_grow(unchecked: bool, reserve: bool) needs { Machine } fai
     assert grown(mut s, codes, inst, 5 * page - 15, 5) is .Err(wasm.TRAP_MEMORY)
     assert grown(mut s, codes, inst, 0xffff_ffff, 5) is .Err(wasm.TRAP_MEMORY)
     assert s.grow_memory(d, 1) is .None
+    // Something else has the bytes for a while.
+    let .Some(bytes) = s.take_memory(d) else { assert false }
+    assert s.take_memory(d) is .None && s.grow_memory(d, 0) is .None
+    let .Some(f) = s.exported(inst, "f") else { assert false }
+    let .Function(r) = f else { assert false }
+    let .Some(t) = s.begin(r) else { assert false }
+    assert s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) is .Memory(x) && x == d
+    s.finish(mut t)
+    bytes[0] = 6
+    assert !s.put_memory(d, Vec.zeroed_u8(page))
+    assert s.put_memory(d, move bytes) && !s.put_memory(d, [])
+    assert s.memories[d].data[0] == 6
+    assert grown(mut s, codes, inst, 5 * page - 16, 5) is .Ok(_)
+    assert grown(mut s, codes, inst, 5 * page - 15, 5) is .Err(wasm.TRAP_MEMORY)
 }
 test "native: memories that grow" {
     provide { Machine } {

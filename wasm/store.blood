@@ -12,10 +12,12 @@ pub struct TableData {
 pub struct MemoryData {
     pub data: Vec<u8> = []
     pub limits: Limits = Limits {}
-    /// Its bytes are here. While they aren't, code that needs them stops with `Event.Memory`.
+    /// Its bytes are here. While they aren't, code that needs them stops with `Event.Memory`. See `Store.take_memory`.
     pub here: bool = true
     /// The instance that made it.
     pub owner: u32 = NONE
+    /// How many bytes were taken out.
+    away: u64 = 0
     /// How many bytes from its start can be used. Machine code without checks protects those from there to `ROOM`.
     open: u64 = ROOM
 }
@@ -358,8 +360,26 @@ pub fn Store.most_pages(s: Store, d: u32) -> u64 {
     let l = s.memories[d].limits
     if l.has_max { l.max } else { MAX_PAGES }
 }
+/// Takes a memory's bytes out of the store without copying them, so that something else can use them, or none if they are out
+/// already. Code that needs them stops with `Event.Memory` until `put_memory`. They may be changed, but not made longer or
+/// shorter.
+pub fn Store.take_memory(mut s: Store, d: u32) -> Option<Vec<u8>> {
+    if !s.memories[d].here { return .None }
+    s.memories[d].here = false
+    s.memories[d].away = s.memories[d].data.len()
+    .Some(std.mem.take(mut s.memories[d].data))
+}
+/// Puts back what `take_memory` gave: the same `Vec`, not a copy, as what follows it can be protected. False if it isn't out
+/// or has another length.
+pub fn Store.put_memory(mut s: Store, d: u32, move data: Vec<u8>) -> bool {
+    if s.memories[d].here || data.len() != s.memories[d].away { return false }
+    s.memories[d].data = move data
+    s.memories[d].here = true
+    true
+}
 /// Grows a memory that is here, unless that passes its maximum. Returns the pages it had.
 pub fn Store.grow_memory(mut s: Store, d: u32, pages: u64) -> Option<u64> {
+    if !s.memories[d].here { return .None }
     let had = s.memories[d].data.len() / PAGE
     if had + pages > s.most_pages(d) { return .None }
     let size = (had + pages) * PAGE

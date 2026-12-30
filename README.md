@@ -82,6 +82,10 @@ fn add(file: [u8], a: u32, b: u32) -> Result<u32, str> fails { wasm.Bad } {
 A module's imports are given to `instantiate`, and a call of one stops `run` with `Event.Host`: the caller does what the
 function does, writes its result to the task's stack, and calls `run` again. [wasi/run.blood](wasi/run.blood) is a whole example.
 
+`s.take_memory(d)` gives the caller a memory's bytes without copying them, for example so that a script can use them as an
+`ArrayBuffer`. `s.put_memory(d, move bytes)` puts them back. Code that needs them in between stops with `Event.Memory`, and
+`grow_memory` refuses. [tests/other/main.blood](tests/other/main.blood) takes them whenever the module isn't running.
+
 `wasm.compile_while` takes a function as its last argument and gives up when that returns false, for example when a time limit
 has passed. It is asked every few thousand instructions.
 
@@ -122,7 +126,7 @@ part of what is generated, so a mistake in the compiler could let a module reach
 `wasm.Store { reserve: true }`, so that each memory gets 8 GB of address space, of which it takes only what it uses. What
 follows the memory is protected there, and a handler of SIGBUS turns an access to it into a trap. The handler is installed for
 the whole process and passes on every other SIGBUS to the handler there was. In such a store only `grow_memory` may make a
-memory's `data` longer, and `data` may not be moved out of the store. With `BLOOD_RT_SCRUB=1` such a program stops with a
+memory's `data` longer, and only `take_memory` may move it out of the store. With `BLOOD_RT_SCRUB=1` such a program stops with a
 SIGBUS. `wasi.Options` has `reserve` too.
 
 `wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
