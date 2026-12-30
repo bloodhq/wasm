@@ -114,6 +114,14 @@ provides `native.Machine` inside `provide { std.Unsafe }`. An app that is signed
 `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are part of
 what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
+On Macs `native.compile_unchecked` leaves the checks out, which is faster, and the command uses it. `native.guards()` tells
+whether it works; elsewhere it gives none. The store has to be made with
+`wasm.Store { reserve: true }`, so that each memory gets 8 GB of address space, of which it takes only what it uses. What
+follows the memory is protected there, and a handler of SIGBUS turns an access to it into a trap. The handler is installed for
+the whole process and passes on every other SIGBUS to the handler there was. In such a store only `grow_memory` may make a
+memory's `data` longer, and `data` may not be moved out of the store. With `BLOOD_RT_SCRUB=1` such a program stops with a
+SIGBUS. `wasi.Options` has `reserve` too.
+
 `wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
 
 ### The package `wasi`

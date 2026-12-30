@@ -1,7 +1,8 @@
 namespace fuzz
 
-// With --compile first, the modules run as machine code. --has N instead is for an x86-64 processor with only these
-// extensions, the numbers of `wasm.HAS_SSE41` and the like added up; 2147483648 more is for `wasm.HAS_CHECKS`.
+// With --compile first, the modules run as machine code, with --unchecked as machine code without checks where that works.
+// --has N instead is for an x86-64 processor with only these extensions, the numbers of `wasm.HAS_SSE41` and the like added
+// up; 2147483648 more is for `wasm.HAS_CHECKS`.
 // With --fuel N after that, for `run`, they are interrupted after a few branches each time, how many depends on N, so that
 // machine code stops and goes on in many places.
 // fuzz run LIST: runs every exported function of the modules that the file LIST names, and prints what each call does,
@@ -53,6 +54,8 @@ fn letter(why: u8) -> str {
     }
 }
 
+/// A call may take this many branches and calls.
+const LONG: u64 = 4_000_000
 /// Calls a function: its results, or a trap's name. None if it takes too long.
 fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64], fuel: u32) -> Option<Result<Vec<u64>, str>> needs { native.Machine } {
     let .Some(t) = s.begin(f) else { return .Some(.Err("closed")) }
@@ -66,7 +69,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64], fuel: u32) 
             .Trap(why) => break .Some(.Err(letter(why)))
             .Tick => {
                 ticks += 1
-                if ticks == (if fuel == 0 { 20 } else { 1_000_000 }) { break .None }
+                if (if fuel == 0 { ticks * s.between >= LONG } else { ticks == 1_000_000 }) { break .None }
                 if fuel != 0 { t.place.fuel = 1 + (short.next() % 300).to_u64() }
             }
             .Memory(_) => break .Some(.Err("away"))
@@ -105,18 +108,20 @@ fn hash(b: [u8]) -> u32 {
 }
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
-fn explore(move m: wasm.Module, has: Option<u32>, fuel: u32, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
+/// With `reserve` as machine code without checks, and without `has` interpreted.
+fn explore(move m: wasm.Module, has: Option<u32>, reserve: bool, between: u64, fuel: u32, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
     if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
         if im.ext.kind != wasm.FUNCTION { return true }
         given.push(.Host)
     }
-    let s = wasm.Store { table_room: ELEMENTS }
+    let s = wasm.Store { reserve, between, table_room: ELEMENTS }
     let codes = native.Codes {}
     defer codes.drop()
     if has is .Some(x) {
-        let .Some(code) = native.compile_for(m, x) { => true } else {
+        let made: Option<native.Code> = if reserve { native.compile_unchecked(m) { => true } } else { native.compile_for(m, x) { => true } }
+        let .Some(code) = made else {
             out.push_str("  no machine code\n")
             return true
         }
@@ -211,7 +216,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
         let has: Option<u32> = .None
-        if args[0] == "--compile" {
+        let reserve = args[0] == "--unchecked" && native.guards()
+        if args[0] == "--compile" || args[0] == "--unchecked" {
             let _ = args.try_remove(0)
             has = .Some(native.Machine.has())
         }
@@ -239,14 +245,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 }
                 if (try wasm.compile(b, ELEMENTS)) is .Ok(m) {
                     valid += 1
-                    if !explore(move m, has, 0, mut out) { long += 1 }
+                    if !explore(move m, has, reserve, LONG / 20, 0, mut out) { long += 1 }
                     out.clear()
                 }
             }
             std.sys.Stdio.write_out("cases $from to $to: $valid still valid, $long of them stopped after a while\n")?
             return 0
         }
-        for f in files {
+        for i in 0..files.len() {
+            let f = files[i]
             match try wasm.compile(std.sys.Fs.read(f)?, ELEMENTS) {
                 .Err(e) => out.push_str(if args[0] == "check" { "$f bad ${e.msg}\n" } else { "$f\n  bad ${e.msg}\n" })
                 .Ok(m) => {
@@ -255,7 +262,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                         continue
                     }
                     out.push_str("$f\n")
-                    if !explore(move m, has, fuel, mut out) { out.push_str("  long\n") }
+                    // Every other module stops very often, so that the machine code is left and entered in many places.
+                    if !explore(move m, has, reserve, if has is .Some(_) && i % 2 == 1 { 17 } else { LONG / 20 }, fuel, mut out) { out.push_str("  long\n") }
                 }
             }
             std.sys.Stdio.write_out(out.view_of())?

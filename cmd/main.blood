@@ -84,14 +84,20 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
     job
 }
 
-priv fn start(job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
+priv fn start(mut job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
     let file = std.sys.Fs.read(job.file)?
     if !job.compile { return wasi.run(file, job.o)? }
     let until = job.o.until()
     let .Some(m) = wasi.load(file, until)? else { return wasi.late() }
     let codes = native.Codes {}
     defer codes.drop()
-    if native.compile(m, { => until == std.u64.MAX || std.sys.Clock.now() < until }) is .Some(code) { codes.set(0, move code) }
+    job.o.reserve = native.guards()
+    let made = if job.o.reserve {
+        native.compile_unchecked(m) { => until == std.u64.MAX || std.sys.Clock.now() < until }
+    } else {
+        native.compile(m) { => until == std.u64.MAX || std.sys.Clock.now() < until }
+    }
+    if made is .Some(code) { codes.set(0, move code) }
     wasi.run_module(move m, job.o, until) { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }?
 }
 
@@ -105,7 +111,7 @@ pub fn main() -> u8 {
         try {
             if args[0] != "run" { fail Usage { msg: "unknown command ${args[0]}" } }
             let job = parse(args[1..])?
-            let end = start(job)?
+            let end = start(mut job)?
             match end {
                 .Exit(status) => (status & 0xff).to_u8()
                 .Trap { why, trace } => {

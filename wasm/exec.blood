@@ -20,6 +20,8 @@ const WHY_SLOW: u8 = 6
 pub const WHY_STEP: u8 = 7
 /// Machine code leaves the function at pc to the interpreter until it calls another or ends. See leave.blood.
 pub const WHY_FUNCTION: u8 = 8
+/// Only of machine code: it has to be entered at the pc.
+pub const WHY_AGAIN: u8 = 9
 /// Traps: what the message is, see `trap_text`.
 pub const TRAP_UNREACHABLE: u8 = 20
 pub const TRAP_MEMORY: u8 = 21
@@ -50,7 +52,7 @@ pub fn trap_text(why: u8) -> str {
 struct Place {
     pc: u64 = 0
     fp: u64 = 0
-    /// What OP_ENTER saves: the caller's pc, and its frame in the upper half.
+    /// What OP_ENTER saves, see `pc_mask`.
     link: u64 = 0
     /// Branches and calls until the next look at the time.
     fuel: u64 = 0
@@ -62,6 +64,12 @@ struct Place {
 const FUEL: u64 = 200_000
 /// No frame.
 const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The bits of a link that are the pc to return to. In the upper 16 it has how far the caller's frame is below that of the
+/// function. In a module that is small enough for machine code the pc has 24 bits, and those above are where the machine
+/// code goes on, in words, or 0 if the interpreter made the call.
+@inline(always)
+fn pc_mask(m: Module) -> u64 { if m.code.len() > MOST_CODE { 0xffff_ffff_ffff } else { 0xff_ffff } }
 
 @inline(always)
 @overflow(wrap)
@@ -131,6 +139,7 @@ fn exec(single: bool, home: u64, m: Module, inst: Instance, mut tables: [TableDa
     let why = WHY_DONE
     let size = mem.len
     let slots = regs.len
+    let mask = pc_mask(m)
     let ran = false
     let stay = home
     loop {
@@ -205,7 +214,7 @@ fn exec(single: bool, home: u64, m: Module, inst: Instance, mut tables: [TableDa
                 fuel -= 1
             }
             11 => { // call, and the function's enter
-                link = pc | (a - fp) << 32
+                link = pc | (a - fp) << 48
                 fp = a
                 pc = w >> 32
                 if single { continue }
@@ -262,7 +271,7 @@ fn exec(single: bool, home: u64, m: Module, inst: Instance, mut tables: [TableDa
                     link = regs[fp + (next >> 48)]
                     for k in 0..n { regs[fp + k] = regs[a + k] }
                 } else {
-                    link = pc | (a - fp) << 32
+                    link = pc | (a - fp) << 48
                     fp = a
                 }
                 pc = m.entries[f].to_u64()
@@ -276,20 +285,20 @@ fn exec(single: bool, home: u64, m: Module, inst: Instance, mut tables: [TableDa
             }
             16 => {
                 let s = regs[b]
-                pc = s & 0xffff_ffff
-                fp -= s >> 32
+                pc = s & mask
+                fp -= s >> 48
             }
             17 => {
                 let s = regs[b]
                 regs[fp] = regs[a]
-                pc = s & 0xffff_ffff
-                fp -= s >> 32
+                pc = s & mask
+                fp -= s >> 48
             }
             18 => {
                 let s = regs[b]
                 for k in 0..c { regs[fp + k] = regs[a + k] }
-                pc = s & 0xffff_ffff
-                fp -= s >> 32
+                pc = s & mask
+                fp -= s >> 48
             }
             19 => {
                 regs[a] = if lo(regs[b]) != 0 { regs[fp + c] } else { regs[fp + code[pc]] }

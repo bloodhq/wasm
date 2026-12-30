@@ -6,7 +6,7 @@
 #   tests/spec.sh v2 simd     only set v2's files whose names contain "simd"; every failure is printed
 set -euo pipefail
 cd "$(dirname "$0")/.."
-blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+blood=${BLOOD:-$HOME/.plasma/bin/plasma}; [ -x "$blood" ] || blood=$(command -v "$blood" || echo blood)
 dir=${BLOOD_WASM_SPEC:-$PWD/build/spec}
 mkdir -p "$dir"
 
@@ -51,5 +51,5 @@ for j in ${jobs[@]+"${jobs[@]}"}; do wait "$j"; done
 
 mkdir -p build
 "$blood" build spec.main ${TARGET:+--target "$TARGET"} -o build/spec-runner
-# With COMPILE=1, as machine code.
-exec ${RUN:-} build/spec-runner ${COMPILE:+--compile} "$dir" "$@"
+# With COMPILE=1, as machine code, and with UNCHECKED=1 as machine code without checks.
+exec ${RUN:-} build/spec-runner ${UNCHECKED:+--unchecked} ${COMPILE:+--compile} "$dir" "$@"

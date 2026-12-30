@@ -30,13 +30,10 @@ priv const SPARE: u32 = 15
 priv const SPARE2: u32 = 14
 
 // What some words of the context are while the machine code runs.
-/// The processor's stack with nothing on it but the address of the code for returns, the places and the stack's start.
+/// The processor's stack with nothing on it but the address of the code for returns and the stack's start.
 priv const CTX_BOTTOM: u64 = CTX_WHY
 /// How low it may get.
 priv const CTX_LOWEST: u64 = CTX_FP
-/// The end of the stack, and the instance's globals: addresses.
-priv const CTX_END: u64 = CTX_SLOTS
-priv const CTX_OWN: u64 = CTX_PLACES
 /// How many bytes calls may put on the processor's stack.
 priv const CALLS: i64 = 16384
 
@@ -79,6 +76,7 @@ struct X64 {
     code: Vec<u8> = []
     base: u64 = 0
     has: u32 = 0
+    /// Where the code for each word of the function can be entered from outside, in bytes, or 0.
     at: Vec<u32> = []
     /// Places with the distance to somewhere in the function, or to another function's start (`pc` is its number).
     fixes: Vec<Fix> = []
@@ -704,7 +702,7 @@ priv fn X64.place_exits(mut g: X64) {
     g.exits.clear()
     g.owing.clear()
     for r in g.returns {
-        g.at[r.pc] = lo(g.here())
+        g.at[r.pc - g.start] = lo(g.here())
         if r.how == IN_INT { let _ = g.slot(MOV, RESULT, r.first, w64(r.owes != 0)) }
         if r.how == IN_FLOAT { g.slot(f64_op(FLOAT_LOAD, r.owes != 0), 0, r.first, 0) }
         g.jump_to(r.at)
@@ -760,10 +758,10 @@ priv fn X64.branch(mut g: X64, cond: u32, to: u64) {
     if g.aside(start) { g.edges.push(Fix { at, pc: to, how: JUMP, first, owes: lo(g.ways.len()) - first }) } else { g.fix(at, to, JUMP, 0) }
 }
 
-/// RCX = the place to return to: `pc`, and in the upper half how far the caller's frame is below that of the function.
-/// The frame goes up to slot a.
+/// RCX = the link, see `pc_mask`, without a place in the machine code: the processor's stack has that. The frame goes up to
+/// slot a.
 priv fn X64.link(mut g: X64, pc: u64, a: u32) {
-    g.constant(RCX, pc | a.to_u64() << 32)
+    g.constant(RCX, pc | a.to_u64() << 48)
     g.number(N_ADD, RBP, a.to_i64() * 8, W)
 }
 /// What a call returns to, right behind it: the caller's frame is `a` slots down.
@@ -1579,7 +1577,6 @@ priv fn X64.instruction(mut g: X64, m: Module, w: u64) {
             g.number(N_CMP, RAX, typ.to_i64(), 0)
             g.leave_if(C_NE)
             g.shift(S_SHR, RAX, 32, W)
-            g.leave_if(C_E)
             g.address(RCX, 0)
             g.rr(ADD, RAX, RCX, W)
             g.arguments(m.types[typ], a)
@@ -1748,9 +1745,11 @@ priv fn X64.enter(mut g: X64, m: Module, a: u32, b: u32, c: u32) {
     g.context(CMP, RAX, CTX_END)
     let full = g.jump_if(C_A)
     g.exits.push(Fix { at: full, pc: g.pc, how: AT_START, owes: which })
-    g.number(N_SUB, FUEL_LEFT, 1 + (b >> 5).to_i64(), W)
+    g.number(N_SUB, FUEL_LEFT, 1, W)
     let late = g.jump_if(C_L)
     g.exits.push(Fix { at: late, pc: g.pc, how: AT_START, owes: which })
+    // Not before the jump: with less than that between two ticks, the function would never start.
+    if b >= 32 { g.number(N_SUB, FUEL_LEFT, (b >> 5).to_i64(), W) }
     g.write(RCX, a)
     for i in 0..lo(ARGUMENTS) {
         if which >> i & 1 != 0 {
@@ -1821,8 +1820,9 @@ priv fn X64.copysign(mut g: X64, a: u32, b: u32, c: u32, wide: bool) {
 
 /// The common code: the way in, and out again. Returns where the way in starts.
 priv fn X64.frame(mut g: X64) -> u64 {
-    // At 0: what can't be entered. The context has the pc still.
-    let first = g.jump_far()
+    // No place is 0.
+    g.byte(0x0f)
+    g.byte(0x0b)
     g.leave_function = g.here()
     g.context(STORE, RCX, CTX_LINK)
     g.context(STORE, RAX, CTX_PC)
@@ -1834,22 +1834,20 @@ priv fn X64.frame(mut g: X64) -> u64 {
     g.context(STORE, RCX, CTX_LINK)
     g.leave = g.here()
     g.context(STORE, RAX, CTX_PC)
-    let step = g.here()
-    g.aim(first, step)
     g.constant(RAX, WHY_STEP.to_u64())
     g.out = g.here()
     let out = g.out
     g.aim(second, out)
     g.context(MOV, RSP, CTX_BOTTOM)
     g.context(STORE, RAX, CTX_WHY)
-    g.rm(SUB, RBP, RSP, 16, W)
+    g.rm(SUB, RBP, RSP, 8, W)
     g.shift(S_SHR, RBP, 3, W)
     g.context(STORE, RBP, CTX_FP)
     g.rr(XOR, RAX, RAX, 0)
     g.rr(TEST, FUEL_LEFT, FUEL_LEFT, W)
     g.rr(CMOV | C_S, FUEL_LEFT, RAX, W)
     g.context(STORE, FUEL_LEFT, CTX_FUEL)
-    g.number(N_ADD, RSP, 24, W)
+    g.number(N_ADD, RSP, 16, W)
     for r in [15u32, 14, 13, 12] { g.push_pop(0x58, r) }
     g.push_pop(0x58, RBP)
     g.push_pop(0x58, RBX)
@@ -1860,40 +1858,35 @@ priv fn X64.frame(mut g: X64) -> u64 {
     g.fill = g.here()
     for b in FILL_X64 { g.code.push(b) }
 
-    // Where a return goes that finds no call on the processor's stack. RAX is the place in the caller, and in the upper half
-    // how far its frame is below.
+    // Where a return goes that finds no call on the processor's stack. RAX is the link. `native` looks up the caller's place.
+    // The module's first call returns to 0, and is done.
     let lost = g.here()
-    g.address(RCX, lost)
-    g.push_pop(0x50, RCX)
-    g.mov(RCX, RAX, 0)
-    g.context(STORE, RCX, CTX_PC)
-    g.shift(S_SHR, RAX, 32, W)
-    g.shift(S_SHL, RAX, 3, W)
-    g.rr(SUB, RBP, RAX, W)
-    let resume = g.here()
-    g.rm(MOV, RDX, RSP, 8, W)
-    g.context(MOV, RAX, CTX_PC)
-    g.head(MOV, RAX, RAX, RDX, 0)
-    g.byte(0x04)
-    g.byte(0x80 | RAX << 3 | RDX)
-    g.address(RDX, 0)
-    g.rr(ADD, RAX, RDX, W)
-    g.byte(0xff)
-    g.byte(0xe0)
+    g.mov(RCX, RAX, W)
+    g.shift(S_SHR, RCX, 48, W)
+    g.shift(S_SHL, RCX, 3, W)
+    g.rr(SUB, RBP, RCX, W)
+    g.number(N_AND, RAX, 0xff_ffff, 0)
+    let done = g.skip_if(C_E)
+    g.context(STORE, RAX, CTX_PC)
+    g.constant(RAX, WHY_AGAIN.to_u64())
+    g.jump_to(out)
+    g.past(done)
+    g.constant(RAX, 1)
+    g.context(STORE, RAX, CTX_PC)
+    g.constant(RAX, WHY_DONE.to_u64())
+    g.jump_to(out)
 
-    // In, with the context, the stack, the memory, the globals, table 0, the places, and the functions on the stack.
+    // In, with the context, the stack, the memory, the globals, table 0 and the functions.
     let entry = g.here()
     g.push_pop(0x50, RBX)
     g.push_pop(0x50, RBP)
     for r in [12u32, 13, 14, 15] { g.push_pop(0x50, r) }
     g.push_pop(0x50, RSI)
-    g.push_pop(0x50, 9)
     g.mov(CONTEXT, RDI, W)
     g.mov(MEMORY_AT, RDX, W)
     g.context(STORE, 8, CTX_TABLE)
     g.context(STORE, RCX, CTX_GLOBALS)
-    g.rm(MOV, RAX, RSP, 72, W)
-    g.context(STORE, RAX, CTX_FUNCS)
+    g.context(STORE, 9, CTX_FUNCS)
     g.context(MOV, RAX, CTX_PLACES)
     g.shift(S_SHL, RAX, 3, W)
     g.rr(ADD, RAX, RCX, W)
@@ -1912,7 +1905,11 @@ priv fn X64.frame(mut g: X64) -> u64 {
     g.rm(LEA, RAX, RSP, -CALLS, W)
     g.context(STORE, RAX, CTX_LOWEST)
     g.context(MOV, RCX, CTX_LINK)
-    g.jump_to(resume)
+    g.context(MOV, RAX, CTX_ENTRY)
+    g.address(RDX, 0)
+    g.rr(ADD, RAX, RDX, W)
+    g.byte(0xff)
+    g.byte(0xe0)
     entry
 }
 /// push is 0x50 and pop is 0x58.
@@ -2002,10 +1999,14 @@ priv fn X64.pass(mut g: X64, m: Module) {
     }
     // What the exits write is code too. A module that would need too much of it shouldn't take the memory first.
     if g.overflows() { return }
+    // A region may go up to the end.
+    g.zone = 0
+    g.pinned = 0
+    g.pinned_floats = 0
     g.place_exits()
     // After a stop in a region the machine code goes on at the next loop.
     for f in again {
-        g.at[f.pc] = lo(g.here())
+        g.at[f.pc - g.start] = lo(g.here())
         g.load_pins(f.zone)
         g.jump_to(g.labels[f.pc - g.start].to_u64())
     }
@@ -2014,7 +2015,7 @@ priv fn X64.pass(mut g: X64, m: Module) {
 /// that the interpreter wouldn't put there.
 priv fn X64.enterable(mut g: X64, pc: u64) {
     if !g.held.is_empty() || !g.floats.is_empty() { return }
-    g.at[pc] = lo(g.here())
+    g.at[pc - g.start] = lo(g.here())
     g.outer[pc - g.start] = lo(g.here())
 }
 /// Whether the module has more code than allowed, with what its exits write, 4 bytes or more for a slot.
@@ -2045,6 +2046,8 @@ priv fn X64.function(mut g: X64, m: Module, start: u64, end: u64) -> bool {
     g.plan.pins.clear()
     g.live.find(m, start, end)
     g.narrow.find(m, m.types[m.funcs[g.f]], start, end)
+    g.at.clear()
+    for _ in start..end { g.at.push(0) }
     let code = g.here()
     let calls = g.calls.len()
     g.steps.clear()
@@ -2057,7 +2060,11 @@ priv fn X64.function(mut g: X64, m: Module, start: u64, end: u64) -> bool {
     }
     if g.plan.scan {
         g.plan.scan = false
-        if g.plan.choose() {
+        g.plan.start = start
+        g.plan.live = std.mem.replace(mut g.live, Live {})
+        let chosen = g.plan.choose()
+        g.live = std.mem.replace(mut g.plan.live, Live {})
+        if chosen {
             g.undo(code, calls)
             g.pass(m)
             if g.overflows() { return false }
@@ -2085,14 +2092,14 @@ priv fn X64.leave_whole(mut g: X64, m: Module) {
     for i in 0..lo(ARGUMENTS) { if which >> i & 1 != 0 { g.write(PASSED[i], i) } }
     g.constant(RAX, g.start)
     g.jump_to(g.leave_function)
-    for pc in g.start..g.end { g.at[pc] = lo(g.leave_rest) }
+    for i in 0..g.end - g.start { g.at[i] = lo(g.leave_rest) }
 }
 /// Forgets the machine code of the function, which starts at `code`.
 priv fn X64.undo(mut g: X64, code: u64, calls: u64) {
     g.code.truncate(code - g.base)
     g.calls.truncate(calls)
     g.fixes.clear()
-    for pc in g.start..g.end { g.at[pc] = 0 }
+    for i in 0..g.end - g.start { g.at[i] = 0 }
 }
 
 /// Gives `out` the code up to the end of function f, with the calls of functions that have their code.
@@ -2118,17 +2125,12 @@ priv fn X64.hand_over(mut g: X64, f: u64, out: (u64, [u8]) -> () from { out }) {
 pub fn generate_x64(m: Module, has: u32, go_on: () -> bool from { go_on }, out: (u64, [u8]) -> () from { out }) -> Option<Machine> {
     if m.code.len() > MOST_CODE { return .None }
     let g = X64 { has }
+    g.plan.whole = false
     g.plan.pin_ints = [RBX, 12, 11, 10, 9, 8]
     g.plan.pin_floats = [13, 12, 11, 10, 9, 8, 7, 6]
     g.narrow.prepare(m)
-    g.at = Vec.filled<u32>(m.code.len() + 1, 0)
+    let places = Places.new(m)
     let entry = g.frame()
-    // The word at 0 is where the first function returns to.
-    g.at[0] = lo(g.here())
-    g.constant(RAX, 1)
-    g.context(STORE, RAX, CTX_PC)
-    g.constant(RAX, WHY_DONE.to_u64())
-    g.jump_to(g.out)
     let first = m.imported_funcs.to_u64()
     g.natives = Vec.filled<u32>(m.funcs.len(), 0)
     g.hand_over(0, out)
@@ -2143,6 +2145,7 @@ pub fn generate_x64(m: Module, has: u32, go_on: () -> bool from { go_on }, out: 
         }
         g.f = f.to_u32()
         if !g.function(m, start, end) || g.here() > MOST_CODE * 4 { return .None }
+        places.add(start, g.at.view_of())
         g.hand_over(f, out)
     }
     // Calls of functions that came later.
@@ -2151,6 +2154,7 @@ pub fn generate_x64(m: Module, has: u32, go_on: () -> bool from { go_on }, out: 
         out(f.at, [byte_of(by), byte_of(by >> 8), byte_of(by >> 16), byte_of(by >> 24)])
     }
     let funcs: Vec<u64> = []
-    for f in 0..m.funcs.len() { funcs.push(m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() << 32)) }
-    .Some(Machine { size: g.here(), at: std.mem.take(mut g.at), funcs: move funcs, entry })
+    for f in 0..m.funcs.len() { funcs.push(if g.natives[f] == 0 { NO_CODE } else { m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() << 32) }) }
+    places.done()
+    .Some(Machine { size: g.here(), places: move places, funcs: move funcs, entry })
 }

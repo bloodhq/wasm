@@ -53,6 +53,17 @@ uint32_t wasm_native_has(void) {
 #endif
 }
 
+// Whether the handler of `native.FAULT` works here.
+int32_t wasm_native_guards(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+uint64_t wasm_native_address(void *of) { return (uint64_t)of; }
+void wasm_native_read(void *to, uint64_t from, uint64_t len) { memcpy(to, (const void *)from, len); }
+
 // 0 if there is none.
 uint64_t wasm_native_map(uint64_t len) {
 #ifdef __APPLE__

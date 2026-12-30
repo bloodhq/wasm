@@ -14,7 +14,7 @@ namespace wasm
 //
 // Loops are different. The slots that a loop uses most have registers of their own in all of it, its pins, and the
 // frame gets their values only at a call and before an instruction for the interpreter. When the loop ends they stay in
-// their registers as others do. See loops.blood.
+// their registers as others do. A function with loops may have pins in all of it instead. See loops.blood.
 //
 // A call has the first arguments in x9 to x12 as well as in the frame, if they are integers, and its result in x9 or d0.
 // The caller takes its frame back itself, so nothing after a call waits for the link, which only the jump needs.
@@ -26,17 +26,28 @@ namespace wasm
 //   x3       the stack                            x19       the memory's start; x20-x22 the limits for 2, 4 and 8
 //   x4       the instance's globals               x23-x28   values
 //   x5       fuel                                 x30       as x16
-//   x6       where the code for each pc is        d0-d7, d16-d23, d25-d31  values, d24 for one instruction
+//   x6       free                                 d0-d7, d16-d23, d25-d31  values, d24 for one instruction
 //   x7       this code
 //
 // A limit is the first address where an access of that size isn't in the memory any more. They have 32 bits, so the limit
 // for 1 byte is one too low in a memory of 4 GB: its last byte is for the interpreter.
+// Code without checks has no use for x20 to x22. In a loop with pins they have the numbers that it needs most often.
 
 /// For tests/shapes.sh, which builds with `true`: the machine code looks whether what the compiler takes for granted holds,
 /// and stops the process with BRK where it doesn't. See `prove`.
 priv const CHECKED: bool = false
 
-/// A branch forward costs no fuel in a function with at most this many words.
+/// The word at `HEADER` in code whose loads and stores aren't checked. The next two are where their list is and how many
+/// there are. For each, in order, it has the places of the instruction and of what to do if that fails, in words.
+pub const UNCHECKED: u32 = 0x6564_6f63
+pub const HEADER: u64 = 2
+
+/// Where a loop without others in it starts if it has at most TIGHT words of the interpreter's: at a multiple of this many
+/// words. The processor takes longer for a loop of a few instructions if a boundary is in it.
+priv const ALIGN: u64 = 8
+priv const TIGHT: u64 = 24
+
+/// No branch forward costs fuel in a function with at most this many words.
 const SMALL: u64 = 1024
 /// With more words than this, branches may be too far for the short form.
 priv const NEAR: u64 = 8000
@@ -93,6 +104,8 @@ struct Fix {
 }
 /// From this slot on, values are written to the frame at once: a write needs x16.
 priv const MOST_OWED: u32 = 4096
+/// `how` of an exit that is a load or store without a check.
+priv const FAILS: u8 = 2
 priv const FAR_JUMP: u8 = 0
 priv const NEAR_JUMP: u8 = 1
 priv const ADDRESS: u8 = 2
@@ -105,6 +118,10 @@ priv const MOST_FUNCTION: u64 = 200_000
 
 const NO_SLOT: u32 = 0xffff_ffff
 const NO_PIN: u32 = 255
+/// Numbers below this that are added to an address count as a part of the offset.
+priv const NEAR_NUMBER: u64 = 4096
+/// Compilers for C have no data below this address.
+priv const CLOSE: u64 = 1024
 /// In `waiting`: the start of a loop that jumps forward go to as well, so nothing is in registers there.
 priv const NO_STATE: u32 = 0xffff_ffff
 /// Instead of a pc: all slots count as live.
@@ -114,11 +131,16 @@ struct Gen {
     /// The code since the last function was handed over. All places in the code, in words, count from before it: `base`.
     code: Vec<u32> = []
     base: u64 = 0
+    /// Where the code for each word of the function can be entered from outside, in bytes, or 0.
     at: Vec<u32> = []
     fixes: Vec<Fix> = []
     calls: Vec<Fix> = []
     /// Branches to code that leaves the instruction at `pc` to the interpreter. `how` is 1 at a function's start.
     exits: Vec<Fix> = []
+    /// Loads and stores aren't checked, the function's part of the list for `HEADER`, and how long the list before it is.
+    unchecked: bool = false
+    unsure: Vec<u32> = []
+    listed: u64 = 0
     held: Vec<Held> = []
     floats: Vec<Held> = []
     /// What the frame needs at the exits. The registers of floats have 32 more.
@@ -140,7 +162,6 @@ struct Gen {
     leave: u64 = 0
     leave_start: u64 = 0
     /// The same for the rest of the function (WHY_FUNCTION), and for one entered from outside.
-    leave_rest: u64 = 0
     leave_function: u64 = 0
     outer: u64 = 0
     /// The places of the instructions left to the interpreter in any case.
@@ -158,6 +179,9 @@ struct Gen {
     copy: u64 = 0
     fill: u64 = 0
     small: bool = false
+    /// Where the function has jumps to the next instruction, if it isn't small. They are there to use up fuel in long code
+    /// without jumps. A branch forward over none of them costs none: it can't be followed by much more code before one.
+    rests: Vec<u32> = []
     near: bool = false
     /// A short branch didn't reach its target: the function's code can't be used.
     lost: bool = false
@@ -178,11 +202,18 @@ struct Gen {
     scan: bool = false
     either: bool = false
     uses: Vec<Use> = []
+    numbers: Vec<Number> = []
+    numbers_held: Vec<NumberHeld> = []
+    /// The number that the next instruction has on its right. No register has it.
+    right: Option<u64> = .None
     jumps: Vec<Jump> = []
     loops: Vec<Loop> = []
     tally: Vec<Tally> = []
     regions: Vec<Region> = []
     pins: Vec<Pin> = []
+    /// Whether the whole function can be a region, and a pin costs something only at the calls where its slot is live. More
+    /// slots are pinned then. On x86-64, with six registers for it, that makes programs with many calls slower.
+    whole: bool = true
     /// The registers for pins. Five more are for the instructions between, as INTS and FLOATS list them all.
     pin_ints: Vec<u32> = [28, 27, 26, 25, 24, 23, 15, 14]
     pin_floats: Vec<u32> = [31, 30, 29, 28, 27, 26, 25, 23, 22, 21, 20, 19]
@@ -205,6 +236,7 @@ priv const LO: u32 = 3
 priv const VS: u32 = 6
 priv const HI: u32 = 8
 priv const GE: u32 = 10
+const AL: u32 = 14
 priv const LT: u32 = 11
 /// WebAssembly's ten comparisons, in its order.
 priv const CONDITIONS: [u32; 10] = [0, 1, 11, 3, 12, 8, 13, 9, 10, 2]
@@ -275,18 +307,47 @@ fn Gen.constant(mut g: Gen, d: u32, v: u64) {
         first = false
     }
 }
+/// The register that has v in this region. If there is none and making it takes `cost` instructions, that is noted.
+fn Gen.held_number(mut g: Gen, v: u64, cost: u32) -> Option<u32> {
+    if g.scan { g.numbers.push(Number { pc: lo(g.pc), cost, v }) }
+    if g.zone == 0 { return .None }
+    let e = g.regions[g.zone - 1]
+    for i in e.number..e.number + e.numbers { if g.numbers_held[i].v == v { return .Some(g.numbers_held[i].reg) } }
+    .None
+}
+/// How many instructions `constant` takes.
+fn words_of(v: u64) -> u32 {
+    if v >> 16 != 0 && (~v >> 16 == 0 || (v >> 32 == 0 && (~v & 0xffff_ffff) >> 16 == 0)) { return 1 }
+    let n: u32 = 0
+    for k in 0..4 { if (v >> (16 * k)) & 0xffff != 0 { n += 1 } }
+    std.num.max(n, 1)
+}
+/// A register with v: `r`, or the one that has it already.
+fn Gen.number(mut g: Gen, r: u32, v: u64) -> u32 {
+    if g.held_number(v, words_of(v)) is .Some(x) { return x }
+    g.constant(r, v)
+    r
+}
+/// The same with a register that is taken if it is needed.
+fn Gen.number_taken(mut g: Gen, v: u64) -> u32 {
+    if g.held_number(v, words_of(v)) is .Some(x) { return x }
+    let r = g.take()
+    g.constant(r, v)
+    r
+}
 /// d = n + v, for 64 or 32 bits. Uses x17 for a large v.
 fn Gen.add(mut g: Gen, d: u32, n: u32, v: i64, wide: bool) {
     let size = v.abs().to_u64()
     let op = sf(if v < 0 { 0x5100_0000 } else { 0x1100_0000 }, wide)
     if size < 4096 { return g.r2(op | lo(size) << 10, d, n) }
     if size < 0x100_0000 {
+        if size & 0xfff != 0 && g.held_number(ul(v), 1) is .Some(x) { return g.r3(sf(0x0b00_0000, wide), d, n, x) }
         g.r2(op | 0x40_0000 | lo(size >> 12) << 10, d, n)
         if size & 0xfff != 0 { g.r2(op | lo(size & 0xfff) << 10, d, d) }
         return
     }
-    g.constant(17, ul(v))
-    g.r3(sf(0x0b00_0000, wide), d, n, 17)
+    let x = g.number(17, ul(v))
+    g.r3(sf(0x0b00_0000, wide), d, n, x)
 }
 /// Compares n with v. Uses x16 for a large v.
 fn Gen.compare(mut g: Gen, n: u32, v: i64, wide: bool) {
@@ -295,8 +356,8 @@ fn Gen.compare(mut g: Gen, n: u32, v: i64, wide: bool) {
     if ul(v) & 0xfff == 0 && v > -0x100_0000 && v < 0x100_0000 {
         return g.r2(sf(if v < 0 { 0x3140_0000 } else { 0x7140_0000 }, wide) | lo(v.abs().to_u64() >> 12) << 10, 31, n)
     }
-    g.constant(16, if wide { ul(v) } else { ul(v) & 0xffff_ffff })
-    g.r3(sf(0x6b00_0000, wide), 31, n, 16)
+    let x = g.number(16, if wide { ul(v) } else { ul(v) & 0xffff_ffff })
+    g.r3(sf(0x6b00_0000, wide), 31, n, x)
 }
 /// The code of a number for and, or and xor: a run of ones, turned, and repeated. None for others.
 @overflow(wrap)
@@ -433,6 +494,7 @@ priv fn Gen.enter(mut g: Gen, zone: u32, pc: u64) {
     g.move_all(mut ints, 0xaa00_03e0, 16, 16)
     g.move_all(mut floats, 0x1e60_4000, 5, 24)
     for p in loads { if p.reg >= 32 { g.load_slot(0xfd40_0000, 8, p.reg - 32, p.slot) } else { g.read(p.reg, p.slot) } }
+    g.load_numbers(zone)
     g.forget()
 }
 /// Moves values between registers as if all at once, with `op`, which has the source at bit `shift`. `spare` is free.
@@ -471,7 +533,11 @@ priv fn Gen.write_back(mut g: Gen, zone: u32, pc: u64) {
         if p.reg >= 32 { g.load_slot(0xfd00_0000, 8, p.reg - 32, p.slot) } else { g.write(p.reg, p.slot) }
     }
 }
-/// Loads the pins that are live at pc.
+priv fn Gen.load_numbers(mut g: Gen, zone: u32) {
+    let e = g.regions[zone - 1]
+    for i in e.number..e.number + e.numbers { g.constant(g.numbers_held[i].reg, g.numbers_held[i].v) }
+}
+/// Loads the pins that are live at pc, and the numbers.
 priv fn Gen.load_pins(mut g: Gen, zone: u32, pc: u64) {
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
@@ -482,6 +548,7 @@ priv fn Gen.load_pins(mut g: Gen, zone: u32, pc: u64) {
             g.renew(p.reg)
         }
     }
+    g.load_numbers(zone)
 }
 /// Whether pc is outside of the region in progress.
 priv fn Gen.leaves(g: Gen, pc: u64) -> bool { g.zone != 0 && (pc < g.regions[g.zone - 1].from || pc >= g.regions[g.zone - 1].to) }
@@ -500,9 +567,22 @@ priv fn Gen.dest_float(mut g: Gen, slot: u32) -> u32 {
 
 /// A register for a new value.
 priv fn Gen.take(mut g: Gen) -> u32 {
+    let used = g.busy | g.pinned
+    for h in g.held { if g.live.at(g.pc, h.slot) { used |= 1 << h.reg } }
+    for i in 0..INTS.len() {
+        let k = (g.next + i) % INTS.len()
+        let r = INTS[k]
+        if used >> r & 1 != 0 { continue }
+        g.next = (k + 1) % INTS.len()
+        g.busy |= 1 << r
+        drop_reg(mut g.held, r)
+        g.renew(r)
+        return r
+    }
+    // All have something that is needed. The one that got it first loses it.
     loop {
         let r = INTS[g.next]
-        g.next = if g.next == 12 { 0 } else { g.next + 1 }
+        g.next = (g.next + 1) % INTS.len()
         if (g.busy | g.pinned) >> r & 1 != 0 { continue }
         g.busy |= 1 << r
         for i in 0..g.held.len() { if g.held[i].reg == r && g.held[i].owed && g.live.at(g.pc, g.held[i].slot) { g.pay(i) } }
@@ -936,11 +1016,15 @@ priv fn Gen.away(mut g: Gen) {
 priv fn Gen.leave_if(mut g: Gen, cond: u32) { g.leave_with(0x5400_0000 | cond) }
 /// The same with a conditional branch of any kind.
 priv fn Gen.leave_with(mut g: Gen, w: u32) {
+    g.may_leave(0)
+    g.put(w)
+}
+/// An exit at the next word, or at one soon after it.
+priv fn Gen.may_leave(mut g: Gen, how: u8) {
     let first = lo(g.owing.len())
     for h in g.held { if h.owed && g.live.at(g.pc, h.slot) { g.owing.push(h) } }
     for h in g.floats { if h.owed && g.live.at(g.pc, h.slot) { g.owing.push(Held { slot: h.slot, reg: h.reg + 32 }) } }
-    g.exits.push(Fix { at: g.here(), pc: g.pc, how: 0, zone: g.zone, first, owes: lo(g.owing.len()) - first })
-    g.put(w)
+    g.exits.push(Fix { at: g.here(), pc: g.pc, how, zone: g.zone, first, owes: lo(g.owing.len()) - first })
 }
 /// Leaves the instruction to the interpreter. The next one can be entered.
 priv fn Gen.step(mut g: Gen) {
@@ -981,7 +1065,7 @@ priv fn Gen.place_exits(mut g: Gen) {
             continue
         }
         let pcs: Vec<u32> = []
-        while to < g.exits.len() && g.exits[to].how == 0 && g.exits[to].zone == e.zone && g.exits[to].pc - g.start <= 0xffff {
+        while to < g.exits.len() && g.exits[to].how != 1 && g.exits[to].zone == e.zone && g.exits[to].pc - g.start <= 0xffff {
             if to == i || g.exits[to].pc != g.exits[to - 1].pc { pcs.push(lo(g.exits[to].pc - g.start)) }
             to += 1
         }
@@ -999,12 +1083,12 @@ priv fn Gen.place_exits(mut g: Gen) {
             let x = g.exits[k]
             if k > i && x.pc != g.exits[k - 1].pc { word += 1 }
             if x.owes == 0 {
-                g.aim(x.at, word)
+                g.goes(x, word)
                 continue
             }
             // First the values that the frame doesn't have. In an instruction these only get fewer.
             if k > i && x.pc == g.exits[k - 1].pc && x.owes == g.exits[k - 1].owes {
-                g.aim(x.at, g.here() - 1 - x.owes.to_u64())
+                g.goes(x, g.here() - 1 - x.owes.to_u64())
                 continue
             }
             g.arrive(k)
@@ -1043,27 +1127,52 @@ priv fn Gen.owed_to(mut g: Gen, e: Fix) {
 }
 /// Exit k goes to the next word.
 priv fn Gen.arrive(mut g: Gen, k: u64) {
-    g.aim(g.exits[k].at, g.here())
+    g.goes(g.exits[k], g.here())
+}
+priv fn Gen.goes(mut g: Gen, e: Fix, to: u64) {
+    if e.how == FAILS {
+        g.unsure.push(lo(e.at))
+        return g.unsure.push(lo(to))
+    }
+    g.aim(e.at, to)
 }
 
 /// Whether a branch to `to` costs fuel.
-priv fn Gen.costs(g: Gen, to: u64) -> bool { to <= g.pc || !g.small }
+priv fn Gen.costs(g: Gen, to: u64) -> bool {
+    if to <= g.pc { return true }
+    // The first rest after this instruction, or this one itself.
+    let low: u64 = 0
+    let high = g.rests.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if g.rests[mid].to_u64() < g.pc { low = mid + 1 } else { high = mid }
+    }
+    low < g.rests.len() && g.rests[low].to_u64() < to
+}
+/// Whether a branch to pc reaches with the short form.
+priv fn Gen.reaches(g: Gen, pc: u64) -> bool {
+    if g.near { return true }
+    let far = if pc > g.pc { pc - g.pc } else { g.pc - pc }
+    // The way into a region may be at the end of the function.
+    far <= NEAR && !(g.starts_region(pc) && g.region_at(pc) != g.zone)
+}
 
 /// The fuel comes first: an exit needs the registers as they are.
 priv fn Gen.jump(mut g: Gen, to: u64) {
-    if to <= g.pc && g.near {
+    if to <= g.pc && g.reaches(to) {
         // Before a jump back registers are only written to the frame, which an exit may do again.
         g.conform(to)
         g.put(0xf100_04a5)
+        let k = g.waiting[to - g.start]
+        if k != 0 && k != NO_STATE {
+            g.leave_if(LT)
+            let _ = g.bring_back(to)
+            return g.fix(FAR_JUMP, to, 0x1400_0000)
+        }
         // An exit needs the registers as they are.
         let at = g.here()
         g.put(0x5400_0000 | GE)
         g.leave_if(LT)
-        let after = g.here()
-        if g.bring_back(to) {
-            g.aim(at, after)
-            return g.fix(FAR_JUMP, to, 0x1400_0000)
-        }
         g.fixes.push(Fix { at, pc: to, how: if g.starts_region(to) && g.region_at(to) != g.zone { NEAR_JUMP + INTO } else { NEAR_JUMP } })
         return
     }
@@ -1078,7 +1187,7 @@ priv fn Gen.jump(mut g: Gen, to: u64) {
 /// A branch with `w`, whose opposite is `not`: both have their distance in bits 5 to 23.
 priv fn Gen.branch(mut g: Gen, w: u32, not: u32, to: u64) {
     let at = g.here()
-    if !g.costs(to) && g.near {
+    if !g.costs(to) && g.reaches(to) {
         let first = lo(g.ways.len())
         g.conform(to)
         if !g.aside(at) { return g.fix(NEAR_JUMP, to, w) }
@@ -1096,17 +1205,18 @@ priv fn Gen.branch_zero(mut g: Gen, r: u32, zero: bool, wide: bool, to: u64) {
     if zero { g.branch(z, n, to) } else { g.branch(n, z, to) }
 }
 
-/// x17 = the place to return to: `pc`, and in the upper half how far the caller's frame is below that of the function.
-/// The frame goes up to slot a.
+/// x17 = the link, see `pc_mask`. The call has to follow, and then `land`. The frame goes up to slot a.
 priv fn Gen.link(mut g: Gen, pc: u64, a: u32) {
-    g.constant(17, pc | a.to_u64() << 32)
     g.add(1, 1, a.to_i64() * 8, true)
+    let parts: u64 = if a == 0 { 3 } else { 4 }
+    let v = pc | (g.here() + parts + 1) << 24 | a.to_u64() << 48
+    for k in 0..parts { g.put((if k == 0 { 0xd280_0000 } else { 0xf280_0000 }) | lo(k) << 21 | lo((v >> (16 * k)) & 0xffff) << 5 | 17) }
 }
 /// What a call returns to, right behind it: the caller's frame is `a` slots down. The result may be in a register. The
 /// code from outside in recognizes this by its first instruction, which no other code has.
 priv fn Gen.land(mut g: Gen, pc: u64, a: u32, result: u8) {
     g.forget()
-    g.at[pc] = lo(g.here() * 4)
+    g.at[pc - g.start] = lo(g.here() * 4)
     g.landed = true
     g.put(DOWN | (a * 8 & 0xfff) << 10)
     if a * 8 >> 12 != 0 { g.put(DOWN_FAR | a * 8 >> 12 << 10) }
@@ -1192,19 +1302,21 @@ fn result_of(t: Sig) -> u8 {
     if t.results.len() != 1 || t.results[0] == V128 { return IN_FRAME }
     if t.results[0] == F32 || t.results[0] == F64 { IN_FLOAT } else { IN_INT }
 }
-/// Goes back to the caller, whose place is in x16.
+/// Goes back to the caller. x16 has the link.
 priv fn Gen.give_back(mut g: Gen) {
-    g.r3(0xb860_5800, 17, 6, 16)
-    g.r3(0x8b00_0000, 17, 17, 7)
+    g.r2(0xd340_0000 | 24 << 16 | 47 << 10, 17, 16)
+    g.r3(0x8b00_0000 | 2 << 10, 17, 7, 17)
     g.r2(0xd65f_0000, 0, 17)
 }
 
 // ---- memory ----
 
 /// How far from the address in slot b the accesses soon after g.pc go, if that is more than `more`, which this one needs.
-/// They can do without a check then. It is no harm if one of them isn't done, or if b changes before.
-priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64) -> u64 {
+/// They can do without a check then. It is no harm if one of them isn't done, or if b changes before. And the smallest
+/// number that one of them adds to b, or `least`.
+priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64, least: u64) -> (u64, u64) {
     let far = more
+    let low = least
     let pc = g.pc + length(code[g.pc])
     let left: u64 = 24
     while pc < end && left > 0 && g.labels[pc - g.start] == 0 {
@@ -1217,15 +1329,40 @@ priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64) -> u64 {
             OP_STORE8_N => 1
             _ => 0
         }
-        if size != 0 && lo(w >> 32) & 0xffff == b { far = std.num.max(far, (w >> 48) + size) }
+        if size != 0 && lo(w >> 32) & 0xffff == b {
+            far = std.num.max(far, (w >> 48) + size)
+            low = 0
+        }
+        let kind = near_kind(w)
+        if kind != 0 && lo(w >> 32) & 0xffff == b {
+            far = std.num.max(far, near_offset(w) + size_of(kind))
+            low = std.num.min(low, number(w))
+        }
         if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
         // Most others but stores and branches have a result in a.
         if !(op >= 0x36 && op <= OP_STORE8_N) && op != OP_BR_IF && op != OP_BR_UNLESS && op < OP_BR32 && lo(w >> 16) & 0xffff == b { break }
         pc += length(w)
         left -= 1
     }
-    if far - more < 4096 { far } else { more }
+    (if far - more < 4096 { far } else { more }, low)
 }
+/// The plain load or store that an access to b + a small number is, with the number as part of the offset, or 0. The number
+/// isn't negative. b + the number has 32 bits: if b is just below 4 GB the sum starts at 0 again, but the check of the
+/// offset fails, and the interpreter does the access.
+priv fn near_kind(w: u64) -> u8 {
+    if number(w) >= NEAR_NUMBER { return 0 }
+    match byte_of(w) {
+        OP_LOAD32_AT => 0x28
+        OP_LOAD64_AT => 0x29
+        OP_LOAD8_AT => 0x2d
+        OP_STORE32_AT => 0x36
+        OP_STORE64_AT => 0x37
+        OP_STORE8_AT => 0x3a
+        _ => 0
+    }
+}
+/// How far from b that access is.
+priv fn near_offset(w: u64) -> u64 { number(w) + ((w >> 8) & 0xff) }
 fn size_of(op: u8) -> u64 {
     match op {
         0x2c | 0x2d | 0x30 | 0x3a => 1
@@ -1255,8 +1392,8 @@ priv fn Gen.check(mut g: Gen, r: u32, clean: bool, offset: u64, size: u64) {
 /// x17 = the address in the lower half of r, and `offset`.
 priv fn Gen.sum(mut g: Gen, r: u32, clean: bool, offset: u64) {
     if clean { return g.add(17, r, offset.to_i64(), true) }
-    g.constant(17, offset)
-    g.r3(0x8b20_4000, 17, 17, r)
+    let x = g.number(17, offset)
+    g.r3(0x8b20_4000, 17, x, r)
 }
 priv fn limit_of(size: u64) -> u32 {
     match size {
@@ -1275,27 +1412,30 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
     // x16 has a sum that is only for this instruction.
     let known = r != 16 && offset + size <= g.safe[r]
     if !known {
-        g.check(r, clean, far - size, size)
-        if r != 16 { g.safe[r] = far }
-    } else if CHECKED {
+        if g.unchecked { g.may_leave(FAILS) } else { g.check(r, clean, far - size, size) }
+        if r != 16 { g.safe[r] = std.num.max(g.safe[r], far) }
+    } else if CHECKED && !g.unchecked {
         g.sum(r, clean, offset)
         g.r3(0xeb00_0000, 31, 17, limit_of(size))
         g.insist(LO)
     }
+    // Whether x17 has the sum already.
+    let summed = !known && !g.unchecked && far == offset + size
     // Where the address is: x19 and the lower half of r, x19 and x17, or x16 and an offset.
     let from: u32 = 0
     let near = offset % size == 0 && offset / size < 4096
-    if offset == 0 { from = 19 << 5 | r << 16 | 0x0020_4800 } else if near && (known || far != offset + size) {
+    if offset == 0 { from = 19 << 5 | r << 16 | 0x0020_4800 } else if near && !summed {
         if g.based != r {
             if clean { g.r3(0x8b00_0000, 16, 19, r) } else { g.r3(0x8b20_4000, 16, 19, r) }
             g.based = r
         }
         from = 16 << 5 | lo(offset / size) << 10 | 0x0100_0000
     } else {
-        if known || far != offset + size { g.sum(r, clean, offset) }
+        if !summed { g.sum(r, clean, offset) }
         from = 19 << 5 | 17 << 16 | 0x0020_6800
     }
     if op >= 0x36 {
+        if !known { g.fails_here() }
         if value >= 32 { return g.put((if size == 8 { 0xfc00_0000 } else { 0xbc00_0000 }) | from | (value - 32)) }
         let w: u32 = match op {
             0x36 => 0xb800_0000
@@ -1307,6 +1447,7 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
     }
     if value == 1 {
         let d = g.dest_float(a)
+        if !known { g.fails_here() }
         g.put((if size == 8 { 0xfc40_0000 } else { 0xbc40_0000 }) | from | d)
         return g.set_float(a, d)
     }
@@ -1322,15 +1463,31 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
         _ => 0xb880_0000
     }
     let d = g.dest(a)
+    if !known { g.fails_here() }
     g.put(w | from | d)
     g.set(a, d, if op == 0x29 || op == 0x30 || op == 0x32 || op == 0x34 { FULL } else { CLEAN })
+}
+/// The next word is the load or store that the last exit is for.
+priv fn Gen.fails_here(mut g: Gen) {
+    if g.unchecked { g.exits[g.exits.len() - 1].at = g.here() }
 }
 /// The same with the address in slot b.
 priv fn Gen.access_at(mut g: Gen, code: [u64], end: u64, op: u8, b: u32, offset: u64, a: u32, value: u32) {
     let r = g.low(b)
     let more = offset + size_of(op)
-    let far = if more <= g.safe[r] { more } else { g.farthest(code, end, b, more) }
+    let far = if g.unchecked || more <= g.safe[r] { more } else {
+        let (far, _) = g.farthest(code, end, b, more, 0)
+        far
+    }
     g.access(op, r, g.is_clean(b, r), offset, far, a, value)
+}
+/// Whether an access to slot b + the number n, which ends `more` from b, can be done as one with an offset. That is when it
+/// needs no check, or when an access near it is so close to b that b is surely an address. Otherwise b may be a negative
+/// index and the number an array's address, and the interpreter would have to do all of them.
+priv fn Gen.close(mut g: Gen, code: [u64], end: u64, b: u32, more: u64, n: u64) -> bool {
+    if more <= g.safe[g.low(b)] { return true }
+    let (_, low) = g.farthest(code, end, b, more, n)
+    low < CLOSE
 }
 /// The register with a value to store.
 priv fn Gen.stored(mut g: Gen, op: u8, a: u32) -> u32 {
@@ -1388,20 +1545,53 @@ fn length(w: u64) -> u64 {
 
 // ---- arithmetic ----
 
+/// Whether the constant v of slot a is only for the right side of the instruction at pc, which can do with the number.
+priv fn Gen.goes_right(g: Gen, m: Module, pc: u64, end: u64, a: u32, v: u64) -> bool {
+    if pc >= end || g.labels[pc - g.start] != 0 { return false }
+    let w = m.code[pc]
+    let op = byte_of(w)
+    let compares = op >= 0x46 && op <= 0x5a && op != 0x50
+    // Not the divisions that may trap.
+    let divides = (op >= 0x6d && op <= 0x70 && v & 0xffff_ffff != 0 && v & 0xffff_ffff != 0xffff_ffff) || (op >= 0x7f && op <= 0x82 && v != 0 && v != std.u64.MAX)
+    let others = op == 0x6a || op == 0x6b || op == 0x6c || (op >= 0x71 && op <= 0x73) || op == 0x7c || op == 0x7d || op == 0x7e
+    if !(compares || divides || others) || lo(w >> 48) != a || lo(w >> 32) & 0xffff == a { return false }
+    lo(w >> 16) & 0xffff == a || !g.live.at(pc + 1, a)
+}
 /// a = b op c, for the operations 0x46 to 0x5a and 0x6a to 0x8a.
 priv fn Gen.integer(mut g: Gen, op: u8, a: u32, b: u32, c: u32) {
     let compares = op <= 0x5a
     let wide = (op >= 0x51 && op <= 0x5a) || (op >= 0x71 && op <= 0x73) || op >= 0x79
     let x = g.of(b, wide)
-    let y = g.of(c, wide)
+    let right = g.right
+    g.right = .None
+    if compares && right is .Some(v) {
+        g.compare(x, if wide { sl(v) } else { si(v).to_i64() }, wide)
+        return g.flag(a, CONDITIONS[if wide { op - 0x51 } else { op - 0x46 }])
+    }
+    if right is .Some(v) {
+        let n = if wide { sl(v) } else { si(v).to_i64() }
+        let less = op == 0x6b || op == 0x7d
+        if (less || op == 0x6a || op == 0x7c) && n > -0x8000_0000 && n < 0x8000_0000 {
+            let d = g.dest(a)
+            g.add(d, x, if less { -n } else { n }, wide)
+            return g.set(a, d, if wide { FULL } else { CLEAN })
+        }
+        if op >= 0x71 && op <= 0x73 && bit_mask(v, true) is .Some(mask) {
+            let clean = v >> 32 == 0 && (op == 0x71 || g.is_clean(b, x))
+            let d = g.dest(a)
+            g.r2(0x9200_0000 | (op - 0x71).to_u32() << 29 | mask, d, x)
+            return g.set(a, d, if clean { CLEAN } else { FULL })
+        }
+    }
+    let y = if right is .Some(v) { g.number_taken(v) } else { g.of(c, wide) }
     if compares {
         g.r3(sf(0x6b00_0000, wide), 31, x, y)
         return g.flag(a, CONDITIONS[if wide { op - 0x51 } else { op - 0x46 }])
     }
-    let clean = !wide || (op >= 0x71 && op <= 0x73 && g.is_clean(b, x) && g.is_clean(c, y))
+    let clean = !wide || (op >= 0x71 && op <= 0x73 && g.is_clean(b, x) && (if right is .Some(v) { v >> 32 == 0 } else { g.is_clean(c, y) }))
     // The number of the operation for 32 bits.
     let k = if op >= 0x7c { op - 0x12 } else { op }
-    if k >= 0x6d && k <= 0x70 {
+    if k >= 0x6d && k <= 0x70 && right is .None {
         g.leave_with(sf(0x3400_0000 | y, wide))
         if k == 0x6d {
             // The one that overflows: the smallest number by -1. -1 is rare, so the interpreter gets all of them.
@@ -1443,6 +1633,22 @@ priv fn Gen.flag(mut g: Gen, a: u32, cond: u32) {
     g.put(0x1a9f_07e0 | (cond ^ 1) << 12 | d)
     g.set(a, d, CLEAN)
 }
+/// The condition that slot b has just been set to, or AL. The flags have it still. If nothing but the choice of c or d for
+/// slot a needs b, it isn't set any more.
+priv fn Gen.flagged(mut g: Gen, b: u32, c: u32, d: u32, a: u32) -> u32 {
+    if g.labels[g.pc - g.start] != 0 || g.landed || g.code.is_empty() { return AL }
+    let w = g.code[g.code.len() - 1]
+    let r = w & 31
+    if w & 0xffff_0fe0 != 0x1a9f_07e0 { return AL }
+    let has = g.pin(b) == r
+    for h in g.held { if h.slot == b && h.reg == r { has = true } }
+    if !has { return AL }
+    if b != c && b != d && (a == b || !g.live.at(g.pc + 2, b)) {
+        g.code.truncate(g.code.len() - 1)
+        drop_slot(mut g.held, b)
+    }
+    w >> 12 & 15 ^ 1
+}
 /// a = b op the number n, for OP_IMM32 and OP_IMM64: `k` is which of the eight.
 priv fn Gen.with_number(mut g: Gen, k: u8, wide: bool, a: u32, b: u32, n: i64) {
     let x = g.of(b, wide)
@@ -1455,16 +1661,16 @@ priv fn Gen.with_number(mut g: Gen, k: u8, wide: bool, a: u32, b: u32, n: i64) {
     match k {
         0 => g.add(d, x, n, wide)
         1 => {
-            g.constant(17, ul(n))
-            g.r3(sf(0x1b00_7c00, wide), d, x, 17)
+            let y = g.number(17, ul(n))
+            g.r3(sf(0x1b00_7c00, wide), d, x, y)
         }
         2 | 3 | 4 => {
             let op: u32 = if k == 2 { 0 } else if k == 3 { 0x2000_0000 } else { 0x4000_0000 }
             if bit_mask(ul(n), wide) is .Some(m) {
                 g.r2(sf(0x1200_0000 | op | m, wide), d, x)
             } else {
-                g.constant(17, ul(n))
-                g.r3(sf(0x0a00_0000 | op, wide), d, x, 17)
+                let y = g.number(17, ul(n))
+                g.r3(sf(0x0a00_0000 | op, wide), d, x, y)
             }
             if wide && k == 2 && n >= 0 { kind = CLEAN }
         }
@@ -1633,9 +1839,11 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.r3(0xeb00_0000, 31, 16, 8)
             g.exits.push(Fix { at: g.here(), pc: g.pc, how: 1, owes: which })
             g.put(0x5400_0000 | HI)
-            g.r2(0xf100_0000 | (1 + (b >> 5)) << 10, 5, 5)
+            g.r2(0xf100_0400, 5, 5)
             g.exits.push(Fix { at: g.here(), pc: g.pc, how: 1, owes: which })
             g.put(0x5400_0000 | LT)
+            // Not before the jump: with less than that between two ticks, the function would never start.
+            if b >= 32 { g.r2(0xd100_0000 | (b >> 5) << 10, 5, 5) }
             g.write(17, a)
             if !g.clear_live(a + 1, b) {
                 g.add(16, 1, (a + 1).to_i64() * 8, true)
@@ -1675,6 +1883,13 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         }
         OP_CONST32 | OP_CONST64 => {
             let v = if op == OP_CONST32 { n.to_u64() } else { next }
+            if g.goes_right(m, g.pc + length(w), end, a, v) {
+                g.right = .Some(v)
+                // What a register had for the slot is over, though nothing sets it.
+                drop_slot(mut g.held, a)
+                drop_slot(mut g.floats, a)
+                return
+            }
             let r = g.dest(a)
             g.constant(r, v)
             g.set(a, r, if v >> 32 == 0 { CLEAN } else { FULL })
@@ -1743,9 +1958,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.r3(0xf860_7800, 30, 30, 17)
             g.compare(30, typ.to_i64(), false)
             g.leave_if(NE)
-            g.r2(0xd340_0000 | 32 << 16 | 63 << 10, 30, 30)
-            g.leave_with(0xb400_0000 | 30)
-            g.r3(0x8b00_0000, 30, 30, 7)
+            g.r3(0x8b40_0000 | 32 << 10, 30, 7, 30)
             g.arguments(m.types[typ], a)
             g.link(g.pc + 2, a)
             g.r2(0xd63f_0000, 0, 30)
@@ -1791,8 +2004,15 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.give_back()
         }
         OP_SELECT => {
+            let flags = g.flagged(b, c, lo(next), a)
             let x = g.full(c)
             let y = g.full(lo(next))
+            if flags < AL {
+                let clean = g.is_clean(c, x) && g.is_clean(lo(next), y)
+                let d = g.dest(a)
+                g.r3(0x9a80_0000 | flags << 12, d, x, y)
+                return g.set(a, d, if clean { CLEAN } else { FULL })
+            }
             let r = g.low(b)
             let clean = g.is_clean(c, x) && g.is_clean(lo(next), y)
             let d = g.dest(a)
@@ -1837,6 +2057,9 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
                 _ => 0x3a
             }
             let value = if kind >= 0x36 { g.stored(kind, a) } else if kind != 0x2d && g.for_float(m.code, end, a) { 1 } else { 0 }
+            if near_kind(w) != 0 && g.close(m.code, end, b, near_offset(w) + size_of(kind), number(w)) {
+                return g.access_at(m.code, end, kind, b, near_offset(w), a, value)
+            }
             let x = g.low(b)
             if op == OP_LOAD32_AT || op == OP_LOAD64_AT || op == OP_LOAD8_AT || op == OP_STORE32_AT || op == OP_STORE64_AT || op == OP_STORE8_AT {
                 g.add(16, x, sl(number(w)), false)
@@ -1851,8 +2074,8 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             let v = number(w << 32)
             let value: u32 = 31
             if v != 0 {
-                value = g.take()
-                g.constant(value, if op == OP_STORE64_N { v } else { v & 0xffff_ffff })
+                let x = if op == OP_STORE64_N { v } else { v & 0xffff_ffff }
+                value = g.number_taken(x)
             }
             g.access_at(m.code, end, if op == OP_STORE32_N { 0x36 } else if op == OP_STORE64_N { 0x37 } else { 0x3a }, b, c.to_u64(), 0, value)
         }
@@ -1919,19 +2142,20 @@ priv fn Gen.context(mut g: Gen, op: u32, r: u32, i: u64) { g.r2(op | lo(i) << 10
 
 /// The code from outside in, and out again.
 priv fn Gen.frame(mut g: Gen) -> u64 {
-    // At 0: what can't be entered. The context has the pc still.
-    g.constant(17, WHY_STEP.to_u64())
+    // At 0: returns from calls that the interpreter made, with the link in x16.
+    g.put(0xd503_201f)
     let first = g.here()
     g.put(0x1400_0000)
-    // The same for what is in a function for the interpreter.
+    // HEADER.
+    for _ in 0..3 { g.put(0) }
+    // What is in a function for the interpreter, entered from outside. The context has the pc still.
     g.outer = g.here()
     g.constant(17, WHY_FUNCTION.to_u64())
     let second = g.here()
     g.put(0x1400_0000)
-    // Such a function's start, and what its calls return to.
+    // Such a function's start.
     g.leave_function = g.here()
     g.context(0xf900_0000, 17, CTX_LINK)
-    g.leave_rest = g.here()
     g.constant(17, WHY_FUNCTION.to_u64())
     let third = g.here()
     g.put(0x1400_0000)
@@ -1943,7 +2167,6 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     let store = g.here()
     g.context(0xf900_0000, 16, CTX_PC)
     let end = g.here()
-    g.code[first - g.base] |= far_by(first, end)
     g.code[second - g.base] |= far_by(second, end)
     g.code[third - g.base] |= far_by(third, store)
     g.context(0xf900_0000, 17, CTX_WHY)
@@ -1955,6 +2178,19 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     g.context(0xf900_0000, 5, CTX_FUEL)
     let restore: [u32; 7] = [0xf940_2bfe, 0xa944_73fb, 0xa943_6bf9, 0xa942_63f7, 0xa941_5bf5, 0xa8c6_53f3, 0xd65f_03c0]
     for w in restore { g.put(w) }
+
+    // The caller's frame, and its pc. The module's first call returns to 0, and is done.
+    g.code[first - g.base] |= far_by(first, g.here())
+    g.r2(0xd340_0000 | 48 << 16 | 63 << 10, 17, 16)
+    g.r3(0xcb00_0000 | 3 << 10, 1, 1, 17)
+    g.r2(0xd340_0000 | 23 << 10, 16, 16)
+    g.constant(17, WHY_AGAIN.to_u64())
+    let more = g.here()
+    g.put(0xb500_0000 | 16)
+    g.aim(more, store)
+    g.constant(16, 1)
+    g.constant(17, WHY_DONE.to_u64())
+    g.put(0x1400_0000 | far_by(g.here(), store))
 
     g.copy = g.here()
     for w in COPY { g.put(w) }
@@ -1969,9 +2205,8 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     let save: [u32; 6] = [0xa9ba_53f3, 0xa901_5bf5, 0xa902_63f7, 0xa903_6bf9, 0xa904_73fb, 0xf900_2bfe]
     for w in save { g.put(w) }
     g.context(0xf900_0000, 4, CTX_TABLE)
-    g.context(0xf900_0000, 6, CTX_FUNCS)
+    g.context(0xf900_0000, 5, CTX_FUNCS)
     g.context(0xf900_0000, 3, CTX_GLOBALS)
-    g.r3(0xaa00_0000, 6, 31, 5)
     g.r3(0xaa00_0000, 19, 31, 2)
     g.r3(0xaa00_0000, 10, 31, 3)
     g.r3(0xaa00_0000, 3, 31, 1)
@@ -1995,8 +2230,7 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     let here = g.here()
     g.put(0x1000_0007)
     g.aim(here, 0)
-    g.context(0xf940_0000, 16, CTX_PC)
-    g.r3(0xb860_7800, 16, 6, 16)
+    g.context(0xf940_0000, 16, CTX_ENTRY)
     g.r3(0x8b00_0000, 16, 16, 7)
     // x17 stays, as a function that starts needs it. At a landing the frame has to be the function's that returned, and the result in both registers. The function may
     // have been the host's, which has no frame, so this looks whether the stack has its first slot.
@@ -2004,6 +2238,12 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     entry * 4
 }
 
+/// Whether the loop at pc is one for ALIGN. The loops before number l start before pc.
+priv fn Gen.tight(g: Gen, l: u64, pc: u64) -> bool {
+    let k = l
+    while k < g.loops.len() && g.loops[k].from < pc { k += 1 }
+    k < g.loops.len() && g.loops[k].from == pc && g.loops[k].to - pc <= TIGHT && (k + 1 == g.loops.len() || g.loops[k + 1].from >= g.loops[k].to)
+}
 /// The code of all instructions of the function from g.start to `end`, with the regions that it has.
 priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
     g.forget()
@@ -2053,7 +2293,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         } else if label { g.meet(pc, falls) }
         if r < g.regions.len() && g.regions[r].from == pc {
             g.forget()
-            if !g.landed && !direct { g.at[pc] = lo(g.here() * 4) }
+            if !g.landed && !direct { g.at[pc - g.start] = lo(g.here() * 4) }
             let e = g.regions[r]
             r += 1
             g.zone = lo(r)
@@ -2067,7 +2307,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
             if g.outside {
                 // Behind an instruction that doesn't go on, only jumps come here, with what they have in registers.
                 if falls || (g.held.is_empty() && g.floats.is_empty()) {
-                    if !g.landed { g.at[pc] = lo((if falls { from_outside } else { g.here() }) * 4) }
+                    if !g.landed { g.at[pc - g.start] = lo((if falls { from_outside } else { g.here() }) * 4) }
                     g.load_pins(g.zone, pc)
                 }
             } else if l < g.loops.len() && g.loops[l].from == pc {
@@ -2075,9 +2315,11 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
             }
         } else if !g.landed && g.held.is_empty() && g.floats.is_empty() {
             // Fresh from a call, a jump or a step, too.
-            g.at[pc] = lo(g.here() * 4)
+            g.at[pc - g.start] = lo(g.here() * 4)
         } else if g.labels[pc - g.start] == BACK && !g.landed { again.push(Fix { at: 0, pc, how: 0 }) }
-        if label { g.labels[pc - g.start] = lo(g.here() * 4) }
+        if g.labels[pc - g.start] == BACK && g.tight(l, pc) { while g.here() % ALIGN != 0 { g.put(0xd503_201f) } }
+        // The way in from outside goes there too.
+        if label || direct { g.labels[pc - g.start] = lo(g.here() * 4) }
         g.outside = false
         g.landed = false
         g.pc = pc
@@ -2104,7 +2346,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
     g.place_exits()
     // After a stop in a region the machine code goes on at the next loop.
     for f in again {
-        g.at[f.pc] = lo(g.here() * 4)
+        g.at[f.pc - g.start] = lo(g.here() * 4)
         g.forget()
         if f.zone != 0 { g.load_pins(f.zone, f.pc) }
         let _ = g.bring_back(f.pc)
@@ -2119,12 +2361,16 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     g.start = start
     g.jumps.clear()
     g.scan = false
+    g.rests.clear()
     let pc = start
     while pc < end {
         let w = m.code[pc]
         let next = pc + length(w)
         match byte_of(w) {
-            OP_JUMP | OP_BR_IF | OP_BR_UNLESS => g.label(next, w >> 32)
+            OP_JUMP | OP_BR_IF | OP_BR_UNLESS => {
+                if !g.small && byte_of(w) == OP_JUMP && w >> 32 == next { g.rests.push(lo(pc)) }
+                g.label(next, w >> 32)
+            }
             OP_BR_TABLE => for i in 0..w >> 32 { g.label(next, m.code[pc + 1 + i] & 0xffff_ffff) }
             x if x >= OP_BR32 => g.label(next, m.code[pc + 1] & 0xffff_ffff)
             _ => {}
@@ -2132,10 +2378,14 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
         pc = next
     }
     g.uses.clear()
+    g.numbers.clear()
+    g.numbers_held.clear()
     g.loops.clear()
     g.regions.clear()
     g.pins.clear()
     g.live.find(m, start, end)
+    g.at.clear()
+    for _ in start..end { g.at.push(0) }
     let code = g.here()
     let calls = g.calls.len()
     g.steps.clear()
@@ -2160,7 +2410,7 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     }
     if g.here() > MOST_CODE { return false }
     for f in g.fixes {
-        let to = if f.how >= INTO { lo(g.landed_at(g.at[f.pc]) * 4) } else { g.labels[f.pc - start] }
+        let to = if f.how >= INTO { lo(g.landed_at(g.at[f.pc - start]) * 4) } else { g.labels[f.pc - start] }
         match f.how % INTO {
             FAR_JUMP => g.code[f.at - g.base] |= far_by(f.at, to.to_u64() / 4)
             NEAR_JUMP => g.aim(f.at, to.to_u64() / 4)
@@ -2171,23 +2421,15 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     // The frame has room for every slot that the code uses, as the validator counted it.
     !g.lost && g.top.to_u64() < m.code[start] >> 48
 }
-/// The code of a function for the interpreter: its start, for calls, and what the calls in it return to.
+/// The code of a function for the interpreter: its start, for calls. The interpreter makes the calls in it, so they return to
+/// `outer`, as all that enters it does.
 priv fn Gen.leave_whole(mut g: Gen, m: Module, end: u64) {
     g.natives[g.f] = lo(g.here())
     let which = in_registers(m.types[m.funcs[g.f]])
     for i in 0..lo(ARGUMENTS) { if which >> i & 1 != 0 { g.write(ARGUMENT + i, i) } }
     g.constant(16, g.start)
     g.put(0x1400_0000 | far_by(g.here(), g.leave_function))
-    for pc in g.start..end { g.at[pc] = lo(g.outer * 4) }
-    let pc = g.start
-    while pc < end {
-        let w = m.code[pc]
-        pc += length(w)
-        if byte_of(w) != OP_CALL && byte_of(w) != OP_CALL_INDIRECT { continue }
-        g.land(pc, lo(w >> 16) & 0xffff, IN_FRAME)
-        g.constant(16, pc)
-        g.put(0x1400_0000 | far_by(g.here(), g.leave_rest))
-    }
+    for i in 0..end - g.start { g.at[i] = lo(g.outer * 4) }
 }
 priv fn Gen.label(mut g: Gen, end: u64, to: u64) {
     g.jumps.push(Jump { end, to })
@@ -2204,7 +2446,8 @@ priv fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
     g.edges.clear()
     g.ways.clear()
     g.lost = false
-    for pc in g.start..end { g.at[pc] = 0 }
+    g.unsure.clear()
+    for i in 0..end - g.start { g.at[i] = 0 }
 }
 
 /// Gives `out` the code up to the end of function f, with the calls of functions that have their code.
@@ -2220,23 +2463,47 @@ priv fn Gen.hand_over(mut g: Gen, f: u64, out: (u64, [u32]) -> () from { out }) 
     g.calls.truncate(left)
     g.known = left
     out(g.base * 4, g.code.view_of())
+    if !g.unsure.is_empty() { out((MOST_CODE + g.listed) * 4, g.unsure.view_of()) }
+    g.listed += g.unsure.len()
+    g.unsure.clear()
     g.base += g.code.len()
     g.code.clear()
 }
 
+/// Makes the lists long enough for most of the largest function, as the system often keeps the memory that a list leaves
+/// behind when it grows.
+priv fn Gen.room(mut g: Gen, m: Module) {
+    let most: u64 = 0
+    for f in m.imported_funcs.to_u64()..m.entries.len() {
+        let end = if f + 1 < m.entries.len() { m.entries[f + 1].to_u64() } else { m.code.len() }
+        most = std.num.max(most, end - m.entries[f].to_u64())
+    }
+    most = std.num.min(most, MOST_LIVE)
+    g.at.reserve(most)
+    g.labels.reserve(most)
+    g.waiting.reserve(most)
+    g.live.pcs.reserve(most)
+    g.live.bits.reserve(most)
+    g.code.reserve(most * 5)
+    g.uses.reserve(most)
+    g.fixes.reserve(most / 3)
+    g.exits.reserve(most / 3)
+    g.owing.reserve(most / 2)
+    g.kept.reserve(most / 2)
+    g.states.reserve(most / 4)
+    g.jumps.reserve(most / 3)
+}
+
 /// Makes machine code for the module, as long as `go_on` says so. `out` gets it in pieces: where one goes, in bytes, and
-/// its words. Later pieces may replace words of those before. None if it was stopped, or if the module is too large.
-pub fn generate_arm64(m: Module, go_on: () -> bool from { go_on }, out: (u64, [u32]) -> () from { out }) -> Option<Machine> {
+/// its words. Later pieces may replace words of those before. None if it was stopped, or if the module is too large. With
+/// `unchecked` loads and stores aren't checked: what follows the memory has to be protected, and a signal's handler has to
+/// go on where the list at `HEADER` says.
+pub fn generate_arm64(m: Module, unchecked: bool, go_on: () -> bool from { go_on }, out: (u64, [u32]) -> () from { out }) -> Option<Machine> {
     if m.code.len() > MOST_CODE { return .None }
-    let g = Gen {}
-    g.at = Vec.filled<u32>(m.code.len() + 1, 0)
+    let g = Gen { unchecked }
+    let places = Places.new(m)
+    g.room(m)
     let entry = g.frame()
-    // The word at 0 is where the first function returns to.
-    g.at[0] = lo(g.here() * 4)
-    g.put(DOWN)
-    g.constant(16, 1)
-    g.constant(17, WHY_DONE.to_u64())
-    g.put(0x1400_0000 | far_by(g.here(), g.leave + 1))
     let first = m.imported_funcs.to_u64()
     g.natives = Vec.filled<u32>(m.funcs.len(), 0)
     g.hand_over(0, out)
@@ -2250,12 +2517,15 @@ pub fn generate_arm64(m: Module, go_on: () -> bool from { go_on }, out: (u64, [u
             if !go_on() { return .None }
         }
         g.f = f.to_u32()
-        if !g.function(m, start, end) || g.here() > MOST_CODE { return .None }
+        if !g.function(m, start, end) || g.here() > MOST_CODE || g.listed + g.unsure.len() > MOST_CODE { return .None }
+        places.add(start, g.at.view_of())
         g.hand_over(f, out)
     }
     // Calls of functions that came later.
     for f in g.calls { out(f.at * 4, [0x9400_0000 | far_by(f.at, g.natives[f.pc].to_u64())]) }
     let funcs: Vec<u64> = []
-    for f in 0..m.funcs.len() { funcs.push(m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() * 4 << 32)) }
-    .Some(Machine { size: g.here() * 4, at: std.mem.take(mut g.at), funcs: move funcs, entry })
+    for f in 0..m.funcs.len() { funcs.push(if g.natives[f] == 0 { NO_CODE } else { m.same[m.funcs[f]].to_u64() | (g.natives[f].to_u64() * 4 << 32) }) }
+    if unchecked { out(HEADER * 4, [UNCHECKED, lo(MOST_CODE), lo(g.listed / 2)]) }
+    places.done()
+    .Some(Machine { size: g.here() * 4, listed: g.listed * 4, places: move places, funcs: move funcs, entry })
 }

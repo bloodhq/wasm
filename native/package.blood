@@ -5,7 +5,7 @@ Package {
     caps: []
     deps: [Dep { name: "wasm", caps: [] }]
     ffi: Ffi {
-        symbols: ["wasm_native_*", "@indirect"]
+        symbols: ["wasm_native_*", "mprotect", "sigaction", "dlsym", "@indirect"]
         common: Link { c_sources: ["host.c"] }
     }
 }

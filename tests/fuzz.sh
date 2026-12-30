@@ -3,7 +3,7 @@
 # tests/fuzz.sh [seed]: another seed gives other modules. Everything it makes is in build/fuzz.d.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+blood=${BLOOD:-$HOME/.plasma/bin/plasma}; [ -x "$blood" ] || blood=$(command -v "$blood" || echo blood)
 seed=${1:-0} out=build/fuzz.d spec=${BLOOD_WASM_SPEC:-build/spec} failed=0
 [ -d "$spec/v2" ] || { echo "run tests/spec.sh first"; exit 2; }
 rm -rf "$out"; mkdir -p "$out"/{made,bent}
@@ -28,10 +28,33 @@ seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i
 find "$out/joins" -name '*.wasm' | sort >"$out/joins.list"
 ${RUN:-} build/fuzz run "$out/joins.list" >"$out/joins.ours" & ours=$!
 ${RUN:-} build/fuzz --compile run "$out/joins.list" >"$out/joins.compiled" & compiled=$!
+${RUN:-} build/fuzz --unchecked run "$out/joins.list" >"$out/joins.unchecked" & unchecked=$!
 node tests/fuzz/run.mjs "$out/joins.list" >"$out/joins.v8"
-wait $ours; wait $compiled
+wait $ours; wait $compiled; wait $unchecked
 # The memory isn't exported, so V8 doesn't show it.
-if cmp "$out/joins.ours" "$out/joins.compiled" && diff <(grep -v '^  memory' "$out/joins.ours") "$out/joins.v8" >"$out/joins.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/joins.ours") calls do the same"; else echo "FAILED: see $out/joins.diff"; failed=1; fi
+if cmp "$out/joins.ours" "$out/joins.compiled" && cmp "$out/joins.ours" "$out/joins.unchecked" && diff <(grep -v '^  memory' "$out/joins.ours") "$out/joins.v8" >"$out/joins.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/joins.ours") calls do the same"; else echo "FAILED: see $out/joins.diff"; failed=1; fi
+
+echo "3,000 modules with loads and stores near the memory's ends, here and in V8"
+mkdir "$out/memory"
+seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/memory"
+find "$out/memory" -name '*.wasm' | sort >"$out/memory.list"
+${RUN:-} build/fuzz run "$out/memory.list" >"$out/memory.ours" & ours=$!
+${RUN:-} build/fuzz --compile run "$out/memory.list" >"$out/memory.compiled" & compiled=$!
+${RUN:-} build/fuzz --unchecked run "$out/memory.list" >"$out/memory.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/memory.list" >"$out/memory.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/memory.ours" "$out/memory.compiled" && cmp "$out/memory.ours" "$out/memory.unchecked" && cmp "$out/memory.ours" "$out/memory.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/memory.ours") calls do the same"; else echo "FAILED: see $out/memory.*"; failed=1; fi
+
+echo "3,000 modules with constants in loops, here and in V8"
+mkdir "$out/numbers"
+seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/numbers.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/numbers"
+find "$out/numbers" -name '*.wasm' | sort >"$out/numbers.list"
+${RUN:-} build/fuzz run "$out/numbers.list" >"$out/numbers.ours" & ours=$!
+${RUN:-} build/fuzz --compile run "$out/numbers.list" >"$out/numbers.compiled" & compiled=$!
+${RUN:-} build/fuzz --unchecked run "$out/numbers.list" >"$out/numbers.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/numbers.list" >"$out/numbers.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/numbers.ours" "$out/numbers.compiled" && cmp "$out/numbers.ours" "$out/numbers.unchecked" && cmp "$out/numbers.ours" "$out/numbers.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/numbers.ours") calls do the same"; else echo "FAILED: see $out/numbers.*"; failed=1; fi
 
 echo "1,000 modules with loops, calls, many memory accesses and steps of the interpreter, here and in V8"
 mkdir "$out/shapes"
