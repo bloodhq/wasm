@@ -93,8 +93,8 @@ priv fn Reader.value_types(mut r: Reader, b: [u8]) -> Vec<u8> fails { Bad } {
     for _ in 0..n { out.push(r.value_type(b)?) }
     out
 }
-priv fn Reader.limits(mut r: Reader, b: [u8], most: u64, what: str) -> Limits fails { Bad } {
-    let flag = r.byte(b)?
+priv fn Reader.limits(mut r: Reader, b: [u8], most: u64, what: str) -> Limits fails { Bad } { r.limits_of(b, r.byte(b)?, most, what)? }
+priv fn Reader.limits_of(mut r: Reader, b: [u8], flag: u8, most: u64, what: str) -> Limits fails { Bad } {
     if flag == 2 || flag == 3 { fail bad("shared memory isn't supported") }
     if flag > 1 { fail Bad { msg: "invalid limits flags 0x${hex(flag)}" } }
     let l = Limits { min: r.u32(b)?.to_u64() }
@@ -107,7 +107,20 @@ priv fn Reader.limits(mut r: Reader, b: [u8], most: u64, what: str) -> Limits fa
     if l.min > most { fail Bad { msg: "initial $what size (${l.min}) is larger than the limit ($most)" } }
     l
 }
-priv fn Reader.memory(mut r: Reader, b: [u8]) -> Extern fails { Bad } { Extern { kind: MEMORY, limits: r.limits(b, MAX_PAGES, "memory")? } }
+priv fn Reader.memory(mut r: Reader, b: [u8]) -> Extern fails { Bad } {
+    // Bit 3 of the flags says that the page's size comes after the limits, as a power of 2.
+    let flag = r.byte(b)?
+    let custom = flag & 0xf8 == 8
+    let limits = r.limits_of(b, if custom { flag & 7 } else { flag }, if custom { std.u32.MAX.to_u64() } else { MAX_PAGES }, "memory")?
+    if custom {
+        match r.u32(b)? {
+            0 => { limits.page = 1 }
+            16 => if limits.min > MAX_PAGES || limits.max > MAX_PAGES { fail Bad { msg: "memory size is larger than the limit ($MAX_PAGES)" } }
+            _ => fail bad("invalid custom page size")
+        }
+    }
+    Extern { kind: MEMORY, limits }
+}
 priv fn Reader.table(mut r: Reader, b: [u8]) -> Extern fails { Bad } {
     let typ = r.ref_type(b)?
     Extern { kind: TABLE, typ, limits: r.limits(b, std.u32.MAX.to_u64(), "table")? }

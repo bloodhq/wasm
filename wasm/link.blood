@@ -51,7 +51,7 @@ pub fn Store.give(s: Store, m: u32, i: u64, item: Item) -> Given fails { Bad } {
     }
     if kind != im.kind { fail Bad { msg: "${kind_name(im.kind)} import is given a ${kind_name(kind)}" } }
     let fault = s.import_fault(s.module(m), im, given, typ, mutable)
-    if fault == "" && item is .Memory(d) { fault = if !s.memories[d].here { "the memory is in use" } else { pages_fault(s.memories[d].data.len() / PAGE, im.limits) } }
+    if fault == "" && item is .Memory(d) { fault = if !s.memories[d].here { "the memory is in use" } else { pages_fault(s.memories[d].data.len() / s.memories[d].limits.page, im.limits) } }
     if fault != "" { fail Bad { msg: fault } }
     given
 }

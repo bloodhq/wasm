@@ -2,8 +2,8 @@
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls and extended constant
-expressions. It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
+The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls, extended constant
+expressions and [custom page sizes](https://github.com/WebAssembly/custom-page-sizes). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
 ## Install
@@ -127,7 +127,8 @@ part of what is generated, so a mistake in the compiler could let a module reach
 follows the memory is protected there, and a handler of SIGBUS turns an access to it into a trap. The handler is installed for
 the whole process and passes on every other SIGBUS to the handler there was. In such a store only `grow_memory` may make a
 memory's `data` longer, and only `take_memory` may move it out of the store. With `BLOOD_RT_SCRUB=1` such a program stops with a
-SIGBUS. `wasi.Options` has `reserve` too.
+SIGBUS. `wasi.Options` has `reserve` too. A module whose
+memory has pages of 1 byte keeps the checks, as such a memory can end anywhere.
 
 `wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
 
@@ -196,7 +197,7 @@ tests/wasi.sh
 ```
 
 `tests/spec.sh` fetches WebAssembly's own tests at fixed commits and runs them. It needs `wast2json` from wabt. Results on
-2026-12-28:
+2026-12-28, and on 2026-12-29 for the last row:
 
 | Tests | Files | Passed | Failed | Skipped |
 |---|---|---|---|---|
@@ -204,9 +205,13 @@ tests/wasi.sh
 | Version 2 | 148 | 52,915 | 0 | 1,091 |
 | Tail calls | 2 | 108 | 0 | 11 |
 | Extended constant expressions | 3 | 287 | 0 | 3 |
+| Custom page sizes | 2 | 61 | 0 | 3 |
 
 The skipped ones test the text format, which the runtime doesn't read, except for 12 of version 1 that version 2 changed;
 `CHANGED` in [spec/main.blood](spec/main.blood) lists those.
+
+The tests of custom page sizes are changed where a module has two memories, which the runtime doesn't support: `tests/spec.sh`
+says how.
 
 `tests/wasi.sh` needs zig, Go, Rust with the target `wasm32-wasip1`, wat2wasm and wasmtime. It compares a C program, a Go program,
 a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out of the granted folders.

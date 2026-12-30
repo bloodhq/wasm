@@ -8,8 +8,8 @@ namespace fuzz
 // numbers of the first case and the one after the last; the number decides everything about a case. With FOLDER, the
 // cases are written there instead.
 
-/// Pages a memory may have.
-const PAGES: u64 = 1000
+/// Bytes a memory may have.
+const MOST: u64 = 1000 * wasm.PAGE
 const ELEMENTS: u64 = 100_000
 
 /// xorshift, the same in run.mjs.
@@ -68,8 +68,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<R
             .Memory(_) => break .Some(.Err("away"))
             .Host { base, .. } => t.stack[base] = 0
             .Grow { memory, pages, to } => {
-                let had = s.memories[memory].data.len() / wasm.PAGE
-                t.stack[to] = if had + pages > PAGES { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
+                t.stack[to] = if s.memories[memory].data.len() + pages * s.memories[memory].limits.page > MOST { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
             }
         }
     }
@@ -102,7 +101,7 @@ fn hash(b: [u8]) -> u32 {
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
 priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, between: u64, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
-    if !m.memories.is_empty() && m.memories[0].limits.min > PAGES { return true }
+    if !m.memories.is_empty() && m.memories[0].limits.min * m.memories[0].limits.page > MOST { return true }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
         if im.ext.kind != wasm.FUNCTION { return true }

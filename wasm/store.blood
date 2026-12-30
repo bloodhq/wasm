@@ -175,10 +175,12 @@ priv fn Store.new_table(mut s: Store, typ: u8, limits: Limits) -> u32 {
 priv fn Store.new_memory(mut s: Store, limits: Limits, owner: u32) -> u32 {
     // Room to grow by some pages without copying, which would make the system provide all of the memory. The room itself
     // takes none until it is used.
-    let most = if limits.has_max { limits.max } else { MAX_PAGES }
-    let room = std.num.min(limits.min + std.num.clamp(limits.min, 16, 256), std.num.max(limits.min, most))
-    let data = Vec.zeroed_u8(if s.reserve { ROOM } else { room * PAGE })
-    data.truncate(limits.min * PAGE)
+    let size = limits.min * limits.page
+    let most = (if limits.has_max { limits.max } else { limits.most() }) * limits.page
+    let room = std.num.min(size + std.num.clamp(size, 16 * limits.page, 256 * PAGE), std.num.max(size, most))
+    // Code without checks needs a memory that ends where one of the system's pages does.
+    let data = Vec.zeroed_u8(if s.reserve && limits.page == PAGE { ROOM } else { room })
+    data.truncate(size)
     let d = MemoryData { data: move data, limits, owner }
     if s.free_memories.try_pop() is .Some(i) {
         s.memories[i] = move d
@@ -358,7 +360,7 @@ priv fn Store.constant(s: Store, i: u32, ops: [ConstOp]) -> (u64, u64) {
 /// The most pages a memory may have.
 pub fn Store.most_pages(s: Store, d: u32) -> u64 {
     let l = s.memories[d].limits
-    if l.has_max { l.max } else { MAX_PAGES }
+    if l.has_max { l.max } else { l.most() }
 }
 /// Takes a memory's bytes out of the store without copying them, so that something else can use them, or none if they are out
 /// already. Code that needs them stops with `Event.Memory` until `put_memory`. They may be changed, but not made longer or
@@ -380,14 +382,15 @@ pub fn Store.put_memory(mut s: Store, d: u32, move data: Vec<u8>) -> bool {
 /// Grows a memory that is here, unless that passes its maximum. Returns the pages it had.
 pub fn Store.grow_memory(mut s: Store, d: u32, pages: u64) -> Option<u64> {
     if !s.memories[d].here { return .None }
-    let had = s.memories[d].data.len() / PAGE
+    let page = s.memories[d].limits.page
+    let had = s.memories[d].data.len() / page
     if had + pages > s.most_pages(d) { return .None }
-    let size = (had + pages) * PAGE
+    let size = (had + pages) * page
     if size > s.memories[d].open {
         // What comes next is protected still.
         let data = Vec.zeroed_u8(ROOM)
         data.truncate(size)
-        data.copy_from_slice(0, s.memories[d].data, 0, had * PAGE)
+        data.copy_from_slice(0, s.memories[d].data, 0, had * page)
         s.memories[d].data = move data
         s.memories[d].open = ROOM
     }
@@ -724,6 +727,7 @@ pub fn Store.import_fault(s: Store, m: Module, im: Extern, g: Given, typ: u8, mu
         }
         .Memory(d) => {
             // The bytes of a memory in use may be with the host: its size is asked there. See `pages_fault`.
+            if s.memories[d].limits.page != im.limits.page { return "imported memory has another page size" }
             maximum_fault("memory", s.memories[d].limits, im.limits)
         }
         .Global(_) => global_fault(im, typ, mutable)

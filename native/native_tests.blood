@@ -260,7 +260,7 @@ fn grown(mut s: wasm.Store, codes: Codes, inst: u32, x: u64, most: u64) -> Resul
             .Done => break .Ok(t.stack[0])
             .Trap(why) => break .Err(why)
             .Grow { memory, pages, to } => {
-                let had = s.memories[memory].data.len() / wasm.PAGE
+                let had = s.memories[memory].data.len() / s.memories[memory].limits.page
                 t.stack[to] = if had + pages > most { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
             }
             _ => {}
@@ -328,4 +328,41 @@ test "native: memories that grow" {
         // Without address space the module is interpreted.
         memories_that_grow(true, false)?
     }
+}
+
+/// (memory 3 0xffffffff (pagesize 1)) (func (export "f") (param i64) (result i64) grows the memory by the bytes in the upper half,
+/// if any: the size before that and, in the lower half, the size now. Otherwise it stores and loads 2 bytes at the address.
+const BYTES: str = "0061736d0100000001060160017e017e030201000509010903ffffffff0f00070501016600000a2f012d00200042208842005204402000422088a74000ad4220863f00ad840f0b2000a74281043d01002000a73301000b"
+priv fn a_memory_with_pages_of_1_byte(compile: bool, reserve: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if compile && !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(BYTES)?
+    let m = wasm.compile(b, 0)?
+    let code: Option<Code> = if !compile { .None } else if reserve { compile_unchecked(m) { => true } } else { native.compile(m) { => true } }
+    let s = wasm.Store { reserve }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    if code is .Some(c) { codes.set(k, move c) } else { assert !compile }
+    let inst = s.instantiate(k, []).0
+    let d = s.instances[inst].memory
+    let one: u64 = 1 << 32
+    let all: u64 = 0xffff_ffff
+    let size: u64 = 3
+    // To an odd size, across a page of the system's and to the largest size there is.
+    for by in [1u64, 13, 16384, 100_000, 0xffff_ffff - 116_401] {
+        assert s.memories[d].data.len() == size
+        assert grown(mut s, codes, inst, size - 2, all) is .Ok(0x0201)
+        assert grown(mut s, codes, inst, size - 1, all) is .Err(wasm.TRAP_MEMORY)
+        assert grown(mut s, codes, inst, all, all) is .Err(wasm.TRAP_MEMORY)
+        assert grown(mut s, codes, inst, by << 32, all) is .Ok(x) && x == size << 32 | (size + by)
+        size += by
+    }
+    assert size == all
+    assert grown(mut s, codes, inst, one, all) is .Ok(x) && x == all << 32 | all
+    assert grown(mut s, codes, inst, all - 2, all) is .Ok(0x0201)
+    assert grown(mut s, codes, inst, all - 1, all) is .Err(wasm.TRAP_MEMORY)
+}
+test "native: a memory with pages of 1 byte" {
+    provide { Machine } { for reserve in [false, true] { for compile in [false, true] { a_memory_with_pages_of_1_byte(compile, reserve)? } } }
 }

@@ -37,7 +37,11 @@ pub struct Limits {
     pub min: u64 = 0
     pub max: u64 = 0
     pub has_max: bool = false
+    /// The bytes of a memory's page: `PAGE` or 1.
+    pub page: u64 = PAGE
 }
+/// The most pages that a memory can have.
+pub fn Limits.most(l: Limits) -> u64 { if l.page == PAGE { MAX_PAGES } else { std.u32.MAX.to_u64() } }
 
 /// What an import, a table, a memory or a global is.
 @derive(Copy)

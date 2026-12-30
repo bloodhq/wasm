@@ -392,7 +392,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
         if compile { let _ = args.try_remove(0) }
         let root = args[0]
         let failed = false
-        for set in ["v1", "v2", "tail-call", "extended-const"] {
+        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes"] {
             if args.len() > 1 && args[1] != set { continue }
             let dir = std.path.join(root, set)
             let names: Vec<str> = []

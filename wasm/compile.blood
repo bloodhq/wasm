@@ -1232,7 +1232,7 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
             t.zero_byte(mut r, b)?
             t.memory(m)?
             let to = t.push(I32)?
-            t.define(word(OP_MEMORY_SIZE, to, 0, 0))
+            t.define(word(OP_MEMORY_SIZE, to, if m.memories[0].limits.page == 1 { 0 } else { 16 }, 0))
         }
         0x40 => {
             t.zero_byte(mut r, b)?

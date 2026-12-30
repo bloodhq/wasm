@@ -2001,9 +2001,14 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         }
         OP_MEMORY_SIZE => {
             let d = g.dest(a)
-            // The limit for 1 byte is one too low if there are 4 GB.
-            g.add(d, 2, 1, true)
-            g.r2(0xd350_fc00, d, d)
+            if (w >> 32) & 0xffff == 0 {
+                // Pages of 1 byte, of which there are less than 4 GB.
+                g.r3(0xaa00_0000, d, 31, 2)
+            } else {
+                // The limit for 1 byte is one too low if there are 4 GB.
+                g.add(d, 2, 1, true)
+                g.r2(0xd350_fc00, d, d)
+            }
             g.set(a, d, CLEAN)
         }
         OP_TRUNC_SAT => {

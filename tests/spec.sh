@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs WebAssembly's own tests. The first run fetches them (four commits, named below) and turns them into JSON and
+# Runs WebAssembly's own tests. The first run fetches them (five commits, named below) and turns them into JSON and
 # .wasm files with wast2json, from the package wabt. They are kept in $BLOOD_WASM_SPEC, or build/spec.
 #
 #   tests/spec.sh             the counts for each set and file with a failure or skip
@@ -14,7 +14,8 @@ mkdir -p "$dir"
 sets="v1 spec 977f97014c962f7bd1291fcc6d28b41a924882bf * --disable-bulk-memory --disable-reference-types --disable-simd --disable-multi-value --disable-sign-extension --disable-saturating-float-to-int --no-check
 v2 spec fffc6e12fa454e475455a7b58d3b5dc343980c10 *
 tail-call tail-call a6003d06aefef41e20a3e36fe2e500062555c895 return_call* --enable-tail-call
-extended-const extended-const 8d4f6aa2b00a8e7c0174410028625c6a176db8a1 {global,data,elem} --enable-extended-const"
+extended-const extended-const 8d4f6aa2b00a8e7c0174410028625c6a176db8a1 {global,data,elem} --enable-extended-const
+page-sizes custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b custom-page-sizes/custom-page-sizes* --enable-custom-page-sizes"
 
 fetch() {
     set=$1 repo=$2 commit=$3 files=$4 options=$5
@@ -32,6 +33,10 @@ fetch() {
             # Version 1 wrote these two in a way wast2json doesn't read. The type written here may be the wrong one: the
             # runner goes by the function's, and --no-check leaves it alone.
             perl -pi -e 's/^\(assert_return_(canonical|arithmetic)_nan (.*)\)\s*$/(assert_return $2 (f64.const nan:$1))\n/' "$f"
+        fi
+        if [ "$set" = page-sizes ]; then
+            # Modules with two memories, which the runtime doesn't have: one is taken out, the other becomes two modules.
+            perl -0pi -e 's/;; Can copy between.*?(?=;; Can link together)//s; s/^\(module \$m\n(.*?)\n(.*?)\n\)\n\(register "m" \$m\)/(module\n$1)\n(register "m")\n(module\n$2)\n(register "large")/msg; s/"m" "large-pages/"large" "large-pages/g' "$f"
         fi
         # shellcheck disable=SC2086
         if ! wast2json $options "$f" -o "$dir/$set/$name.json" >"$dir/$set/$name.log" 2>&1; then

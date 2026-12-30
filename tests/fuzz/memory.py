@@ -1,13 +1,19 @@
-"""A module whose loads and stores are near each other and near the ends of the memory, from a seed: text for wasm-tools."""
+"""A module whose loads and stores are near each other and near the ends of the memory, from a seed: text for wasm-tools.
+memory.py SEED pages: the memory has pages of 1 byte, and any number of them."""
 import random,sys
 R=random.Random(int(sys.argv[1]))
+PAGES=len(sys.argv)>2
+S=R.choice([R.randrange(1,20),R.randrange(1,5000),65536+R.randrange(-9,10),R.randrange(1,300000)]) if PAGES else 65536
 LOADS=[('i32.load',4),('i64.load',8),('i32.load8_u',1),('i32.load8_s',1),('i32.load16_u',2),('i64.load32_s',4),('f64.load',8),('f32.load',4)]
 STORES=[('i32.store',4,'i32'),('i64.store',8,'i64'),('i32.store8',1,'i32'),('i32.store16',2,'i32'),('f64.store',8,'f64')]
 near=lambda: R.choice([0,0,4,8,16,24,R.randrange(64),R.randrange(1100),R.randrange(5000)])
+if PAGES:
+    far=near
+    near=lambda: far()%(S//8+1)
 def start():
     k=R.randrange(10)
-    if k<4: return R.randrange(0,60000,4)
-    if k<7: return 65536-near()-R.randrange(12)
+    if k<4: return R.randrange(0,S if PAGES else 60000,1 if PAGES else 4)
+    if k<7: return S-near()-R.randrange(12)
     if k<9: return -near()-R.randrange(3)
     return near()
 def address(b):
@@ -45,4 +51,5 @@ fs=' '.join(f"(func $g{i} (param i32 i32 i32 i32) (result i64) (local i64 i32 i3
 es=' '.join(f'(func (export "f{i}") (result i64) (call $g{i} {" ".join(f"(i32.const {start()})" for _ in range(3))} (i32.const 0)))' for i in range(n))
 data=''.join('\\%02x'%R.randrange(256) for _ in range(256))
 h='(func $h (param i32 i32 i32) (result i32) (local i32) (local.set 3 (i32.add (local.get 0) (local.get 2))) (if (result i32) (i32.and (local.get 1) (i32.const 4)) (then (local.get 3)) (else (i32.sub (local.get 0) (local.get 2)))))'
-print(f'(module (memory (export "m") 1) (data (i32.const 0) "{data}") (data (i32.const 65280) "{data}") {h} {fs} {es})')
+if PAGES: print(f'(module (memory (export "m") {S} (pagesize 1)) (data (i32.const 0) "{data[:3*min(S,256)]}") {h} {fs} {es})')
+else: print(f'(module (memory (export "m") 1) (data (i32.const 0) "{data}") (data (i32.const 65280) "{data}") {h} {fs} {es})')

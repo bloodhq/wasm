@@ -34,8 +34,10 @@ pub fn supported() -> bool { std.os.target_os() == 1 }
 pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } { make(m, false, go_on) }
 /// The same without checks at loads and stores, which is faster. What follows the memory is protected instead, and a handler
 /// of SIGBUS turns failures into traps. It passes on others to the handler there was. Only for a store with `reserve`: with
-/// a memory from elsewhere the module is interpreted.
+/// a memory from elsewhere the module is interpreted. A module whose memory has pages of 1 byte gets checks, as its memory can
+/// end anywhere.
 pub fn compile_unchecked(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+    if !m.memories.is_empty() && m.memories[0].limits.page != wasm.PAGE { return make(m, false, go_on) }
     if !supported() || !handle_faults() { return .None }
     make(m, true, go_on)
 }

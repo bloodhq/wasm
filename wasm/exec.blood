@@ -324,7 +324,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                 why = TRAP_UNREACHABLE
                 break
             }
-            30 => regs[a] = size >> 16
+            30 => regs[a] = size >> ((w >> 32) & 63)
             31 => {
                 p.a = a
                 p.b = lo(regs[b]).to_u64()
