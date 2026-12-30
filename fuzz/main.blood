@@ -205,7 +205,7 @@ fn damaged(b: [u8], n: u64) -> Vec<u8> {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
+    provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
         let reserve = args[0] == "--unchecked"
         let compile = reserve || args[0] == "--compile"
@@ -251,5 +251,5 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         }
         std.sys.Stdio.write_out(out.view_of())?
         0
-    } }
+    }
 }

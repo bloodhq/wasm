@@ -385,7 +385,7 @@ priv fn run_file(dir: str, name: str, compile: bool, reserve: bool, mut failures
 
 /// --compile to make machine code or --unchecked for code without checks, the folder of the converted tests, then a set and a part of a file's name if only those are wanted.
 pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
-    provide { std.Unsafe } { provide { std.sys.Host, native.Machine } {
+    provide { std.sys.Host, native.Machine } {
         let args = std.os.args()
         let reserve = args.len() > 0 && args[0] == "--unchecked"
         let compile = reserve || args.len() > 0 && args[0] == "--compile"
@@ -406,5 +406,5 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
             if sum.fail > 0 { failed = true }
         }
         if failed { 1 } else { 0 }
-    } }
+    }
 }

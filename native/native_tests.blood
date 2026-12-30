@@ -79,7 +79,7 @@ priv fn two_modules_of_a_store_with_traps(unchecked: bool) needs { Machine } fai
     assert answer(mut s, Codes {}, insts[1], 7) is .Ok(x) && x == 14
 }
 test "native: two modules of a store, with traps" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { two_modules_of_a_store_with_traps(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { two_modules_of_a_store_with_traps(unchecked)? } }
 }
 
 priv fn loops_with_slots_in_registers(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
@@ -106,7 +106,7 @@ priv fn loops_with_slots_in_registers(unchecked: bool) needs { Machine } fails {
     }
 }
 test "native: loops with slots in registers" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { loops_with_slots_in_registers(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { loops_with_slots_in_registers(unchecked)? } }
 }
 
 priv fn copies_fills_arguments_and_results(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
@@ -135,7 +135,7 @@ priv fn copies_fills_arguments_and_results(unchecked: bool) needs { Machine } fa
     assert all == 2908727227237179701
 }
 test "native: copies, fills, arguments and results" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { copies_fills_arguments_and_results(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { copies_fills_arguments_and_results(unchecked)? } }
 }
 
 priv fn values_only_in_registers_when_it_stops(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
@@ -171,7 +171,7 @@ priv fn values_only_in_registers_when_it_stops(unchecked: bool) needs { Machine 
     }
 }
 test "native: values only in registers when it stops" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { values_only_in_registers_when_it_stops(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { values_only_in_registers_when_it_stops(unchecked)? } }
 }
 
 priv fn a_join_with_a_value_in_registers_of_both_kinds(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
@@ -189,7 +189,7 @@ priv fn a_join_with_a_value_in_registers_of_both_kinds(unchecked: bool) needs { 
     assert answer(mut s, codes, inst, 0) is .Ok(x) && x == 0x3ff0_0000_0000_0000
 }
 test "native: a join with a value in registers of both kinds" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { a_join_with_a_value_in_registers_of_both_kinds(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { a_join_with_a_value_in_registers_of_both_kinds(unchecked)? } }
 }
 
 priv fn the_first_and_last_bytes_of_memories(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
@@ -218,7 +218,7 @@ priv fn the_first_and_last_bytes_of_memories(unchecked: bool) needs { Machine } 
     }
 }
 test "native: the first and last bytes of memories" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { the_first_and_last_bytes_of_memories(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { the_first_and_last_bytes_of_memories(unchecked)? } }
 }
 
 priv fn loads_near_each_other_with_one_check(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
@@ -247,7 +247,7 @@ priv fn loads_near_each_other_with_one_check(unchecked: bool) needs { Machine } 
     }
 }
 test "native: loads near each other with one check" {
-    provide { std.Unsafe } { provide { Machine } { for unchecked in [false, true] { loads_near_each_other_with_one_check(unchecked)? } } }
+    provide { Machine } { for unchecked in [false, true] { loads_near_each_other_with_one_check(unchecked)? } }
 }
 
 /// Function f with x; the host lets a memory have `most` pages.
@@ -307,11 +307,11 @@ priv fn memories_that_grow(unchecked: bool, reserve: bool) needs { Machine } fai
     assert s.grow_memory(d, 1) is .None
 }
 test "native: memories that grow" {
-    provide { std.Unsafe } { provide { Machine } {
+    provide { Machine } {
         memories_that_grow(false, false)?
         memories_that_grow(false, true)?
         memories_that_grow(true, true)?
         // Without address space the module is interpreted.
         memories_that_grow(true, false)?
-    } }
+    }
 }

@@ -4,5 +4,8 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [Dep { name: "wasm", caps: [] }]
-    ffi: Ffi { symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "pthread_jit_write_protect_np", "sys_icache_invalidate", "@indirect"] }
+    ffi: Ffi {
+        symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "pthread_jit_write_protect_np", "sys_icache_invalidate", "blood_wasm_call"]
+        common: Link { c_sources: ["call.c"], c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"] }
+    }
 }

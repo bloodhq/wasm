@@ -91,11 +91,19 @@ The package `native` compiles a module to machine code for arm64 Macs. It works 
 SIMD, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
 time limits are the same.
 
-Blood 0.0.25 refuses its unsafe code in a package fetched from another repository, so `native` only works for packages in this
-repository's workspace, as in [cmd/package.blood](cmd/package.blood):
+It isn't in v0.1.0. Until there is a release with it, name a commit of `main`, for `wasm` too:
 
 ```blood
-Dep { name: "native", caps: [], allow_ffi: true }
+Dep {
+    name: "native"
+    source: .Git {
+        url: "https://github.com/bloodhq/wasm.git"
+        rev: "the commit"
+        path: "native"
+    }
+    caps: []
+    allow_ffi: true
+}
 ```
 
 ```blood
@@ -106,7 +114,7 @@ s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, 
 ```
 
 `native.compile` gives none where it can't work, and a module without machine code is interpreted. `codes.drop()` gives the memory
-back. The caller provides `native.Machine` inside `provide { std.Unsafe }`. An app that is signed with the hardened runtime needs the
+back. The caller provides `native.Machine`. An app that is signed with the hardened runtime needs the
 entitlement `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are
 part of what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
@@ -208,6 +216,9 @@ modules are valid with `wasm-tools`.
 
 With `COMPILE=1` before them, `tests/spec.sh`, `tests/wasi.sh`, `tests/wasi-suite.sh` and `tests/slow.sh` run everything as machine
 code, with the same results. `tests/fuzz.sh` always does both.
+
+`tests/other.sh` builds [a project](tests/other/main.blood) that gets `wasm` and `native` through git, as another repository does. It
+shares a memory with a module and calls in both directions. It needs wat2wasm. With `tests/other.sh times` it also measures the calls.
 
 `tests/slow.sh` runs small modules that are made to take long, and checks that a time limit of 2 seconds stops them.
 

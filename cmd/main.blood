@@ -104,7 +104,7 @@ priv fn start(mut job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { std.sys.Host, std.os.Libc, native.Machine } {
+    provide { std.sys.Host, std.os.Libc, native.Machine } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
             std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => { return 1 } }
@@ -136,5 +136,5 @@ pub fn main() -> u8 {
                 126
             }
         }
-    } }
+    }
 }

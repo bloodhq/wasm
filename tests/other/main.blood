@@ -1,0 +1,106 @@
+namespace other
+
+// A project of its own that uses the packages `wasm` and `native` from another repository. tests/other.sh builds and runs it.
+
+struct Host {
+    s: wasm.Store
+    inst: u32 = 0
+}
+
+/// Calls an exported function, and answers the calls that it makes.
+fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u64, str> needs { native.Machine } {
+    let .Some(t) = h.s.begin(f) else { return .Err("the instance is closed") }
+    for i in 0..args.len() { t.stack[i] = args[i] }
+    let out: Result<u64, str> = loop {
+        match h.s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) }) {
+            .Done => break .Ok(t.stack[0])
+            .Trap(why) => break .Err(wasm.trap_text(why).clone())
+            .Tick => {}
+            .Memory(_) => break .Err("the memory is in use")
+            .Host { func, base, .. } => {
+                if func == 0 {
+                    t.stack[base] = t.stack[base].to_u32().wrapping_add(t.stack[base + 1].to_u32()).to_u64()
+                } else {
+                    let x = t.stack[base]
+                    let .Some(.Function(sum)) = h.s.exported(h.inst, "sum") else { break .Err("no sum") }
+                    match h.call(codes, sum, [x, x]) { .Ok(y) => { t.stack[base] = y }, .Err(e) => break .Err(move e) }
+                }
+            }
+            .Grow { memory, pages, to } => { t.stack[to] = h.s.grow_memory(memory, pages) ?? 0xffff_ffff }
+        }
+    }
+    h.s.finish(mut t)
+    out
+}
+fn Host.named(mut h: Host, codes: native.Codes, name: str, args: [u64]) -> Result<u64, str> needs { native.Machine } {
+    let .Some(.Function(f)) = h.s.exported(h.inst, name) else { return .Err("no function $name") }
+    h.call(codes, f, args)
+}
+
+priv enum Mode { Interpreter, Checked, Unchecked }
+
+priv fn try_mode(file: [u8], mode: Mode, name: str, times: bool) needs { native.Machine, std.sys.Clock, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
+    let h = Host { s: wasm.Store { reserve: mode is .Unchecked } }
+    let codes = native.Codes {}
+    defer codes.drop()
+    let m = h.s.add_module(wasm.compile(file, 1000)?)
+    let code: Option<native.Code> = match mode {
+        .Interpreter => .None
+        .Checked => native.compile(h.s.module(m), { => true })
+        .Unchecked => native.compile_unchecked(h.s.module(m), { => true })
+    }
+    if code is .Some(c) { codes.set(m, move c) } else { assert mode is .Interpreter }
+    // The host makes the memory and shares it with the module.
+    let shared = h.s.memory_alone(wasm.Limits { min: 1, max: 100, has_max: true })
+    let d = h.s.instances[shared].memory
+    let given = [h.s.give(m, 0, .Memory(d))?, wasm.Given.Host, wasm.Given.Host]
+    let (inst, trap) = h.s.instantiate(m, given)
+    assert trap == 0
+    h.inst = inst
+
+    assert h.named(codes, "sum", [40, 2]) is .Ok(42)
+    assert h.named(codes, "ask_host", [1000]) is .Ok(1000)
+    assert h.named(codes, "through", [21]) is .Ok(42)
+    // Both sides see what the other writes, also after the memory grew.
+    h.s.memories[d].data[5] = 9
+    assert h.named(codes, "raise", [10]) is .Ok(_)
+    assert h.s.memories[d].data[5] == 10
+    for pages in 2..20 {
+        assert h.named(codes, "grow", []) is .Ok(n) && n == pages
+        let len = pages * 65536
+        assert h.s.memories[d].data.len() == len && h.s.memories[d].data[len - 1] == 7
+        h.s.memories[d].data[len - 2] = 3
+        assert h.named(codes, "raise", [len]) is .Ok(_)
+        assert h.s.memories[d].data[len - 2] == 4 && h.s.memories[d].data[len - 1] == 8
+    }
+    std.sys.Stdio.write_out("ok: $name\n")?
+    if !times { return }
+
+    let .Some(.Function(sum)) = h.s.exported(inst, "sum") else { return }
+    let n: u64 = 2_000_000
+    let least: [u64; 3] = [std.u64.MAX, std.u64.MAX, std.u64.MAX]
+    for _ in 0..5 {
+        let a = std.sys.Clock.now()
+        for i in 0..n { assert h.call(codes, sum, [i, 1]) is .Ok(_) }
+        let b = std.sys.Clock.now()
+        assert h.named(codes, "ask_host", [n]) is .Ok(_)
+        let c = std.sys.Clock.now()
+        assert h.named(codes, "ask_own", [n]) is .Ok(_)
+        let e = std.sys.Clock.now()
+        least = [std.num.min(least[0], b - a), std.num.min(least[1], c - b), std.num.min(least[2], e - c)]
+    }
+    std.sys.Stdio.write_out("    a call from the host ${least[0] * 10 / n} tenths of a ns, of the host ${least[1] * 10 / n}, within the module ${least[2] * 10 / n}\n")?
+}
+
+pub fn main() fails { std.sys.IoError, wasm.Bad } {
+    provide { std.sys.Host, native.Machine } {
+        let args = std.os.args()
+        let file = std.sys.Fs.read(args[0])?
+        let times = args.len() > 1
+        try_mode(file, .Interpreter, "interpreter", times)?
+        if native.supported() {
+            try_mode(file, .Checked, "machine code", times)?
+            try_mode(file, .Unchecked, "machine code without checks", times)?
+        }
+    }
+}
