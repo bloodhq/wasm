@@ -597,8 +597,7 @@ priv fn Store.slow(mut s: Store, mut t: Task, i: u32, d: u32) -> u8 {
     let what = ((w >> 32) & 0xffff).to_u32()
     // How many elements or bytes it is about, for those that take a while.
     let many = match what {
-        SLOW_DATA_DROP | SLOW_ELEM_DROP | SLOW_TABLE_SIZE => 0
-        SLOW_TABLE_GROW => lo(t.stack[a + 1]).to_u64()
+        SLOW_DATA_DROP | SLOW_ELEM_DROP | SLOW_TABLE_SIZE | SLOW_TABLE_GROW => 0
         _ => lo(t.stack[a + 2]).to_u64()
     }
     t.place.fuel -= std.num.min(t.place.fuel, many >> 5)
@@ -608,7 +607,10 @@ priv fn Store.slow(mut s: Store, mut t: Task, i: u32, d: u32) -> u8 {
         SLOW_TABLE_SIZE => t.stack[a] = s.tables[s.instances[i].tables[x]].elems.len()
         SLOW_TABLE_GROW => {
             let n = lo(t.stack[a + 1]).to_u64()
-            t.stack[a] = s.grow_table(s.instances[i].tables[x], n, t.stack[a]) ?? 0xffff_ffff
+            let had = s.grow_table(s.instances[i].tables[x], n, t.stack[a])
+            // Growing too far fails at once.
+            if had.is_some() { t.place.fuel -= std.num.min(t.place.fuel, n >> 5) }
+            t.stack[a] = had ?? 0xffff_ffff
         }
         SLOW_TABLE_FILL => {
             let at = lo(t.stack[a]).to_u64()

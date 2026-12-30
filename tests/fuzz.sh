@@ -10,8 +10,9 @@ rm -rf "$out"; mkdir -p "$out"/{made,bent}
 "$blood" build fuzz.main -o build/fuzz
 find "$spec"/{v2,tail-call,extended-const,page-sizes} -name '*.wasm' | sort >"$out/seeds"
 
+# macOS's seq writes 1e+06 for a million without -f.
 echo "1,500 generated modules, here and in V8"
-seq $((seed * 1500 + 1)) $((seed * 1500 + 1500)) | xargs -P 4 -n 50 bash tests/fuzz/generate.sh "$out/made"
+seq -f %.0f $((seed * 1500 + 1)) $((seed * 1500 + 1500)) | xargs -P 4 -n 50 bash tests/fuzz/generate.sh "$out/made"
 find "$out/made" -name '*.wasm' | sort >"$out/made.list"
 build/fuzz run "$out/made.list" >"$out/made.ours" & ours=$!
 build/fuzz --compile run "$out/made.list" >"$out/made.compiled" & compiled=$!
@@ -24,7 +25,7 @@ if diff <(alike "$out/made.ours") <(alike "$out/made.v8") >"$out/made.diff"; the
 
 echo "3,000 modules with many branches and loops, here and in V8"
 mkdir "$out/joins"
-seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/joins.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/joins"
+seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/joins.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/joins"
 find "$out/joins" -name '*.wasm' | sort >"$out/joins.list"
 build/fuzz run "$out/joins.list" >"$out/joins.ours" & ours=$!
 build/fuzz --compile run "$out/joins.list" >"$out/joins.compiled" & compiled=$!
@@ -36,7 +37,7 @@ if cmp "$out/joins.ours" "$out/joins.compiled" && cmp "$out/joins.ours" "$out/jo
 
 echo "3,000 modules with loads and stores near the memory's ends, here and in V8"
 mkdir "$out/memory"
-seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/memory"
+seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/memory"
 find "$out/memory" -name '*.wasm' | sort >"$out/memory.list"
 build/fuzz run "$out/memory.list" >"$out/memory.ours" & ours=$!
 build/fuzz --compile run "$out/memory.list" >"$out/memory.compiled" & compiled=$!
@@ -47,7 +48,7 @@ if cmp "$out/memory.ours" "$out/memory.compiled" && cmp "$out/memory.ours" "$out
 
 echo "1,000 of these with pages of 1 byte, which V8 doesn't have, in all three modes"
 mkdir "$out/pages"
-seq $((seed * 1000 + 1)) $((seed * 1000 + 1000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" pages | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/pages"
+seq -f %.0f $((seed * 1000 + 1)) $((seed * 1000 + 1000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" pages | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/pages"
 find "$out/pages" -name '*.wasm' | sort >"$out/pages.list"
 build/fuzz run "$out/pages.list" >"$out/pages.ours" & ours=$!
 build/fuzz --compile run "$out/pages.list" >"$out/pages.compiled" & compiled=$!
@@ -57,7 +58,7 @@ if cmp "$out/pages.ours" "$out/pages.compiled" && cmp "$out/pages.ours" "$out/pa
 
 echo "3,000 modules with constants in loops, here and in V8"
 mkdir "$out/numbers"
-seq $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/numbers.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/numbers"
+seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/numbers.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/numbers"
 find "$out/numbers" -name '*.wasm' | sort >"$out/numbers.list"
 build/fuzz run "$out/numbers.list" >"$out/numbers.ours" & ours=$!
 build/fuzz --compile run "$out/numbers.list" >"$out/numbers.compiled" & compiled=$!
