@@ -22,11 +22,17 @@ struct way {
     uint64_t pc, entry, fuel;
     uint64_t call, self;
 };
+// The link of the outermost function, LINK_OUTER in wasm/store.blood.
+#ifdef __aarch64__
+#define OUTER UINT64_MAX
+#else
+#define OUTER 0
+#endif
 // Calls the function with the arguments in the stack's first slots. Whether it ran to its end; its result is in slot 0 then.
 int32_t blood_wasm_go(struct way *w) {
     w->context[0] = w->pc;
     w->context[1] = 0;
-    w->context[2] = 0;
+    w->context[2] = OUTER;
     w->context[3] = w->fuel;
     w->context[4] = 0;
     w->context[14] = w->entry;

@@ -784,13 +784,15 @@ pub fn Store.prepare(mut s: Store, mut t: Task, r: u64, note: (u32, [u64], mut [
     if d != NONE { s.memories[d].data = move mem }
     can
 }
+/// The link with which other machine code calls a function on ARM64. It stands for one that returns to where that call is.
+const LINK_OUTER: u64 = std.u64.MAX
 /// The machine code of a call that `prepare` made possible stopped before its end, with this context. `run_with` goes on with
 /// the task then. False if the function's instance is closed.
 pub fn Store.resume(mut s: Store, mut t: Task, r: u64, context: [u64]) -> bool {
     if !s.restart(mut t, r) { return false }
     t.place.pc = context[CTX_PC]
     t.place.fp = context[CTX_FP]
-    t.place.link = context[CTX_LINK]
+    t.place.link = if context[CTX_LINK] == LINK_OUTER { 0 } else { context[CTX_LINK] }
     t.place.fuel = context[CTX_FUEL]
     true
 }

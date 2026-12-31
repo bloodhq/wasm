@@ -2348,6 +2348,7 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     g.constant(17, WHY_AGAIN.to_u64())
     g.put(0xb500_0000 | near_by(g.here(), end) | 16)
     g.constant(16, 1)
+    let done = g.here()
     g.constant(17, WHY_DONE.to_u64())
     g.put(0x1400_0000 | far_by(g.here(), end))
 
@@ -2391,6 +2392,15 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
     g.put(0x1000_0007 | near_by(here, 0))
     g.context(0xf940_0000, 16, CTX_ENTRY)
     g.r3(0x8b00_0000, 16, 16, 7)
+    // A call from other machine code, see LINK_OUTER. Its function returns to right behind the `blr`, as the processor expects.
+    g.put(0xb100_0400 | 17 << 5 | 31)
+    g.put(0x5400_0000 | 6 << 5 | NE)
+    let back = g.here() + 3
+    g.put(0xd2a0_0000 | lo(back & 0xff) << 13 | 17)
+    g.put(0xf2c0_0000 | lo(back >> 8) << 5 | 17)
+    g.r2(0xd63f_0000, 0, 16)
+    g.constant(16, 1)
+    g.put(0x1400_0000 | far_by(g.here(), done))
     // x17 stays, as a function that starts needs it. At a landing the frame has to be the function's that returned, and the result in both registers. The function may
     // have been the host's, which has no frame, so this looks whether the stack has its first slot.
     for w in LANDING { g.put(w) }
