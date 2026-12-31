@@ -87,6 +87,8 @@ pub struct Store {
     pub heap_most: u64 = 1_073_741_824
     /// Objects are collected when they took so many bytes, or as many as were in use after the last time if that is more.
     pub heap_least: u64 = 4_194_304
+    /// How many collections there were
+    pub collections: u64 = 0
     parked: Vec<Parked> = []
     kept: Map<u64, u64> = Map.new()
     /// Free places of the lists above; those of globals with their lengths.

@@ -202,3 +202,48 @@ test "wasm: memory of dead objects is given back" {
     s.collect_objects()
     assert s.heap_bytes() <= least + 65536
 }
+
+// `wasm-tools parse` gives BOXES for:
+//
+//   (module
+//     (type $box (struct (field $v (mut externref)) (field $next (mut (ref null $box)))))
+//     (global $g (mut (ref null $box)) (ref.null $box))
+//     (func (export "box") (param externref) (result (ref $box)) (struct.new $box (local.get 0) (ref.null $box)))
+//     (func (export "set") (param (ref null $box)) (global.set $g (local.get 0)))
+//     (func (export "next") (param (ref null $box)) (param (ref null $box)) (struct.set $box $next (local.get 0) (local.get 1))))
+const BOXES: [str; 2] = [
+    "0061736d01000000011a045f026f0163000160016f016400600163000060026300630000030403010203060701630001d0000b07140303626f780000037365740001046e65787400020a",
+    "1d0309002000d000fb00000b0600200024000b0a0020002001fb0500010b0021046e616d650406010003626f780704010001670a0c01000200017601046e657874",
+]
+test "wasm: a collection together with a host's" {
+    let b: Vec<u8> = []
+    for part in BOXES { let _ = b.push_hex_decoded(part)? }
+    let s = Store {}
+    let m = s.add_module(compile(b, 1000)?)
+    let (inst, trap) = s.instantiate(m, [])
+    assert trap == 0
+    // The host's values 3 to 6 are each in a box, and the box of 3 leads to that of 4. The host has them all.
+    let boxes: Vec<u64> = []
+    for v in 3..7u64 {
+        let r = ask(mut s, inst, "box", [v], 0).ok() ?? 0
+        s.keep_object(r)
+        boxes.push(r)
+    }
+    assert ask(mut s, inst, "next", [boxes[0], boxes[1]], 0).is_ok()
+    assert ask(mut s, inst, "set", [boxes[0]], 0).is_ok()
+    let k = s.begin_marks(7) ?? return assert false
+    // A global has the box of 3, and the host finds that of 6 by itself.
+    assert s.mark_on(mut k) == [3, 4]
+    s.mark_object(mut k, boxes[3])
+    assert s.mark_on(mut k) == [6]
+    assert s.mark_on(mut k) == []
+    let there: Vec<bool> = []
+    for r in boxes { there.push(s.is_marked(k, r)) }
+    assert there == [true, true, false, true]
+    for r in boxes { s.let_go(r) }
+    s.end_marks(move k)
+    let left: Vec<bool> = []
+    for r in boxes { left.push(s.object_at(r).is_some()) }
+    assert left == [true, true, false, true]
+    assert s.collections == 1
+}

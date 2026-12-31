@@ -211,6 +211,38 @@ pub fn Store.collect_objects(mut s: Store) {
     s.collect([])
     s.heap.shrink()
 }
+
+// A host whose own objects refer to those here, and the other way round, collects both together. It calls `begin_marks`, which
+// leaves out what `keep_object` keeps. Then it takes turns: `mark_object` for each object that its own collector finds, and
+// `mark_on` for the host's values that are found here, until neither side finds more. It lets go of the objects that it hasn't
+// found and calls `end_marks`. No call may run and nothing may be made in between.
+
+/// Begins such a collection. The host's values have the numbers below `values`. None while calls are in progress that aren't parked.
+pub fn Store.begin_marks(s: Store, values: u64) -> Option<Marks> {
+    if s.begun != s.parked.len() { return .None }
+    let k = Marks { bits: Vec.filled<u64>(s.heap.starts.len(), 0), seen: Vec.filled(values, false) }
+    if values > 0 { k.seen[0] = true }
+    s.reach_roots(mut k)
+    .Some(move k)
+}
+pub fn Store.mark_object(s: Store, mut k: Marks, r: u64) { s.reach(mut k, r) }
+/// Marks all that the marked objects refer to. Returns the numbers of the host's values that were found since the last call. A
+/// number of another type counts as well.
+pub fn Store.mark_on(s: Store, mut k: Marks) -> Vec<u64> {
+    s.follow(mut k)
+    std.mem.take(mut k.values)
+}
+pub fn Store.is_marked(s: Store, k: Marks, r: u64) -> bool {
+    let at = s.object_at(r) ?? return false
+    k.bits[at >> 6] >> (at & 63) & 1 != 0
+}
+/// Frees the objects that aren't marked.
+pub fn Store.end_marks(mut s: Store, move k: Marks) {
+    for x in s.kept.keys_view() { s.reach(mut k, x) }
+    s.follow(mut k)
+    s.free_unmarked(move k)
+    s.heap.shrink()
+}
 /// After a collection
 priv fn Heap.shrink(mut h: Heap) {
     let end: u64 = 0
@@ -234,14 +266,24 @@ fn Store.may_have_objects(s: Store, typ: u32) -> bool {
     }
 }
 
-priv struct Marks {
-    bits: Vec<u64>
+/// What a collection has found so far.
+pub struct Marks {
+    priv bits: Vec<u64>
     /// Objects that were found and whose fields weren't looked at yet.
-    found: Vec<u32> = []
+    priv found: Vec<u32> = []
+    /// Which of the host's values were found, by their numbers, and those that `mark_on` hasn't returned yet. Empty when nobody asks.
+    priv seen: Vec<bool> = []
+    priv values: Vec<u64> = []
 }
 @inline(always)
 priv fn Store.reach(s: Store, mut k: Marks, r: u64) {
-    if r & OBJECT == 0 { return }
+    if r & OBJECT == 0 {
+        if r < k.seen.len() && !k.seen[r] {
+            k.seen[r] = true
+            k.values.push(r)
+        }
+        return
+    }
     let at = r & 0xffff_ffff
     if !s.heap.is_start(at) || k.bits[at >> 6] >> (at & 63) & 1 != 0 { return }
     if lo(std.bytes.load_u64_le(s.heap.bytes, at << 3)) != kind_of(r) { return }
@@ -271,14 +313,21 @@ fn Store.object_words(s: Store, at: u64) -> u64 {
 priv fn Store.collect(mut s: Store, frames: [u64]) {
     let k = Marks { bits: Vec.filled<u64>(s.heap.starts.len(), 0) }
     for x in frames { s.reach(mut k, x) }
+    s.reach_roots(mut k)
+    for x in s.kept.keys_view() { s.reach(mut k, x) }
+    s.follow(mut k)
+    s.free_unmarked(move k)
+}
+/// All but the running call and what the host keeps
+priv fn Store.reach_roots(s: Store, mut k: Marks) {
     for p in s.parked { for i in 0..p.end { s.reach(mut k, p.stack[i]) } }
     for x in s.globals { s.reach(mut k, x) }
     for t in s.tables { if t.objects { for x in t.elems { s.reach(mut k, x) } } }
     for e in s.exceptions { if e.count != 0 { for x in e.values { s.reach(mut k, x) } } }
     for i in s.instances { for l in i.others { for x in l { s.reach(mut k, x) } } }
-    for x in s.kept.keys_view() { s.reach(mut k, x) }
-    s.follow(mut k)
-
+}
+priv fn Store.free_unmarked(mut s: Store, move k: Marks) {
+    s.collections += 1
     s.heap.starts = std.mem.take(mut k.bits)
     s.heap.parts.clear()
     s.heap.used = 0
