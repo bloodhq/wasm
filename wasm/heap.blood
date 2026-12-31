@@ -1,0 +1,310 @@
+namespace wasm
+
+// The objects of all instances: structures and arrays. The heap is one stretch of memory. A new object goes into the next
+// free part of it, and when there has been as much new as there was left before, those that nothing refers to are freed:
+// `collect` marks what can be reached and makes a list of the free parts between. Objects don't move.
+//
+// An object starts with a word that has the number of its type (a place in `Store.kinds`) and from bit 32 on an array's
+// length. Where a reference may be in the frames of a call isn't known, so every number there that is a reference to an
+// object counts as one. It has the object's type too, and `starts` has a bit for each word where an object starts, so a
+// number that isn't a reference is hardly ever taken for one, and does no harm but to keep an object.
+//
+// The store sees the stack of the call that runs. A caller that begins another call from a host's function hands over the
+// stack of the one that waits with `park`, or nothing is freed until the inner call is over.
+
+pub struct Heap {
+    bytes: Vec<u8> = []
+    /// Where the next object goes and where that free part ends, in words.
+    at: u64 = 0
+    end: u64 = 0
+    /// The other free parts, and how many of them were used.
+    parts: Vec<(u32, u32)> = []
+    used: u64 = 0
+    starts: Vec<u64> = []
+    /// How many words were given out since the last collection, and how many it found in use.
+    since: u64 = 0
+    live: u64 = 0
+}
+/// The stack of a call that waits, up to where it is in use.
+struct Parked {
+    id: u64
+    stack: Vec<u64>
+    end: u64
+}
+
+/// So many words are given out before the first collection: 4 MB.
+priv const LEAST: u64 = 524_288
+/// Free parts of less than this many words aren't used.
+priv const TINY: u64 = 4
+
+@inline(always)
+fn place_of(r: u64) -> u64 { (r & 0xffff_ffff) << 3 }
+@inline(always)
+fn kind_of(r: u64) -> u32 { lo(r >> 32) & 0x7fff_ffff }
+/// The bytes of an element as a power of 2.
+@inline(always)
+fn scale(how: u8) -> u64 {
+    match how {
+        SMALL_S | SMALL_U => 0
+        SHORT_S | SHORT_U => 1
+        WORD => 2
+        DOUBLE => 3
+        _ => 4
+    }
+}
+fn array_words(n: u64, how: u8) -> u64 { 1 + (((n << scale(how)) + 7) >> 3) }
+
+@inline(always)
+fn Heap.length(h: Heap, r: u64) -> u64 { std.bytes.load_u64_le(h.bytes, place_of(r)) >> 32 }
+@inline(always)
+fn Heap.load(h: Heap, at: u64, how: u8) -> u64 {
+    match how {
+        SMALL_S => extend(h.bytes[at].to_u64(), 8) & 0xffff_ffff
+        SMALL_U => h.bytes[at].to_u64()
+        SHORT_S => extend(std.bytes.load_u16_le(h.bytes, at).to_u64(), 16) & 0xffff_ffff
+        SHORT_U => std.bytes.load_u16_le(h.bytes, at).to_u64()
+        WORD => std.bytes.load_u32_le(h.bytes, at).to_u64()
+        _ => std.bytes.load_u64_le(h.bytes, at)
+    }
+}
+@inline(always)
+fn Heap.store(mut h: Heap, at: u64, how: u8, v: u64) {
+    match how {
+        SMALL_S | SMALL_U => h.bytes[at] = byte_of(v)
+        SHORT_S | SHORT_U => h.bytes.put_u16_le(at, short_of(v))
+        WORD => h.bytes.put_u32_le(at, lo(v))
+        _ => h.bytes.put_u64_le(at, v)
+    }
+}
+/// Stores a value of the type that is in the slots from `from` on.
+fn Heap.put(mut h: Heap, at: u64, typ: u32, slots: [u64], from: u64) {
+    match typ {
+        I8 => h.bytes[at] = byte_of(slots[from])
+        I16 => h.bytes.put_u16_le(at, short_of(slots[from]))
+        I32 | F32 => h.bytes.put_u32_le(at, lo(slots[from]))
+        V128 => {
+            h.bytes.put_u64_le(at, slots[from])
+            h.bytes.put_u64_le(at + 8, slots[from + 1])
+        }
+        _ => h.bytes.put_u64_le(at, slots[from])
+    }
+}
+fn Heap.clear(mut h: Heap, at: u64, n: u64) { fill(mut h.bytes[0..h.bytes.len()], at, 0, n) }
+/// `n` elements from byte `at` on become the value in `x`, and in `y` a vector's upper half.
+fn Heap.fill(mut h: Heap, at: u64, how: u8, n: u64, x: u64, y: u64) {
+    if scale(how) == 0 { return fill(mut h.bytes[0..h.bytes.len()], at, byte_of(x), n) }
+    for i in 0..n {
+        let to = at + (i << scale(how))
+        h.store(to, how, x)
+        if how == VECTOR { h.bytes.put_u64_le(to + 8, y) }
+    }
+}
+
+/// A new object of `size` words, or 0 if the free part is too small. What is in it besides its first word is anything.
+@inline(always)
+fn Heap.make(mut h: Heap, kind: u32, length: u64, size: u64) -> u64 {
+    let at = h.at
+    if size > h.end - at { return 0 }
+    h.at = at + size
+    h.bytes.put_u64_le(at << 3, kind.to_u64() | length << 32)
+    h.starts[at >> 6] |= 1u64 << (at & 63)
+    OBJECT | kind.to_u64() << 32 | at
+}
+fn Heap.is_empty(h: Heap) -> bool { h.bytes.is_empty() }
+fn Heap.size(h: Heap) -> u64 { h.bytes.len() >> 3 }
+/// Goes on to a free part that has room for `size` words. False if there is none.
+priv fn Heap.next(mut h: Heap, size: u64) -> bool {
+    let k = h.used
+    while k < h.parts.len() {
+        let (from, end) = h.parts[k]
+        if (end - from).to_u64() >= size {
+            // Those before it stay for smaller objects, if this one is large.
+            if k > h.used { h.parts[k] = h.parts[h.used] }
+            h.used += 1
+            h.at = from.to_u64()
+            h.end = end.to_u64()
+            h.since += h.end - h.at
+            return true
+        }
+        k += 1
+        // Looking through many takes longer than it is worth.
+        if k - h.used > 64 { return false }
+    }
+    false
+}
+/// Makes the heap larger, but not beyond `most` words.
+priv fn Heap.extend(mut h: Heap, size: u64, most: u64) -> bool {
+    let had = h.size()
+    if size > most || had + size > most { return false }
+    let more = std.num.min(std.num.max(size, std.num.clamp(had, 8192, 16_777_216)), most - had)
+    h.bytes.resize_u8((had + more) << 3, 0)
+    while h.starts.len() < (had + more) / 64 + 1 { h.starts.push(0) }
+    if h.end != had { h.at = had }
+    h.end = had + more
+    h.since += more
+    true
+}
+@inline(always)
+fn Heap.is_start(h: Heap, at: u64) -> bool { at < h.size() && h.starts[at >> 6] >> (at & 63) & 1 != 0 }
+
+/// The object's place in words if the number is a reference to one.
+fn Store.object_at(s: Store, r: u64) -> Option<u64> {
+    let at = r & 0xffff_ffff
+    if r & OBJECT == 0 || !s.heap.is_start(at) || lo(std.bytes.load_u64_le(s.heap.bytes, at << 3)) != kind_of(r) { return .None }
+    .Some(at)
+}
+/// How many bytes the heap takes.
+pub fn Store.heap_bytes(s: Store) -> u64 { s.heap.bytes.len() }
+
+// ---- collecting ----
+
+/// Makes room for an object of `size` words. `t` is the call that needs it, if it is one's. False if there can't be room.
+fn Store.room(mut s: Store, size: u64, t: Option<view Task>) -> bool {
+    if s.heap.next(size) { return true }
+    let most = std.num.min(s.heap_most >> 3, 0xffff_ffff)
+    if t is .Some(x) && s.begun == s.parked.len() + 1 {
+        if s.heap.since >= std.num.max(LEAST, s.heap.live) || s.heap.size() + size > most {
+            let end = s.frame_end(x)
+            s.collect(x.stack[0..std.num.min(end, x.stack.len())])
+            if s.heap.next(size) { return true }
+        }
+    }
+    s.heap.extend(size, most)
+}
+/// A new object for something other than OP_GC, or 0.
+fn Store.new_object(mut s: Store, kind: u32, length: u64, size: u64, t: Option<view Task>) -> u64 {
+    let r = s.heap.make(kind, length, size)
+    if r != 0 { return r }
+    if !s.room(size, t) { return 0 }
+    s.heap.make(kind, length, size)
+}
+/// Where the frame of the function that runs ends.
+fn Store.frame_end(s: Store, t: Task) -> u64 {
+    let m = s.modules[s.instances[t.inst].module].m
+    t.place.fp + (m.code[m.entries[function_at(m, t.place.pc)]] >> 48)
+}
+/// While the caller runs a host's function for call `t`, and may begin others: the store has its stack. The caller has
+/// read the arguments before that, and holds the objects that it needs. `unpark` gives it back, before the results are
+/// written or the next `run`. The last one parked is the first to be unparked.
+pub fn Store.park(mut s: Store, mut t: Task) {
+    let end = t.place.a + 1
+    if t.host == 0 { end = std.num.max(end, s.frame_end(t)) }
+    let stack = std.mem.take(mut t.stack)
+    end = std.num.min(end, stack.len())
+    s.parked.push(Parked { id: t.id, stack: move stack, end })
+}
+pub fn Store.unpark(mut s: Store, mut t: Task) {
+    if s.parked.is_empty() || s.parked[s.parked.len() - 1].id != t.id { return }
+    if s.parked.try_pop() is .Some(p) { t.stack = move p.stack }
+}
+/// Keeps an object until `let_go` is called as often.
+pub fn Store.keep_object(mut s: Store, r: u64) {
+    if s.object_at(r) is .None { return }
+    s.kept.insert(r, (s.kept.lookup(r) ?? 0) + 1)
+}
+pub fn Store.let_go(mut s: Store, r: u64) {
+    let n = s.kept.lookup(r) ?? return
+    if n > 1 { s.kept.insert(r, n - 1) } else { let _ = s.kept.remove(r) }
+}
+/// Frees all objects that nothing refers to. Only while no call is in progress but parked ones.
+pub fn Store.collect_objects(mut s: Store) { if s.begun == s.parked.len() { s.collect([]) } }
+
+/// Whether a table with elements of the type, or a global, may have a reference to an object.
+fn Store.may_have_objects(s: Store, typ: u32) -> bool {
+    if is_defined(typ) { return s.kinds[type_index(typ)].kind != FUNC }
+    match typ & 0xff {
+        FUNCREF | NOFUNCREF | EXNREF | NOEXNREF => false
+        _ => is_ref(typ)
+    }
+}
+
+priv struct Marks {
+    bits: Vec<u64>
+    /// Objects that were found and whose fields weren't looked at yet.
+    found: Vec<u32> = []
+}
+@inline(always)
+priv fn Store.reach(s: Store, mut k: Marks, r: u64) {
+    if r & OBJECT == 0 { return }
+    let at = r & 0xffff_ffff
+    if !s.heap.is_start(at) || k.bits[at >> 6] >> (at & 63) & 1 != 0 { return }
+    if lo(std.bytes.load_u64_le(s.heap.bytes, at << 3)) != kind_of(r) { return }
+    k.bits[at >> 6] |= 1u64 << (at & 63)
+    k.found.push(lo(at))
+}
+priv fn Store.follow(s: Store, mut k: Marks) {
+    while k.found.try_pop() is .Some(x) {
+        let at = x.to_u64()
+        let w = std.bytes.load_u64_le(s.heap.bytes, at << 3)
+        let d = s.kinds.get_view(w & 0xffff_ffff) ?? continue
+        if d.refs.is_empty() { continue }
+        if d.kind == ARRAY {
+            for i in 1..(w >> 32) + 1 { s.reach(mut k, std.bytes.load_u64_le(s.heap.bytes, (at + i) << 3)) }
+        } else {
+            for i in d.refs { s.reach(mut k, std.bytes.load_u64_le(s.heap.bytes, (at + i.to_u64()) << 3)) }
+        }
+    }
+}
+/// The words that the object at `at` takes.
+fn Store.object_words(s: Store, at: u64) -> u64 {
+    let w = std.bytes.load_u64_le(s.heap.bytes, at << 3)
+    let d = s.kinds[w & 0xffff_ffff]
+    if d.kind == ARRAY { 1 + (((w >> 32) * d.size.to_u64() + 7) >> 3) } else { d.size.to_u64() }
+}
+/// Frees what can't be reached. `frames` is the part of the running call's stack that is in use.
+priv fn Store.collect(mut s: Store, frames: [u64]) {
+    let k = Marks { bits: Vec.filled<u64>(s.heap.starts.len(), 0) }
+    for x in frames { s.reach(mut k, x) }
+    for p in s.parked { for i in 0..p.end { s.reach(mut k, p.stack[i]) } }
+    for x in s.globals { s.reach(mut k, x) }
+    for t in s.tables { if t.objects { for x in t.elems { s.reach(mut k, x) } } }
+    for e in s.exceptions { if e.count != 0 { for x in e.values { s.reach(mut k, x) } } }
+    for i in s.instances { for l in i.others { for x in l { s.reach(mut k, x) } } }
+    for x in s.kept.keys_view() { s.reach(mut k, x) }
+    s.follow(mut k)
+
+    s.heap.starts = std.mem.take(mut k.bits)
+    s.heap.parts.clear()
+    s.heap.used = 0
+    s.heap.live = 0
+    let free: u64 = 0
+    for w in 0..s.heap.starts.len() {
+        let bits = s.heap.starts[w]
+        while bits != 0 {
+            let at = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            if at - free >= TINY { s.heap.parts.push((lo(free), lo(at))) }
+            let n = s.object_words(at)
+            free = at + n
+            s.heap.live += n
+            let first = s.kinds[lo(std.bytes.load_u64_le(s.heap.bytes, at << 3))].group
+            s.kinds[first].seen = true
+        }
+    }
+    let size = s.heap.size()
+    if size - free >= TINY { s.heap.parts.push((lo(free), lo(size))) }
+    s.heap.at = 0
+    s.heap.end = 0
+    s.heap.since = 0
+    s.free_groups()
+}
+/// Finds the exceptions that objects refer to, all objects taken together.
+fn Store.exceptions_in_objects(s: Store) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in 0..s.heap.starts.len() {
+        let bits = s.heap.starts[w]
+        while bits != 0 {
+            let at = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let h = std.bytes.load_u64_le(s.heap.bytes, at << 3)
+            let d = s.kinds[h & 0xffff_ffff]
+            if d.exns.is_empty() { continue }
+            if d.kind == ARRAY {
+                for i in 1..(h >> 32) + 1 { out.push(std.bytes.load_u64_le(s.heap.bytes, (at + i) << 3)) }
+            } else {
+                for i in d.exns { out.push(std.bytes.load_u64_le(s.heap.bytes, (at + i.to_u64()) << 3)) }
+            }
+        }
+    }
+    out
+}

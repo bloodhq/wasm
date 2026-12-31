@@ -110,6 +110,15 @@ const OP_THROW_REF: u8 = 0xc6
 /// Before a handler's code, and never run: the exception's values are in b slots from a on.
 const OP_CATCH: u8 = 0xc7
 
+/// The operations on objects and typed references. See objects.blood.
+const OP_GC: u8 = 0xad
+/// A load or store (c) in a memory other than the first; next word: the offset, and the memory from bit 32 on.
+const OP_MEMORY: u8 = 0xbc
+/// The same for a vector: c is a third slot; next word: also a lane in bits 48-55 and the operation in 56-63.
+const OP_MEMORY_SIMD: u8 = 0xbd
+/// a: the first argument, b: a reference to the function, c: 1 for a tail call; next word: as for OP_TAIL_INDIRECT.
+const OP_CALL_REF: u8 = 0xbe
+
 /// With a small number for the right side: add, mul, and, or, xor, shl, shr_s, shr_u.
 const OP_IMM32: u8 = 200
 const OP_IMM64: u8 = 208
@@ -129,6 +138,21 @@ const SLOW_TABLE_COPY: u32 = 4
 const SLOW_TABLE_GROW: u32 = 5
 const SLOW_TABLE_SIZE: u32 = 6
 const SLOW_TABLE_FILL: u32 = 7
+/// Of a memory other than the first, but for the copy.
+const SLOW_MEMORY_SIZE: u32 = 8
+/// The second index is the slot with the number of pages.
+const SLOW_MEMORY_GROW: u32 = 9
+const SLOW_MEMORY_FILL: u32 = 10
+const SLOW_MEMORY_COPY: u32 = 11
+/// Of the next word the lower half is a type, and the upper one a segment.
+const SLOW_ARRAY_DATA: u32 = 12
+const SLOW_ARRAY_ELEMENTS: u32 = 13
+const SLOW_ARRAY_FILL: u32 = 14
+const SLOW_ARRAY_COPY: u32 = 15
+const SLOW_ARRAY_INIT_DATA: u32 = 16
+const SLOW_ARRAY_INIT_ELEMENTS: u32 = 17
+/// Whether the reference a is to a function of the type; or that it is. c: 1 if null passes, 2 for the second.
+const SLOW_FUNCTION_IS: u32 = 18
 
 @inline(always)
 fn word(op: u8, a: u32, b: u32, c: u32) -> u64 { op.to_u64() | a.to_u64() << 16 | b.to_u64() << 32 | c.to_u64() << 48 }

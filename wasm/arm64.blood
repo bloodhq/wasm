@@ -1314,7 +1314,7 @@ priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64, least: u6
             far = std.num.max(far, near_offset(w) + size_of(kind))
             low = std.num.min(low, number(w))
         }
-        if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
+        if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_CALL_REF || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
         // Most others but stores and branches have a result in a.
         if !(op >= 0x36 && op <= OP_STORE8_N) && op != OP_BR_IF && op != OP_BR_UNLESS && op < OP_BR32 && lo(w >> 16) & 0xffff == b { break }
         pc += length(w)
@@ -1508,7 +1508,7 @@ fn length(w: u64) -> u64 {
     match byte_of(w) {
         OP_CONST128 => 3
         OP_BR_TABLE => 1 + (w >> 32)
-        OP_CONST64 | OP_CALL_INDIRECT | OP_TAIL_CALL | OP_TAIL_INDIRECT | OP_SELECT | OP_SELECT2 | OP_SLOW | OP_SIMD | OP_FAR | OP_ADD32_WIDE => 2
+        OP_CONST64 | OP_CALL_INDIRECT | OP_TAIL_CALL | OP_TAIL_INDIRECT | OP_SELECT | OP_SELECT2 | OP_SLOW | OP_SIMD | OP_FAR | OP_ADD32_WIDE | OP_GC | OP_MEMORY | OP_MEMORY_SIMD | OP_CALL_REF => 2
         x if x >= OP_BR32 => 2
         _ => 1
     }

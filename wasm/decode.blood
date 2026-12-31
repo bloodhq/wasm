@@ -64,6 +64,7 @@ fn Reader.skip(mut r: Reader, n: u64) -> u64 fails { Bad } {
     at
 }
 fn Reader.fixed32(mut r: Reader, b: [u8]) -> u64 fails { Bad } { std.bytes.load_u32_le(b, r.skip(4)?).to_u64() }
+priv fn Reader.fixed16(mut r: Reader, b: [u8]) -> u16 fails { Bad } { std.bytes.load_u16_le(b, r.skip(2)?) }
 fn Reader.fixed64(mut r: Reader, b: [u8]) -> u64 fails { Bad } { std.bytes.load_u64_le(b, r.skip(8)?) }
 
 /// The length of a list: each of its elements takes at least a byte.
@@ -77,59 +78,54 @@ fn Reader.name(mut r: Reader, b: [u8]) -> str fails { Bad } {
     let at = r.skip(n)?
     std.text.from_utf8_slice(b[at..at + n]) catch { std.Malformed { .. } => fail bad("a name isn't valid UTF-8") }
 }
-fn Reader.value_type(mut r: Reader, b: [u8]) -> u8 fails { Bad } {
-    let t = r.byte(b)?
-    if (t < V128 || t > I32) && !is_ref(t) { fail Bad { msg: "invalid value type 0x${hex(t)}" } }
-    t
+fn Reader.u64(mut r: Reader, b: [u8]) -> u64 fails { Bad } {
+    let _ = r.byte(b)?
+    r.leb(b, 64, false)?
 }
-fn Reader.ref_type(mut r: Reader, b: [u8]) -> u8 fails { Bad } {
-    let t = r.value_type(b)?
-    if !is_ref(t) { fail bad("invalid reference type") }
-    t
-}
-priv fn Reader.value_types(mut r: Reader, b: [u8]) -> Vec<u8> fails { Bad } {
-    let n = r.count(b)?
-    let out: Vec<u8> = []
-    for _ in 0..n { out.push(r.value_type(b)?) }
-    out
-}
-priv fn Reader.limits(mut r: Reader, b: [u8], most: u64, what: str) -> Limits fails { Bad } { r.limits_of(b, r.byte(b)?, most, what)? }
-priv fn Reader.limits_of(mut r: Reader, b: [u8], flag: u8, most: u64, what: str) -> Limits fails { Bad } {
-    if flag == 2 || flag == 3 { fail bad("shared memory isn't supported") }
-    if flag > 1 { fail Bad { msg: "invalid limits flags 0x${hex(flag)}" } }
-    let l = Limits { min: r.u32(b)?.to_u64() }
-    if flag == 1 {
-        l.max = r.u32(b)?.to_u64()
+/// `most` is what the size may be with 32-bit addresses, and `most_wide` with 64-bit ones.
+priv fn Reader.limits(mut r: Reader, b: [u8], flag: u8, most: u64, most_wide: u64, what: str) -> Limits fails { Bad } {
+    if flag & 2 != 0 && flag < 8 { fail bad("shared memory isn't supported") }
+    if flag > 5 { fail Bad { msg: "invalid limits flags 0x${hex(flag)}" } }
+    let wide = flag & 4 != 0
+    let limit = if wide { most_wide } else { most }
+    let l = Limits { min: if wide { r.u64(b)? } else { r.u32(b)?.to_u64() }, wide }
+    if flag & 1 != 0 {
+        l.max = if wide { r.u64(b)? } else { r.u32(b)?.to_u64() }
         l.has_max = true
-        if l.max > most { fail Bad { msg: "maximum $what size (${l.max}) is larger than the limit ($most)" } }
+        if l.max > limit { fail Bad { msg: "maximum $what size (${l.max}) is larger than the limit ($limit)" } }
         if l.max < l.min { fail Bad { msg: "maximum $what size (${l.max}) is lower than the minimum (${l.min})" } }
     }
-    if l.min > most { fail Bad { msg: "initial $what size (${l.min}) is larger than the limit ($most)" } }
+    if l.min > limit { fail Bad { msg: "initial $what size (${l.min}) is larger than the limit ($limit)" } }
     l
 }
+/// The most pages that a type of a memory with 64-bit addresses may name.
+priv const WIDE_PAGES: u64 = 0x1_0000_0000_0000
 priv fn Reader.memory(mut r: Reader, b: [u8]) -> Extern fails { Bad } {
     // Bit 3 of the flags says that the page's size comes after the limits, as a power of 2.
     let flag = r.byte(b)?
     let custom = flag & 0xf8 == 8
-    let limits = r.limits_of(b, if custom { flag & 7 } else { flag }, if custom { std.u32.MAX.to_u64() } else { MAX_PAGES }, "memory")?
+    let limits = r.limits(b, if custom { flag & 7 } else { flag }, if custom { std.u32.MAX.to_u64() } else { MAX_PAGES }, if custom { std.u64.MAX } else { WIDE_PAGES }, "memory")?
     if custom {
         match r.u32(b)? {
             0 => { limits.page = 1 }
-            16 => if limits.min > MAX_PAGES || limits.max > MAX_PAGES { fail Bad { msg: "memory size is larger than the limit ($MAX_PAGES)" } }
+            16 => {
+                let most = if limits.wide { WIDE_PAGES } else { MAX_PAGES }
+                if limits.min > most || limits.max > most { fail Bad { msg: "memory size is larger than the limit ($most)" } }
+            }
             _ => fail bad("invalid custom page size")
         }
     }
     Extern { kind: MEMORY, limits }
 }
-priv fn Reader.table(mut r: Reader, b: [u8]) -> Extern fails { Bad } {
-    let typ = r.ref_type(b)?
-    Extern { kind: TABLE, typ, limits: r.limits(b, std.u32.MAX.to_u64(), "table")? }
+priv fn Module.table_type(m: Module, mut r: Reader, b: [u8]) -> Extern fails { Bad } {
+    let typ = m.ref_type(mut r, b)?
+    Extern { kind: TABLE, typ, limits: r.limits(b, r.byte(b)?, std.u32.MAX.to_u64(), std.u64.MAX, "table")? }
 }
-priv fn Reader.global(mut r: Reader, b: [u8]) -> Extern fails { Bad } {
-    let typ = r.value_type(b)?
-    let m = r.byte(b)?
-    if m > 1 { fail bad("invalid mutability") }
-    Extern { kind: GLOBAL, typ, mutable: m == 1 }
+priv fn Module.global_type(m: Module, mut r: Reader, b: [u8]) -> Extern fails { Bad } {
+    let typ = m.value_type(mut r, b)?
+    let x = r.byte(b)?
+    if x > 1 { fail bad("invalid mutability") }
+    Extern { kind: GLOBAL, typ, mutable: x == 1 }
 }
 
 fn hex(x: u8) -> str {
@@ -140,20 +136,20 @@ fn hex(x: u8) -> str {
 }
 
 /// Reads a constant expression that gives a value of type `want`.
-priv fn Module.constant(mut m: Module, mut r: Reader, b: [u8], want: u8) -> Vec<ConstOp> fails { Bad } {
+priv fn Module.constant(mut m: Module, mut r: Reader, b: [u8], want: u32) -> Vec<ConstOp> fails { Bad } {
     let ops: Vec<ConstOp> = []
-    let types: Vec<u8> = []
+    let types: Vec<u32> = []
     loop {
         let op = r.byte(b)?
         match op {
             0x0b => {
-                if types.len() != 1 || types[0] != want { fail Bad { msg: "type mismatch in a constant expression, expected ${type_name(want)}" } }
+                if types.len() != 1 || !m.fits(types[0], want) { fail Bad { msg: "type mismatch in a constant expression, expected ${type_name(want)}" } }
                 return ops
             }
             0x23 => {
                 let i = r.u32(b)?
                 if i.to_u64() >= m.globals.len() { fail Bad { msg: "unknown global $i" } }
-                if m.globals[i].mutable || i >= m.imported_globals { fail bad("a constant expression can only read imported immutable globals") }
+                if m.globals[i].mutable { fail bad("a constant expression can only read immutable globals") }
                 types.push(m.globals[i].typ)
                 ops.push(ConstOp { op, lo: i.to_u64() })
             }
@@ -174,15 +170,16 @@ priv fn Module.constant(mut m: Module, mut r: Reader, b: [u8], want: u8) -> Vec<
                 ops.push(ConstOp { op, lo: r.fixed64(b)? })
             }
             0xd0 => {
-                types.push(r.ref_type(b)?)
+                types.push(m.heap_type(mut r, b)?)
                 ops.push(ConstOp { op })
             }
             0xd2 => {
                 let f = r.u32(b)?
                 m.declare(f)?
-                types.push(FUNCREF)
+                types.push(m.type_of_func(f))
                 ops.push(ConstOp { op, lo: f.to_u64() })
             }
+            0xfb => ops.push(m.constant_object(mut r, b, mut types)?)
             0xfd => {
                 if r.u32(b)? != 12 { fail bad("invalid constant expression") }
                 types.push(V128)
@@ -191,14 +188,64 @@ priv fn Module.constant(mut m: Module, mut r: Reader, b: [u8], want: u8) -> Vec<
             }
             0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e => {
                 let t = if op < 0x70 { I32 } else { I64 }
-                let n = types.len()
-                if n < 2 || types[n - 1] != t || types[n - 2] != t { fail bad("type mismatch in a constant expression") }
-                let _ = types.try_pop()
+                m.takes(mut types, t)?
+                m.takes(mut types, t)?
+                types.push(t)
                 ops.push(ConstOp { op })
             }
             _ => fail Bad { msg: "invalid opcode 0x${hex(op)} in a constant expression" }
         }
     }
+}
+/// The type of a reference to function `f`.
+fn Module.type_of_func(m: Module, f: u32) -> u32 { defined(m.same[m.funcs[f]]) | NON_NULL }
+priv fn Module.takes(m: Module, mut types: Vec<u32>, want: u32) fails { Bad } {
+    let .Some(got) = types.try_pop() else { fail bad("not enough operands in a constant expression") }
+    if !m.fits(got, want) { fail Bad { msg: "type mismatch in a constant expression, expected ${type_name(want)}, found ${type_name(got)}" } }
+}
+/// The operations of a constant expression behind the prefix 0xfb: those that make an object, and conversions.
+priv fn Module.constant_object(m: Module, mut r: Reader, b: [u8], mut types: Vec<u32>) -> ConstOp fails { Bad } {
+    let sub = r.u32(b)?
+    let typ: u32 = 0
+    let n: u32 = 0
+    match sub {
+        0 | 1 => {
+            typ = m.has_kind(r.u32(b)?, STRUCT)?
+            let i = m.defs[typ].fields.len()
+            n = lo(i)
+            while i > 0 {
+                i -= 1
+                let f = m.defs[typ].fields[i].typ
+                if sub == 0 { m.takes(mut types, unpacked(f))? } else if !has_default(f) { fail bad("a field has no default value") }
+            }
+        }
+        6 | 7 | 8 => {
+            typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let f = m.defs[typ].fields[0].typ
+            if sub == 8 {
+                n = r.u32(b)?
+                if n > MOST_FIXED { fail bad("array.new_fixed has too many elements") }
+                for _ in 0..n { m.takes(mut types, unpacked(f))? }
+            } else {
+                m.takes(mut types, I32)?
+                if sub == 6 { m.takes(mut types, unpacked(f))? } else if !has_default(f) { fail bad("the array's elements have no default value") }
+            }
+        }
+        26 | 27 => {
+            let .Some(got) = types.try_pop() else { fail bad("not enough operands in a constant expression") }
+            if !m.fits(got, if sub == 26 { EXTERNREF } else { ANYREF }) { fail bad("type mismatch in a constant expression") }
+            types.push((if sub == 26 { ANYREF } else { EXTERNREF }) | got & NON_NULL)
+            return ConstOp { op: 0xfb, lo: sub.to_u64() }
+        }
+        28 => {
+            m.takes(mut types, I32)?
+            types.push(I31REF | NON_NULL)
+            return ConstOp { op: 0xfb, lo: sub.to_u64() }
+        }
+        _ => fail Bad { msg: "invalid opcode 0xfb $sub in a constant expression" }
+    }
+    types.push(defined(typ) | NON_NULL)
+    ConstOp { op: 0xfb, lo: sub.to_u64() | typ.to_u64() << 32, hi: n.to_u64() }
 }
 @inline(always)
 @overflow(wrap)
@@ -210,6 +257,11 @@ priv fn Module.declare(mut m: Module, f: u32) fails { Bad } {
     m.declared[f] = true
 }
 
+/// The type of a memory's addresses or a table's indexes.
+fn index_type(l: Limits) -> u32 { if l.wide { I64 } else { I32 } }
+
+/// The most operands of array.new_fixed, as in browsers.
+const MOST_FIXED: u32 = 10_000
 /// The most functions, as in browsers. A reference to a function has 24 bits for its index.
 const MAX_FUNCTIONS: u64 = 1_000_000
 
@@ -276,21 +328,25 @@ priv fn Module.section(mut m: Module, id: u8, mut r: Reader, b: [u8], max_table:
     let elements: u64 = 0
     for i in 0..n {
         match id {
-            1 => m.read_type(mut r, b)?
+            1 => m.read_group(mut r, b)?
             2 => m.read_import(mut r, b)?
             3 => {
                 let t = r.u32(b)?
                 m.add_func(t)?
             }
             4 => {
-                let t = r.table(b)?
+                let filled = r.at + 1 < r.end && b[r.at] == 0x40
+                if filled && r.fixed16(b)? != 0x40 { fail bad("invalid table") }
+                let t = m.table_type(mut r, b)?
+                if t.limits.min > max_table - elements { fail Bad { msg: "a table of ${t.limits.min} elements doesn't fit in the app's memory" } }
                 elements += t.limits.min
-                if elements > max_table { fail Bad { msg: "tables of $elements elements don't fit in the app's memory" } }
+                if !filled && !has_default(t.typ) { fail bad("type mismatch: the table's elements have no default value") }
+                m.fills.push(if filled { m.constant(mut r, b, t.typ)? } else { [] })
                 m.tables.push(t)
             }
-            5 => m.add_memory(r.memory(b)?)?
+            5 => m.memories.push(r.memory(b)?)
             6 => {
-                let g = r.global(b)?
+                let g = m.global_type(mut r, b)?
                 m.inits.push(m.constant(mut r, b, g.typ)?)
                 m.add_global(g)
             }
@@ -301,37 +357,11 @@ priv fn Module.section(mut m: Module, id: u8, mut r: Reader, b: [u8], max_table:
         }
         let _ = i
     }
-    if id == 1 { m.find_same() }
     if id == 7 { m.check_exports()? }
 }
 
-priv fn Module.read_type(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } {
-    let form = r.byte(b)?
-    if form != 0x60 { fail Bad { msg: "type 0x${hex(form)} isn't supported" } }
-    let params = r.value_types(b)?
-    let results = r.value_types(b)?
-    if params.len() > 1000 || results.len() > 1000 { fail bad("a function type has too many values") }
-    m.types.push(Sig { params: move params, results: move results })
-}
-/// Finds equal types by sorting them.
-priv fn Module.find_same(mut m: Module) {
-    let order: Vec<u32> = []
-    for i in 0..m.types.len() { order.push(i.to_u32()) }
-    order.sort_by { a, b => sig_order(m.types[a], m.types[b]).then(a.cmp(b)) }
-    m.same = Vec.filled<u32>(m.types.len(), 0)
-    let first: u32 = 0
-    for k in 0..order.len() {
-        if k == 0 || !sig_equal(m.types[first], m.types[order[k]]) { first = order[k] }
-        m.same[order[k]] = first
-    }
-}
-priv fn sig_order(a: Sig, b: Sig) -> Ordering { bytes_order(a.params, b.params).then(bytes_order(a.results, b.results)) }
-priv fn bytes_order(a: [u8], b: [u8]) -> Ordering {
-    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
-    a.len.cmp(b.len)
-}
 priv fn Module.add_func(mut m: Module, t: u32) fails { Bad } {
-    if t.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $t" } }
+    let _ = m.func_type(t)?
     if m.funcs.len() == MAX_FUNCTIONS { fail Bad { msg: "a module can't have more than $MAX_FUNCTIONS functions" } }
     m.funcs.push(t)
     m.declared.push(false)
@@ -339,14 +369,10 @@ priv fn Module.add_func(mut m: Module, t: u32) fails { Bad } {
 priv fn Module.read_tag(mut m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } {
     if r.byte(b)? != 0 { fail bad("invalid tag attribute") }
     let t = r.u32(b)?
-    if t.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $t" } }
+    let _ = m.func_type(t)?
     if !m.types[t].results.is_empty() { fail bad("non-empty tag result type") }
     m.tags.push(t)
     t
-}
-priv fn Module.add_memory(mut m: Module, e: Extern) fails { Bad } {
-    if !m.memories.is_empty() { fail bad("multiple memories are not allowed") }
-    m.memories.push(e)
 }
 priv fn Module.add_global(mut m: Module, e: Extern) {
     m.places.push(m.global_words)
@@ -366,17 +392,17 @@ priv fn Module.read_import(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } 
             m.imported_funcs += 1
         }
         1 => {
-            ext = r.table(b)?
+            ext = m.table_type(mut r, b)?
             m.tables.push(ext)
             m.imported_tables += 1
         }
         2 => {
             ext = r.memory(b)?
-            m.add_memory(ext)?
+            m.memories.push(ext)
             m.imported_memories += 1
         }
         3 => {
-            ext = r.global(b)?
+            ext = m.global_type(mut r, b)?
             m.add_global(ext)
             m.imported_globals += 1
         }
@@ -419,12 +445,13 @@ priv fn Module.read_elements(mut m: Module, mut r: Reader, b: [u8]) fails { Bad 
     if e.mode == ACTIVE {
         if flag & 2 != 0 { e.table = r.u32(b)? }
         if e.table.to_u64() >= m.tables.len() { fail Bad { msg: "unknown table ${e.table}" } }
-        e.offset = m.constant(mut r, b, I32)?
+        e.offset = m.constant(mut r, b, index_type(m.tables[e.table].limits))?
     }
+    if flag & 4 == 0 { e.typ = FUNCREF | NON_NULL }
     if flag & 3 != 0 {
-        if flag & 4 != 0 { e.typ = r.ref_type(b)? } else if r.byte(b)? != 0 { fail bad("invalid element kind") }
+        if flag & 4 != 0 { e.typ = m.ref_type(mut r, b)? } else if r.byte(b)? != 0 { fail bad("invalid element kind") }
     }
-    if e.mode == ACTIVE && m.tables[e.table].typ != e.typ { fail bad("type mismatch between an element segment and its table") }
+    if e.mode == ACTIVE && !m.fits(e.typ, m.tables[e.table].typ) { fail bad("type mismatch between an element segment and its table") }
     let n = r.count(b)?
     e.items.reserve(n.to_u64())
     for _ in 0..n {
@@ -436,11 +463,19 @@ priv fn Module.read_elements(mut m: Module, mut r: Reader, b: [u8]) fails { Bad 
         }
         let ops = m.constant(mut r, b, e.typ)?
         let op = ops[0]
-        e.items.push(match op.op {
-            0xd2 => op.lo
-            0x23 => ITEM_GLOBAL | op.lo
-            _ => ITEM_NULL
-        })
+        let item = if ops.len() > 1 { ITEM_OTHER } else {
+            match op.op {
+                0xd2 => op.lo
+                0x23 => ITEM_GLOBAL | op.lo
+                0xd0 => ITEM_NULL
+                _ => ITEM_OTHER
+            }
+        }
+        if item == ITEM_OTHER {
+            item |= e.others.len()
+            e.others.push(move ops)
+        }
+        e.items.push(item)
     }
     m.elements.push(move e)
 }
@@ -449,10 +484,10 @@ priv fn Module.read_data(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } {
     let flag = r.u32(b)?
     if flag > 2 { fail bad("invalid data segment") }
     let d = Data { mode: if flag == 1 { PASSIVE } else { ACTIVE } }
-    if flag == 2 && r.u32(b)? != 0 { fail bad("unknown memory") }
+    if flag == 2 { d.memory = r.u32(b)? }
     if d.mode == ACTIVE {
-        if m.memories.is_empty() { fail bad("unknown memory 0") }
-        d.offset = m.constant(mut r, b, I32)?
+        if d.memory.to_u64() >= m.memories.len() { fail Bad { msg: "unknown memory ${d.memory}" } }
+        d.offset = m.constant(mut r, b, index_type(m.memories[d.memory].limits))?
     }
     let n = r.u32(b)?.to_u64()
     let at = r.skip(n)?

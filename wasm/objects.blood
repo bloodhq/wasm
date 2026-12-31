@@ -1,0 +1,398 @@
+namespace wasm
+
+// The instructions for structures, arrays, i31 and typed references: their validation, and what they do. The objects are in
+// heap.blood. OP_GC's next word: which of the operations below in bits 0-7, how a field is stored in 8-15 (`SMALL_S` to
+// `VECTOR`), whether null passes in bit 16, and a type or a place in the object in 32-63.
+
+/// a: the first field's value and the result; the number: the type.
+const GC_STRUCT: u8 = 0
+const GC_STRUCT_DEFAULT: u8 = 1
+/// a: the value and the length, or only that, and the result.
+const GC_ARRAY: u8 = 2
+const GC_ARRAY_DEFAULT: u8 = 3
+/// b values from a on.
+const GC_ARRAY_FIXED: u8 = 4
+/// a = the field of b at the number; or that is a.
+const GC_GET: u8 = 5
+const GC_SET: u8 = 6
+/// a = element c of b; or that is a.
+const GC_ELEMENT: u8 = 7
+const GC_SET_ELEMENT: u8 = 8
+const GC_LENGTH: u8 = 9
+/// a = whether b is of the number's type; or a = b, which has to be.
+const GC_TEST: u8 = 10
+const GC_CAST: u8 = 11
+/// a = b, which can't be null.
+const GC_NON_NULL: u8 = 12
+const GC_I31: u8 = 13
+const GC_I31_S: u8 = 14
+const GC_I31_U: u8 = 15
+/// a = b, or 0xffff_ffff if it is greater; and the same back, for that number.
+const GC_NARROW: u8 = 16
+const GC_WIDEN: u8 = 17
+
+const SMALL_S: u8 = 0
+const SMALL_U: u8 = 1
+const SHORT_S: u8 = 2
+const SHORT_U: u8 = 3
+const WORD: u8 = 4
+const DOUBLE: u8 = 5
+const VECTOR: u8 = 6
+
+/// A reference to an object has bit 63, the number of its type in the store from bit 32 on, and below that its place in the
+/// heap in words of 8 bytes. An i31 has bit 62 and its 31 bits. A host's value, which can become an anyref, has neither bit.
+pub const OBJECT: u64 = 0x8000_0000_0000_0000
+pub const SMALL_INT: u64 = 0x4000_0000_0000_0000
+
+// ---- translation ----
+
+fn how_stored(t: u32, signed: bool) -> u8 {
+    match t {
+        I8 => if signed { SMALL_S } else { SMALL_U }
+        I16 => if signed { SHORT_S } else { SHORT_U }
+        I32 | F32 => WORD
+        V128 => VECTOR
+        _ => DOUBLE
+    }
+}
+priv fn detail(sub: u8, how: u8, n: u32) -> u64 { sub.to_u64() | how.to_u64() << 8 | n.to_u64() << 32 }
+
+/// An operation that has no place for its result but that of its operands.
+priv fn Translator.object_out(mut t: Translator, a: u32, b: u32, more: u64) {
+    t.emit(word(OP_GC, a, b, 0))
+    t.emit(more)
+}
+/// a = b by a check or a test.
+priv fn Translator.object_to(mut t: Translator, a: u32, b: u32, c: u32, more: u64) {
+    t.define(word(OP_GC, a, b, c))
+    t.more(more)
+}
+/// How a get or set of the type's field, or its elements, reads or writes it. `op` is 0 for a set, 1 for a plain get, 2 for
+/// one with a sign and 3 for one without.
+priv fn Module.access_of(m: Module, typ: u32, i: u32, op: u32) -> (Field, u8) fails { Bad } {
+    if i.to_u64() >= m.defs[typ].fields.len() { fail Bad { msg: "unknown field $i" } }
+    let f = m.defs[typ].fields[i]
+    let packed = f.typ == I8 || f.typ == I16
+    if op == 0 && !f.mutable { fail bad("the field is immutable") }
+    if op == 1 && packed { fail bad("a packed field needs a get with or without a sign") }
+    if op > 1 && !packed { fail bad("the field isn't packed") }
+    (f, how_stored(f.typ, op == 2))
+}
+
+/// The operations behind the prefix 0xfb.
+fn Translator.object(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails { Bad } {
+    let op = r.u32(b)?
+    match op {
+        0 | 1 => {
+            let typ = m.has_kind(r.u32(b)?, STRUCT)?
+            let types: Vec<u32> = []
+            for f in m.defs[typ].fields {
+                if op == 0 { types.push(unpacked(f.typ)) } else if !has_default(f.typ) { fail bad("a field has no default value") }
+            }
+            let base = t.pop_args(m, types)?
+            t.object_out(base, 0, detail(if op == 0 { GC_STRUCT } else { GC_STRUCT_DEFAULT }, 0, typ))
+            let _ = t.push(defined(typ) | NON_NULL)?
+        }
+        2 | 3 | 4 => {
+            let typ = m.has_kind(r.u32(b)?, STRUCT)?
+            let (f, how) = m.access_of(typ, r.u32(b)?, op - 1)?
+            let e = t.pop_as(m, defined(typ))?
+            let from = t.use_of(e)
+            let to = t.push(unpacked(f.typ))?
+            t.object_to(to, from, 0, detail(GC_GET, how, f.offset))
+        }
+        5 => {
+            let typ = m.has_kind(r.u32(b)?, STRUCT)?
+            let (f, how) = m.access_of(typ, r.u32(b)?, 0)?
+            let v = t.pop_as(m, unpacked(f.typ))?
+            let e = t.pop_as(m, defined(typ))?
+            let from = t.use_of(v)
+            t.object_out(from, t.use_of(e), detail(GC_SET, how, f.offset))
+        }
+        6 | 7 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let f = m.defs[typ].fields[0].typ
+            if op == 7 && !has_default(f) { fail bad("the array's elements have no default value") }
+            let base = if op == 6 { t.pop_args(m, [unpacked(f), I32])? } else { t.pop_args(m, [I32])? }
+            t.object_out(base, 0, detail(if op == 6 { GC_ARRAY } else { GC_ARRAY_DEFAULT }, how_stored(f, false), typ))
+            let _ = t.push(defined(typ) | NON_NULL)?
+        }
+        8 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let n = r.u32(b)?
+            if n > MOST_FIXED { fail bad("array.new_fixed has too many elements") }
+            let f = m.defs[typ].fields[0].typ
+            let base = t.pop_args(m, Vec.filled<u32>(n.to_u64(), unpacked(f)))?
+            t.object_out(base, n, detail(GC_ARRAY_FIXED, how_stored(f, false), typ))
+            let _ = t.push(defined(typ) | NON_NULL)?
+        }
+        9 | 10 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let i = r.u32(b)?
+            t.segment(m, m.defs[typ].fields[0].typ, i, op == 9)?
+            let base = t.pop_args(m, [I32, I32])?
+            t.rare(base, if op == 9 { SLOW_ARRAY_DATA } else { SLOW_ARRAY_ELEMENTS }, 0, typ, i)
+            let _ = t.push(defined(typ) | NON_NULL)?
+        }
+        11 | 12 | 13 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let (f, how) = m.access_of(typ, 0, op - 10)?
+            let i = t.pop(I32)?
+            let e = t.pop_as(m, defined(typ))?
+            let at = t.low_of(i)
+            let from = t.use_of(e)
+            let to = t.push(unpacked(f.typ))?
+            t.object_to(to, from, at, detail(GC_ELEMENT, how, 0))
+        }
+        14 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let (f, how) = m.access_of(typ, 0, 0)?
+            let v = t.pop_as(m, unpacked(f.typ))?
+            let i = t.pop(I32)?
+            let e = t.pop_as(m, defined(typ))?
+            let from = t.use_of(v)
+            let at = t.use_of(i)
+            t.emit(word(OP_GC, from, t.use_of(e), at))
+            t.emit(detail(GC_SET_ELEMENT, how, 0))
+        }
+        15 => {
+            let e = t.pop_as(m, ARRAYREF)?
+            let from = t.use_of(e)
+            let to = t.push(I32)?
+            t.object_to(to, from, 0, detail(GC_LENGTH, 0, 0))
+        }
+        16 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let (f, _) = m.access_of(typ, 0, 0)?
+            let base = t.pop_args(m, [defined(typ), I32, unpacked(f.typ), I32])?
+            t.rare(base, SLOW_ARRAY_FILL, 0, typ, 0)
+        }
+        17 => {
+            let to = m.has_kind(r.u32(b)?, ARRAY)?
+            let from = m.has_kind(r.u32(b)?, ARRAY)?
+            let (f, _) = m.access_of(to, 0, 0)?
+            if !m.fits(m.defs[from].fields[0].typ, f.typ) { fail bad("array types do not match") }
+            let base = t.pop_args(m, [defined(to), I32, defined(from), I32, I32])?
+            t.rare(base, SLOW_ARRAY_COPY, 0, to, 0)
+        }
+        18 | 19 => {
+            let typ = m.has_kind(r.u32(b)?, ARRAY)?
+            let i = r.u32(b)?
+            let (f, _) = m.access_of(typ, 0, 0)?
+            t.segment(m, f.typ, i, op == 18)?
+            let base = t.pop_args(m, [defined(typ), I32, I32, I32])?
+            t.rare(base, if op == 18 { SLOW_ARRAY_INIT_DATA } else { SLOW_ARRAY_INIT_ELEMENTS }, 0, typ, i)
+        }
+        20 | 21 | 22 | 23 => {
+            let want = m.heap_type(mut r, b)?
+            let e = t.pop_as(m, m.top(want))?
+            let from = t.use_of(e)
+            let to = t.push(if op < 22 { I32 } else if op == 22 { want | NON_NULL } else { want })?
+            t.check(m, to, from, want, op & 1 != 0, op >= 22)
+        }
+        24 | 25 => t.br_on_cast(m, mut r, b, op == 25)?
+        26 | 27 => {
+            let e = t.pop_as(m, if op == 26 { EXTERNREF } else { ANYREF })?
+            t.put_back(e, (if op == 26 { ANYREF } else { EXTERNREF }) | (if e.typ == ANY { NON_NULL } else { e.typ & NON_NULL }))?
+        }
+        28 => {
+            let e = t.pop(I32)?
+            let from = t.low_of(e)
+            let to = t.push(I31REF | NON_NULL)?
+            t.object_to(to, from, 0, detail(GC_I31, 0, 0))
+        }
+        29 | 30 => {
+            let e = t.pop_as(m, I31REF)?
+            let from = t.use_of(e)
+            let to = t.push(I32)?
+            t.object_to(to, from, 0, detail(if op == 29 { GC_I31_S } else { GC_I31_U }, 0, 0))
+        }
+        _ => fail Bad { msg: "invalid opcode 0xfb $op" }
+    }
+}
+/// Whether elements of this type can be made of the segment.
+priv fn Translator.segment(t: Translator, m: Module, typ: u32, i: u32, data: bool) fails { Bad } {
+    if data {
+        t.data(m, i)?
+        if is_ref(typ) { fail bad("array type is not numeric or vector") }
+        return
+    }
+    if i.to_u64() >= m.elements.len() { fail Bad { msg: "invalid element segment index: $i" } }
+    if !m.fits(m.elements[i].typ, typ) { fail bad("the element segment has another type than the array") }
+}
+priv fn Translator.rare(mut t: Translator, base: u32, what: u32, x: u32, typ: u32, segment: u32) {
+    t.emit(word(OP_SLOW, base, what, x))
+    t.emit(typ.to_u64() | segment.to_u64() << 32)
+}
+/// Slot `to` = whether the reference in slot `from` is of the type, or that reference if it is.
+priv fn Translator.check(mut t: Translator, m: Module, to: u32, from: u32, want: u32, null: bool, cast: bool) {
+    if is_defined(want) && m.defs[type_index(want)].kind == FUNC {
+        // What type a function has is known only to the store.
+        t.move_to(Entry { typ: FUNCREF, slot: from }, to)
+        return t.rare(to, SLOW_FUNCTION_IS, flag(null).to_u32() | flag(cast).to_u32() << 1, type_index(want), 0)
+    }
+    t.object_to(to, from, 0, detail(if cast { GC_CAST } else { GC_TEST }, 0, want) | flag(null) << 16)
+}
+
+fn Translator.br_on_null(mut t: Translator, m: Module, d: u32) fails { Bad } {
+    let e = t.pop_ref()?
+    let block = t.depth(d)?
+    let types = t.label_types(m, block)
+    t.expect(m, types)?
+    // It is above the values of the branch, so it stays where it is while they go.
+    if !t.dead { t.branch_if(Test { base: OP_BR64_IMM, a: t.use_of(e) }, block, types.len()) }
+    t.put_back(e, e.typ | NON_NULL)?
+}
+fn Translator.br_on_non_null(mut t: Translator, m: Module, d: u32) fails { Bad } {
+    let e = t.pop_ref()?
+    let block = t.depth(d)?
+    let types = t.label_types(m, block)
+    if types.is_empty() || !is_ref(types[types.len() - 1]) { fail bad("br_on_non_null: the label takes no reference") }
+    let a = t.use_of(e)
+    t.put_back(e, e.typ | NON_NULL)?
+    t.expect(m, types)?
+    if !t.dead { t.branch_if(Test { base: OP_BR64_IMM, cc: 1, a }, block, types.len()) }
+    let _ = t.pop_any()?
+}
+priv fn Translator.br_on_cast(mut t: Translator, m: Module, mut r: Reader, b: [u8], fails: bool) fails { Bad } {
+    let flags = r.byte(b)?
+    if flags > 3 { fail bad("invalid flags of a cast") }
+    let block = t.depth(r.u32(b)?)?
+    let from = m.heap_type(mut r, b)? | (if flags & 1 != 0 { 0 } else { NON_NULL })
+    let want = m.heap_type(mut r, b)?
+    let to = want | (if flags & 2 != 0 { 0 } else { NON_NULL })
+    if !m.fits(to, from) { fail bad("the type of a cast doesn't extend that of its operand") }
+    let rest = if flags & 2 != 0 { from | NON_NULL } else { from }
+    let e = t.pop_as(m, from)?
+    let a = t.use_of(e)
+    let types = t.label_types(m, block)
+    if types.is_empty() { fail bad("br_on_cast: the label takes no reference") }
+    t.put_back(e, if fails { rest } else { to })?
+    t.expect(m, types)?
+    // The test's result is just above it.
+    let at = t.push(I32)?
+    t.check(m, at, a, want, flags & 2 != 0, false)
+    let _ = t.pop_any()?
+    if !t.dead { t.branch_if(Test { a: at, cc: if fails { 1 } else { 0 } }, block, types.len()) }
+    let last = t.pop_any()?
+    t.put_back(last, if fails { to } else { rest })?
+}
+
+// ---- running ----
+
+/// Whether the reference isn't null and is of the type, which isn't a function's.
+priv fn is_a(ids: [u32], kinds: [Kind], x: u64, want: u32) -> bool {
+    if is_defined(want) { return x & OBJECT != 0 && is_kind(kinds, kind_of(x), ids[type_index(want)]) }
+    match want {
+        NONEREF | NOFUNCREF | NOEXTERNREF | NOEXNREF => false
+        EQREF => x & (OBJECT | SMALL_INT) != 0
+        I31REF => x & (OBJECT | SMALL_INT) == SMALL_INT
+        STRUCTREF => x & OBJECT != 0 && kinds[kind_of(x)].kind == STRUCT
+        ARRAYREF => x & OBJECT != 0 && kinds[kind_of(x)].kind == ARRAY
+        _ => true
+    }
+}
+
+/// OP_GC with the slots a, b and c, whose next word is `x`. `count` is b itself. Returns 0, a trap, or WHY_ROOM if there is no room for an object
+/// of `p.b` words.
+fn object(mut h: Heap, m: Module, ids: [u32], kinds: [Kind], mut regs: [u64], a: u64, b: u64, c: u64, count: u64, x: u64, mut p: Place) -> u8 {
+    let how = byte_of(x >> 8)
+    let n = x >> 32
+    match byte_of(x) {
+        GC_GET => {
+            let r = regs[b]
+            if r == 0 { return TRAP_NULL_REF }
+            let at = place_of(r) + n
+            if how == VECTOR { regs[a + 1] = std.bytes.load_u64_le(h.bytes, at + 8) }
+            regs[a] = h.load(at, how)
+        }
+        GC_SET => {
+            let r = regs[b]
+            if r == 0 { return TRAP_NULL_REF }
+            let at = place_of(r) + n
+            if how == VECTOR { h.bytes.put_u64_le(at + 8, regs[a + 1]) }
+            h.store(at, how, regs[a])
+        }
+        GC_ELEMENT | GC_SET_ELEMENT => {
+            let r = regs[b]
+            if r == 0 { return TRAP_NULL_REF }
+            let i = lo(regs[c]).to_u64()
+            if i >= h.length(r) { return TRAP_ARRAY }
+            let at = place_of(r) + 8 + (i << scale(how))
+            if byte_of(x) == GC_ELEMENT {
+                if how == VECTOR { regs[a + 1] = std.bytes.load_u64_le(h.bytes, at + 8) }
+                regs[a] = h.load(at, how)
+            } else {
+                if how == VECTOR { h.bytes.put_u64_le(at + 8, regs[a + 1]) }
+                h.store(at, how, regs[a])
+            }
+        }
+        GC_LENGTH => {
+            if regs[b] == 0 { return TRAP_NULL_REF }
+            regs[a] = h.length(regs[b])
+        }
+        GC_TEST => regs[a] = flag(if regs[b] == 0 { x & 0x1_0000 != 0 } else { is_a(ids, kinds, regs[b], lo(n)) })
+        GC_CAST => {
+            if !(if regs[b] == 0 { x & 0x1_0000 != 0 } else { is_a(ids, kinds, regs[b], lo(n)) }) { return TRAP_CAST }
+            regs[a] = regs[b]
+        }
+        GC_NON_NULL => {
+            if regs[b] == 0 { return TRAP_NULL_REF }
+            regs[a] = regs[b]
+        }
+        GC_I31 => regs[a] = SMALL_INT | regs[b] & 0x7fff_ffff
+        GC_I31_S => {
+            if regs[b] == 0 { return TRAP_NULL_REF }
+            regs[a] = extend(regs[b] & 0x7fff_ffff, 31) & 0xffff_ffff
+        }
+        GC_I31_U => {
+            if regs[b] == 0 { return TRAP_NULL_REF }
+            regs[a] = regs[b] & 0x7fff_ffff
+        }
+        GC_NARROW => regs[a] = std.num.min(regs[b], 0xffff_ffff)
+        GC_WIDEN => regs[a] = if regs[b] == 0xffff_ffff { std.u64.MAX } else { regs[b] }
+        GC_STRUCT | GC_STRUCT_DEFAULT => {
+            let r = h.make(ids[n], 0, m.defs[n].words.to_u64())
+            if r == 0 {
+                p.b = m.defs[n].words.to_u64()
+                return WHY_ROOM
+            }
+            let at = place_of(r)
+            if byte_of(x) == GC_STRUCT {
+                let from = a
+                for i in 0..m.defs[n].fields.len() {
+                    let f = m.defs[n].fields[i]
+                    h.put(at + f.offset.to_u64(), f.typ, regs, from)
+                    from += width(f.typ).to_u64()
+                }
+            } else {
+                h.clear(at + 8, m.defs[n].words.to_u64() * 8 - 8)
+            }
+            regs[a] = r
+        }
+        _ => { // GC_ARRAY, GC_ARRAY_DEFAULT, GC_ARRAY_FIXED
+            let sub = byte_of(x)
+            let wide = if how == VECTOR { 2 } else { 1 }
+            let n_elements = match sub {
+                GC_ARRAY => lo(regs[a + wide]).to_u64()
+                GC_ARRAY_DEFAULT => lo(regs[a]).to_u64()
+                _ => count
+            }
+            let size = array_words(n_elements, how)
+            let r = h.make(ids[n], n_elements, size)
+            if r == 0 {
+                p.b = size
+                return WHY_ROOM
+            }
+            let at = place_of(r) + 8
+            let t = m.defs[n].fields[0].typ
+            match sub {
+                GC_ARRAY_DEFAULT => h.clear(at, size * 8 - 8)
+                GC_ARRAY => h.fill(at, how, n_elements, regs[a], if how == VECTOR { regs[a + 1] } else { 0 })
+                _ => for i in 0..n_elements { h.put(at + (i << scale(how)), t, regs, a + i * wide) }
+            }
+            regs[a] = r
+        }
+    }
+    0
+}

@@ -10,6 +10,7 @@ priv struct V { lo: u64, hi: u64 }
 
 fn Translator.vector(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails { Bad } {
     let op = r.u32(b)?
+    if op >= 0x100 && op <= 0x113 { return t.relaxed(m, op, mut r, b)? }
     if op > 255 || missing(op) { fail Bad { msg: "invalid simd opcode 0x${hex((op >> 8).to_u8())}${hex((op & 0xff).to_u8())}" } }
     if op <= 11 || (op >= 84 && op <= 93) { return t.vector_access(m, op, mut r, b)? }
     if op == 12 {
@@ -50,6 +51,50 @@ fn Translator.vector(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails
     let to = t.push(V128)?
     t.vector_out(op, to, t.use_of(x), t.use_of(y), 0)
 }
+/// The relaxed operations may give one of several results. Here they always give that of the ones they are made of.
+priv fn Translator.relaxed(mut t: Translator, m: Module, op: u32, mut r: Reader, b: [u8]) fails { Bad } {
+    let _ = m
+    let _ = r.at + b.len
+    if (op >= 0x105 && op <= 0x10c) || op == 0x113 {
+        let z = t.pop(V128)?
+        let y = t.pop(V128)?
+        let x = t.pop(V128)?
+        let to = t.push(V128)?
+        let p = t.use_of(x)
+        let q = t.use_of(y)
+        let last = t.use_of(z)
+        if op >= 0x109 && op <= 0x10c { return t.vector_out(82, to, p, q, last.to_u64() << 32) }
+        if op == 0x113 {
+            t.vector_out(DOT, to, p, q, 0)
+            t.vector_out(126, to, to, 0, 0)
+            return t.vector_out(174, to, to, last, 0)
+        }
+        let double = op >= 0x107
+        t.vector_out(if double { 242 } else { 230 }, to, p, q, 0)
+        let add = if double { 240 } else { 228 }
+        return if op % 2 == 1 { t.vector_out(add, to, to, last, 0) } else { t.vector_out(add + 1, to, last, to, 0) }
+    }
+    if op >= 0x101 && op <= 0x104 {
+        let x = t.pop(V128)?
+        let to = t.push(V128)?
+        return t.vector_out(if op <= 0x102 { op - 0x101 + 248 } else { op - 0x103 + 252 }, to, t.use_of(x), 0, 0)
+    }
+    let y = t.pop(V128)?
+    let x = t.pop(V128)?
+    let to = t.push(V128)?
+    let same: u32 = match op {
+        0x100 => 14
+        0x10d => 232
+        0x10e => 233
+        0x10f => 244
+        0x110 => 245
+        0x111 => 130
+        _ => DOT
+    }
+    t.vector_out(same, to, t.use_of(x), t.use_of(y), 0)
+}
+/// Sums of two products of neighbouring bytes, both with a sign. The number is free, as WebAssembly has nothing there.
+priv const DOT: u32 = 154
 priv fn Translator.vector_out(mut t: Translator, op: u32, to: u32, b: u32, c: u32, more: u64) {
     t.define(word(OP_SIMD, to, b, c))
     t.more(op.to_u64() | more)
@@ -88,34 +133,40 @@ priv fn Translator.vector_lane(mut t: Translator, op: u32, mut r: Reader, b: [u8
 }
 priv fn Translator.vector_access(mut t: Translator, m: Module, op: u32, mut r: Reader, b: [u8]) fails { Bad } {
     let size = access_bytes(op)
-    let offset = t.offset(m, mut r, b, size.trailing_zeros().to_u32())?
-    let more = offset.to_u64() << 32
+    let o = t.offset(m, mut r, b, size.trailing_zeros().to_u32())?
     if op < 84 || op > 91 {
         if op == 11 {
             let v = t.pop(V128)?
-            let i = t.pop(I32)?
-            let at = t.use_of(i)
-            t.emit(word(OP_SIMD, t.use_of(v), at, 0))
-            return t.emit(op.to_u64() | more)
+            let from = t.use_of(v)
+            let (w, more) = access(op, from, t.pop_place(o)?, 0, 0, o)
+            t.emit(w)
+            return t.emit(more)
         }
-        let i = t.pop(I32)?
-        let at = t.use_of(i)
+        let at = t.pop_place(o)?
         let to = t.push(V128)?
-        return t.vector_out(op, to, at, 0, more)
+        let (w, more) = access(op, to, at, 0, 0, o)
+        t.define(w)
+        return t.more(more)
     }
     let lane = r.byte(b)?
     if lane.to_u64() >= 16 / size { fail bad("invalid lane index") }
-    more |= lane.to_u64() << 8
     let v = t.pop(V128)?
-    let i = t.pop(I32)?
-    let at = t.use_of(i)
     let from = t.use_of(v)
+    let at = t.pop_place(o)?
     if op >= 88 {
-        t.emit(word(OP_SIMD, from, at, 0))
-        return t.emit(op.to_u64() | more)
+        let (w, more) = access(op, from, at, 0, lane, o)
+        t.emit(w)
+        return t.emit(more)
     }
     let to = t.push(V128)?
-    t.vector_out(op, to, at, from, more)
+    let (w, more) = access(op, to, at, from, lane, o)
+    t.define(w)
+    t.more(more)
+}
+/// The words of a load or store.
+priv fn access(op: u32, a: u32, b: u32, c: u32, lane: u8, o: Offset) -> (u64, u64) {
+    if o.memory == 0 { return (word(OP_SIMD, a, b, c), op.to_u64() | lane.to_u64() << 8 | o.n.to_u64() << 32) }
+    (word(OP_MEMORY_SIMD, a, b, c), o.n.to_u64() | o.memory.to_u64() << 32 | lane.to_u64() << 48 | op.to_u64() << 56)
 }
 /// How many bytes of memory an instruction uses.
 priv fn access_bytes(op: u32) -> u64 {
@@ -128,7 +179,7 @@ priv fn access_bytes(op: u32) -> u64 {
     }
 }
 /// Shapes: i8x16, i16x8, i32x4, i64x2, f32x4, f64x2.
-priv fn lane_type(shape: u32) -> u8 {
+priv fn lane_type(shape: u32) -> u32 {
     match shape {
         3 => I64
         4 => F32
@@ -515,6 +566,7 @@ priv fn compute_high(op: u8, x: V, y: V) -> V {
         151 => each(x, y, 16, { a, b => std.num.min(a, b) })
         152 => each(x, y, 16, { a, b => if less(a, b, 16) { b } else { a } })
         153 => each(x, y, 16, { a, b => std.num.max(a, b) })
+        154 => each(x, y, 16, { a, b => extend(a, 8) * extend(b, 8) + extend(a >> 8, 8) * extend(b >> 8, 8) })
         155 => each(x, y, 16, { a, b => (a + b + 1) >> 1 })
         156 => products(x.lo, y.lo, 8, true)
         157 => products(x.hi, y.hi, 8, true)

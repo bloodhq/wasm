@@ -12,6 +12,8 @@ namespace wasm
 pub struct TagData {
     /// What an exception with it carries: the parameters.
     pub sig: Sig = Sig { params: [], results: [] }
+    /// The number of its type in the store.
+    kind: u32 = NO_TYPE
     count: u32 = 0
     /// The instance that made it and the exceptions that have it.
     users: u32 = 0
@@ -36,12 +38,15 @@ priv const FEW: u64 = 1024
 pub const MOST_THROWN: u64 = 4_194_304
 priv const EACH: u64 = 12
 
+/// Whether a value of the type may be a reference to an exception.
+fn is_exn(t: u32) -> bool { t & 0xff == EXNREF }
+
 // ---- tags ----
 
-fn Store.new_tag(mut s: Store, params: [u8]) -> u64 {
-    for t in params { if t == EXNREF { s.exceptions_stored = true } }
+fn Store.new_tag(mut s: Store, params: [u32], kind: u32) -> u64 {
+    for t in params { if is_exn(t) { s.exceptions_stored = true } }
     s.count = if s.count == std.u32.MAX { 1 } else { s.count + 1 }
-    let d = TagData { sig: Sig { params: params.to_vec(), results: [] }, count: s.count, users: 1 }
+    let d = TagData { sig: Sig { params: params.to_vec(), results: [] }, kind, count: s.count, users: 1 }
     let i = if s.free_tags.try_pop() is .Some(i) {
         s.tags[i] = move d
         i
@@ -59,15 +64,15 @@ fn Store.drop_tag(mut s: Store, tag: u64) {
     s.free_tags.push(lo(i))
 }
 /// An instance of nothing but a tag: `instances[i].tags[0]`.
-pub fn Store.tag_alone(mut s: Store, params: [u8]) -> u32 {
+pub fn Store.tag_alone(mut s: Store, params: [u32]) -> u32 {
     let i = s.new_instance()
-    let tag = s.new_tag(params)
+    let tag = s.new_tag(params, s.sig_kind(params, []))
     s.instances[i].tags.push(tag)
     s.instances[i].own_tags.push(tag)
     i
 }
 /// What an exception with the tag carries. None if the tag is gone.
-pub fn Store.tag_params(s: Store, tag: u64) -> Option<Vec<u8>> {
+pub fn Store.tag_params(s: Store, tag: u64) -> Option<Vec<u32>> {
     let i = tag & 0xffff_ffff
     if i >= s.tags.len() || s.tags[i].count.to_u64() != tag >> 32 { return .None }
     .Some(s.tags[i].sig.params.clone())
@@ -157,10 +162,11 @@ priv fn Store.sweep(mut s: Store, task: u64, frames: [u64]) {
     if s.exceptions_stored {
         for i in 0..s.globals.len() { s.mark(s.globals[i], mut found) }
         for t in 0..s.tables.len() {
-            if s.tables[t].typ != EXNREF { continue }
+            if !is_exn(s.tables[t].typ) { continue }
             for i in 0..s.tables[t].elems.len() { s.mark(s.tables[t].elems[i], mut found) }
         }
     }
+    if s.exceptions_in_kinds { for x in s.exceptions_in_objects() { s.mark(x, mut found) } }
     // Those that a found one carries.
     while found.try_pop() is .Some(i) {
         for k in 0..s.exceptions[i].values.len() { s.mark(s.exceptions[i].values[k], mut found) }

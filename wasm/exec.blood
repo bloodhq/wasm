@@ -24,6 +24,8 @@ pub const WHY_AGAIN: u8 = 8
 const WHY_THROW: u8 = 9
 /// Throws the exception that reference b is to.
 const WHY_THROW_REF: u8 = 10
+/// There is no room for a new object of b words. The instruction runs again.
+const WHY_ROOM: u8 = 11
 /// Traps: what the message is, see `trap_text`.
 pub const TRAP_UNREACHABLE: u8 = 20
 pub const TRAP_MEMORY: u8 = 21
@@ -37,6 +39,10 @@ pub const TRAP_TABLE: u8 = 27
 pub const TRAP_STACK: u8 = 28
 pub const TRAP_NULL: u8 = 29
 pub const TRAP_EXCEPTIONS: u8 = 30
+pub const TRAP_NULL_REF: u8 = 31
+pub const TRAP_CAST: u8 = 32
+pub const TRAP_ARRAY: u8 = 33
+pub const TRAP_HEAP: u8 = 34
 
 pub fn trap_text(why: u8) -> str {
     match why {
@@ -49,6 +55,10 @@ pub fn trap_text(why: u8) -> str {
         26 => "null function or function signature mismatch"
         29 => "null exception reference"
         30 => "too many exceptions"
+        31 => "dereferencing a null pointer"
+        32 => "illegal cast"
+        33 => "array element access out of bounds"
+        34 => "too many objects"
         _ => "Maximum call stack size exceeded"
     }
 }
@@ -131,7 +141,7 @@ priv fn fill(mut mem: [u8], at: u64, x: u8, n: u64) {
 /// Runs from `p`, only one instruction if `single`. `regs` is the stack, `globals` and `tables` are the store's.
 @overflow(wrap)
 @inline(always)
-fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
+fn exec(single: bool, m: Module, ids: [u32], kinds: [Kind], inst: Instance, mut tables: [TableData], mut memories: [MemoryData], mut heap: Heap, mut regs: [u64], mut mem: [u8], mut globals: [u64], mut p: Place) -> u8 {
     let code = m.code.view_of()
     let pc = p.pc
     let fp = p.fp
@@ -256,7 +266,7 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                     break
                 }
                 let f = r & 0xff_ffff
-                if m.same[m.funcs[f]] != lo(next) {
+                if m.same[m.funcs[f]] != lo(next) && !m.extends(defined(m.same[m.funcs[f]]), defined(lo(next))) {
                     why = TRAP_SIGNATURE
                     break
                 }
@@ -274,6 +284,56 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                     fp = a
                 }
                 pc = m.entries[f].to_u64()
+            }
+            0xbe => { // call_ref, return_call_ref
+                let next = code[pc]
+                pc += 1
+                let r = regs[b]
+                if r == 0 {
+                    why = TRAP_NULL_REF
+                    break
+                }
+                p.a = a
+                p.b = r
+                p.typ = NO_TYPE
+                if (r ^ inst.first) >> 24 != 0 {
+                    why = WHY_REF
+                    break
+                }
+                let f = r & 0xff_ffff
+                if f < m.imported_funcs.to_u64() {
+                    p.b = f
+                    why = WHY_IMPORT
+                    break
+                }
+                if c != 0 {
+                    let n = (next >> 32) & 0xffff
+                    link = regs[fp + (next >> 48)]
+                    for k in 0..n { regs[fp + k] = regs[a + k] }
+                } else {
+                    link = pc | (a - fp) << 48
+                    fp = a
+                }
+                pc = m.entries[f].to_u64()
+            }
+            0xad => {
+                let sub = code[pc]
+                why = object(mut heap, m, ids, kinds, mut regs[0..slots], a, b, fp + c, (w >> 32) & 0xffff, sub, mut p)
+                if why != WHY_DONE {
+                    if why == WHY_ROOM { pc -= 1 } else { pc += 1 }
+                    break
+                }
+                pc += 1
+            }
+            0xbc | 0xbd => {
+                let next = code[pc]
+                pc += 1
+                let d = inst.memories[(next >> 32) & 0xffff]
+                let ok = if d == inst.memory { elsewhere(mut regs[0..slots], mut mem[0..size], w, fp, next) } else { elsewhere(mut regs[0..slots], mut memories[d].data, w, fp, next) }
+                if !ok {
+                    why = TRAP_MEMORY
+                    break
+                }
             }
             14 => {
                 let n = (w >> 32) & 0xffff
@@ -1357,6 +1417,14 @@ fn saturate(x: u64, op: u64) -> u64 {
     }
 }
 
+/// OP_MEMORY and OP_MEMORY_SIMD: `w` and the next word, with the bytes of their memory.
+@inline(never)
+fn elsewhere(mut regs: [u64], mut mem: [u8], w: u64, fp: u64, next: u64) -> bool {
+    let a = fp + ((w >> 16) & 0xffff)
+    let b = fp + ((w >> 32) & 0xffff)
+    if byte_of(w) == OP_MEMORY_SIMD { return vector(mut regs, mut mem, a, b, fp + (w >> 48), fp, next >> 56 | (next >> 48 & 0xff) << 8 | next << 32) }
+    far(mut regs, mut mem, a, lo(regs[b]).to_u64() + (next & 0xffff_ffff), byte_of(w >> 48))
+}
 /// A load or store with a large offset. False: it is out of bounds.
 @inline(never)
 priv fn far(mut regs: [u64], mut mem: [u8], a: u64, at: u64, op: u8) -> bool {

@@ -8,7 +8,8 @@ pub enum Item {
     Function(u64)
     Table(u32)
     Memory(u32)
-    Global { place: u32, typ: u8, mutable: bool }
+    /// `typ` has the store's numbers for defined types: see `Store.type_of`.
+    Global { place: u32, typ: u32, mutable: bool }
     Tag(u64)
 }
 
@@ -19,7 +20,7 @@ pub fn Store.exported(s: Store, inst: u32, name: str) -> Option<Item> {
         return .Some(match e.kind {
             FUNCTION => Item.Function(s.reference(inst, e.index))
             TABLE => Item.Table(s.instances[inst].tables[e.index])
-            MEMORY => Item.Memory(s.instances[inst].memory)
+            MEMORY => Item.Memory(s.instances[inst].memories[e.index])
             TAG => Item.Tag(s.instances[inst].tags[e.index])
             _ => s.global_item(inst, e.index)
         })
@@ -32,13 +33,13 @@ priv fn Store.global_item(s: Store, inst: u32, index: u32) -> Item {
     let place = s.instances[inst].globals + m.places[index]
     let g = m.globals[index]
     if g.mutable && index < m.imported_globals { place = s.globals[place].to_u32() }
-    Item.Global { place, typ: g.typ, mutable: g.mutable }
+    Item.Global { place, typ: s.type_of(s.instances[inst].module, g.typ), mutable: g.mutable }
 }
 
 /// What import `i` of module `m` is given when `item` is meant for it. Fails when they don't fit together.
 pub fn Store.give(s: Store, m: u32, i: u64, item: Item) -> Given fails { Bad } {
     let im = s.module(m).imports[i].ext
-    let typ: u8 = 0
+    let typ: u32 = 0
     let mutable = false
     let (kind, given) = match item {
         .Function(f) => (FUNCTION, Given.Function(f))
@@ -53,7 +54,7 @@ pub fn Store.give(s: Store, m: u32, i: u64, item: Item) -> Given fails { Bad } {
         }
     }
     if kind != im.kind { fail Bad { msg: "${kind_name(im.kind)} import is given a ${kind_name(kind)}" } }
-    let fault = s.import_fault(s.module(m), im, given, typ, mutable)
+    let fault = s.import_fault(m, im, given, typ, mutable)
     if fault == "" && item is .Memory(d) { fault = if !s.memories[d].here { "the memory is in use" } else { pages_fault(s.memories[d].data.len() / s.memories[d].limits.page, im.limits) } }
     if fault != "" { fail Bad { msg: fault } }
     given

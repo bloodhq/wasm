@@ -36,6 +36,8 @@ struct Run {
     s: wasm.Store = wasm.Store {}
     names: Map<str, u32> = Map.new()
     last: Option<u32> = .None
+    /// The files of modules that were defined and not instantiated yet, by name.
+    defined: Map<str, str> = Map.new()
     /// The stand-ins that every test may import.
     globals: Vec<(str, wasm.Item)> = []
     dir: str
@@ -48,21 +50,23 @@ const HOST: [(str, str); 7] = [("print", ""), ("print_i32", "i"), ("print_i64", 
 
 fn Run.new(dir: str) -> Run {
     let r = Run { dir: dir.clone() }
-    let numbers: [(str, u8, u64); 4] = [("global_i32", wasm.I32, 666), ("global_i64", wasm.I64, 666), ("global_f32", wasm.F32, 0x4426_a666), ("global_f64", wasm.F64, 0x4084_d4cc_cccc_cccd)]
+    let numbers: [(str, u32, u64); 4] = [("global_i32", wasm.I32, 666), ("global_i64", wasm.I64, 666), ("global_f32", wasm.F32, 0x4426_a666), ("global_f64", wasm.F64, 0x4084_d4cc_cccc_cccd)]
     for (name, typ, bits) in numbers {
         let i = r.s.global_alone(typ)
         let place = r.s.instances[i].globals
         r.s.globals[place] = bits
         r.globals.push((name.clone(), wasm.Item.Global { place, typ, mutable: false }))
     }
-    let t = r.s.table_alone(wasm.FUNCREF, wasm.Limits { min: 10, max: 20, has_max: true })
+    let t = r.s.table_alone(wasm.FUNCREF, wasm.Limits { min: 10, max: 20, has_max: true }, 0)
     r.globals.push(("table", wasm.Item.Table(r.s.instances[t].tables[0])))
+    let w = r.s.table_alone(wasm.FUNCREF, wasm.Limits { min: 10, max: 20, has_max: true, wide: true }, 0)
+    r.globals.push(("table64", wasm.Item.Table(r.s.instances[w].tables[0])))
     let m = r.s.memory_alone(wasm.Limits { min: 1, max: 2, has_max: true })
     r.globals.push(("memory", wasm.Item.Memory(r.s.instances[m].memory)))
     r
 }
 
-fn letter(t: u8) -> str {
+fn letter(t: u32) -> str {
     match t {
         wasm.I32 => "i"
         wasm.I64 => "I"
@@ -73,6 +77,8 @@ fn letter(t: u8) -> str {
 }
 
 const THROWN: str = "nothing catches an exception"
+
+const MOST_MEMORY: u64 = 0x1_0000_0000
 
 /// How a module ended up.
 enum Made {
@@ -123,6 +129,7 @@ fn Run.make(mut r: Run, file: str) -> Made needs { native.Machine, std.sys.Fs } 
             .Err(e) => return .Unlinkable(e.msg.clone())
         }
     }
+    for x in r.s.module(m).memories { if x.limits.bytes() > MOST_MEMORY { return .Unlinkable("there is no room for the memory") } }
     let (inst, trap) = r.s.instantiate(m, given)
     if trap != 0 { return .Trapped(wasm.trap_text(trap)) }
     if r.s.module(m).start is .Some(f) {
@@ -164,24 +171,26 @@ fn text(v: std.json.Value, key: str) -> str {
     let .Some(x) = v.get_view(key) else { return "" }
     x.as_str() ?? ""
 }
-fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+/// A number, which wasm-tools writes with a sign and wast2json without.
+@overflow(wrap)
+fn number(s: str) -> u64 { if s.starts_with("-") { (std.num.parse_i64(s) ?? 0).to_u64() } else { std.num.parse_u64(s) ?? 0 } }
 
 /// A constant's slots. A reference to the host's thing n is n + 1.
 fn slots(v: std.json.Value, mut out: Vec<u64>) {
     let typ = text(v, "type")
     let value = text(v, "value")
-    if typ == "externref" || typ == "funcref" || typ == "exnref" {
+    if typ.ends_with("ref") {
         out.push(if value == "null" { 0 } else { number(value) + 1 })
         return
     }
     if typ != "v128" {
-        out.push(number(value))
+        out.push(if typ == "i32" { number(value) & 0xffff_ffff } else { number(value) })
         return
     }
     let two: [u64; 2] = [0, 0]
     let bits = lane_bits(text(v, "lane_type"))
     let all = lanes(v)
-    for i in 0..all.len() { two[i * bits / 64] |= number(all[i]) << (i * bits % 64) }
+    for i in 0..all.len() { two[i * bits / 64] |= (number(all[i]) & (std.u64.MAX >> (64 - bits))) << (i * bits % 64) }
     out.push(two[0])
     out.push(two[1])
 }
@@ -212,11 +221,20 @@ fn fits(want: str, bits: u64, size: u64) -> bool {
     match want {
         "nan:canonical" => bits & ~sign == quiet
         "nan:arithmetic" => bits & quiet == quiet
-        _ => number(want) == bits
+        _ => number(want) & (std.u64.MAX >> (64 - size)) == bits
     }
 }
 /// Compares a result that starts at slot `at`. `typ` is the type that the function declares.
-fn same(want: std.json.Value, typ: u8, got: [u64], at: u64) -> bool {
+fn same(want: std.json.Value, typ: u32, got: [u64], at: u64) -> bool {
+    if text(want, "type") == "either" {
+        let i: u64 = 0
+        let .Some(all) = want.get_view("values") else { return false }
+        while all.at_view(i) is .Some(x) {
+            if same(x, typ, got, at) { return true }
+            i += 1
+        }
+        return false
+    }
     let low = got[at] & 0xffff_ffff
     let value = text(want, "value")
     match typ {
@@ -234,6 +252,13 @@ fn same(want: std.json.Value, typ: u8, got: [u64], at: u64) -> bool {
             true
         }
         _ => {
+            match text(want, "type") {
+                "refnull" | "nullref" | "nullfuncref" | "nullexternref" | "nullexnref" => return got[at] == 0
+                "i31ref" => return got[at] & wasm.SMALL_INT != 0
+                "structref" | "arrayref" => return got[at] & wasm.OBJECT != 0
+                "eqref" => return got[at] & (wasm.OBJECT | wasm.SMALL_INT) != 0
+                _ => {}
+            }
             // A test that says only "a reference" has no value.
             if value == "null" { got[at] == 0 } else if value == "" { got[at] != 0 } else { got[at] == number(value) + 1 }
         }
@@ -241,7 +266,7 @@ fn same(want: std.json.Value, typ: u8, got: [u64], at: u64) -> bool {
 }
 
 /// What an action gives: its slots with their types, or the trap.
-fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u8>), str> needs { native.Machine } {
+fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u32>), str> needs { native.Machine } {
     let name = text(a, "module")
     let found = if name == "" { r.last } else { r.names.lookup(name) }
     let .Some(inst) = found else { return .Err("no instance") }
@@ -262,7 +287,7 @@ fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u8>), str> ne
                     i += 1
                 }
             }
-            let types: Vec<u8> = []
+            let types: Vec<u32> = []
             if r.s.resolve(f) is .Some((to, k)) { types = r.s.module(r.s.instances[to].module).sig(k).results.clone() }
             match r.call(f, args) {
                 .Ok(got) => .Ok((move got, move types))
@@ -282,6 +307,9 @@ fn same_trap(want: str, got: str) -> bool {
         "float unrepresentable in integer range" => "invalid conversion to integer|integer overflow"
         "null function or table index is out of bounds" => "undefined element|uninitialized element|uninitialized|undefined|out of bounds table access|elements segment does not fit|out of bounds"
         "null function or function signature mismatch" => "indirect call type mismatch|indirect call"
+        "dereferencing a null pointer" => "null function reference|null reference|null structure reference|null array reference|null i31 reference"
+        "illegal cast" => "cast failure"
+        "array element access out of bounds" => "out of bounds array access"
         "Maximum call stack size exceeded" => "call stack exhausted"
         _ => got
     }
@@ -294,12 +322,22 @@ fn same_trap(want: str, got: str) -> bool {
 fn Run.command(mut r: Run, c: std.json.Value) -> str needs { native.Machine, std.sys.Fs } fails { std.sys.IoError } {
     let kind = text(c, "type")
     match kind {
-        "module" => {
+        "module_definition" => {
+            if text(c, "name") != "" { r.defined.insert(text(c, "name"), text(c, "filename")) }
+            r.defined.insert("", text(c, "filename"))
+            match try wasm.compile(std.sys.Fs.read(std.path.join(r.dir, text(c, "filename")))?, std.u64.MAX) {
+                .Ok(_) => ""
+                .Err(e) => "refused: ${e.msg}"
+            }
+        }
+        "module" | "module_instance" => {
             r.last = .None
-            match r.make(text(c, "filename"))? {
+            let file = if kind == "module" { text(c, "filename") } else { r.defined.lookup(text(c, "module")) ?? "" }
+            match r.make(file)? {
                 .Instance(i) => {
                     r.last = .Some(i)
-                    if text(c, "name") != "" { r.names.insert(text(c, "name"), i) }
+                    let name = text(c, if kind == "module" { "name" } else { "instance" })
+                    if name != "" { r.names.insert(name, i) }
                     ""
                 }
                 .Refused(m) => "refused: $m"
@@ -402,7 +440,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
         if compile { let _ = args.try_remove(0) }
         let root = args[0]
         let failed = false
-        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes", "exceptions"] {
+        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes", "exceptions", "v3"] {
             if args.len() > 1 && args[1] != set { continue }
             let dir = std.path.join(root, set)
             let names: Vec<str> = []

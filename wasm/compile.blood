@@ -13,7 +13,7 @@ const AT_CONST: u8 = 2
 @derive(Copy)
 struct Entry {
     at: u8 = 0
-    typ: u8
+    typ: u32
     slot: u32
     /// The local's slot, or the constant.
     v: u64 = 0
@@ -36,7 +36,7 @@ struct Block {
     kind: u8
     /// Its type: an index, or `NO_TYPE` and at most one result.
     typ: u32 = NO_TYPE
-    one: u8 = 0
+    one: u32 = 0
     /// The entries and the slots below it.
     height: u32 = 0
     slot: u32 = 0
@@ -51,6 +51,8 @@ struct Block {
     otherwise: u64 = NO_PATCH
     /// A branch to its end runs.
     reached: bool = false
+    /// How many locals of `filled` were set before it.
+    filled: u64 = 0
 }
 
 /// A block that catches exceptions and is open. Its body's code is from `from` to `to`, which is known when `body` is false.
@@ -98,8 +100,11 @@ struct Translator {
     stack: Vec<Entry> = []
     blocks: Vec<Block> = []
     tries: Vec<Try> = []
-    local_types: Vec<u8> = []
+    local_types: Vec<u32> = []
     local_slots: Vec<u32> = []
+    /// Locals without a value to start with, as long as they have none, and those that got one, in that order.
+    unset: Vec<bool> = []
+    filled: Vec<u32> = []
     /// Entries that are still locals.
     lazy: Vec<u32> = []
     /// All entries before this one are in their slots.
@@ -180,6 +185,8 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
     t.lazy.clear()
     t.local_types.clear()
     t.local_slots.clear()
+    t.unset.clear()
+    t.filled.clear()
     t.typ = m.funcs[f]
     t.dead = false
     if t.code.len() > 0x7fff_0000 { fail bad("the module is too large") }
@@ -196,7 +203,7 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
     let groups = r.count(b)?
     for _ in 0..groups {
         let n = r.u32(b)?
-        let typ = r.value_type(b)?
+        let typ = m.value_type(mut r, b)?
         if n > MAX_LOCALS || t.local_types.len() + n.to_u64() > MAX_LOCALS.to_u64() { fail bad("local count too large") }
         for _ in 0..n {
             t.local_types.push(typ)
@@ -205,6 +212,11 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
         }
     }
     if slot > MAX_SLOTS { fail bad("local count too large") }
+    for i in m.types[t.typ].params.len()..t.local_types.len() {
+        if has_default(t.local_types[i]) { continue }
+        while t.unset.len() < i { t.unset.push(false) }
+        t.unset.push(true)
+    }
     t.top = slot
     t.most = std.num.max(slot, widths(m.types[t.typ].results))
     let enter = t.code.len()
@@ -234,27 +246,26 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
 
 // ---- types of blocks ----
 
-fn Translator.block_type(mut _t: Translator, m: Module, mut r: Reader, b: [u8]) -> (u32, u8) fails { Bad } {
+fn Translator.block_type(mut _t: Translator, m: Module, mut r: Reader, b: [u8]) -> (u32, u32) fails { Bad } {
     if r.at >= r.end { fail bad("unexpected end") }
     let c = b[r.at]
     if c == 0x40 {
         r.at += 1
         return (NO_TYPE, 0)
     }
-    if c >= 0x40 && c < 0x80 { return (NO_TYPE, r.value_type(b)?) }
+    if c >= 0x40 && c < 0x80 { return (NO_TYPE, m.value_type(mut r, b)?) }
     let i = r.u32(b)?
-    if i.to_u64() >= m.types.len() { fail Bad { msg: "block type index $i is not a signature definition" } }
-    (i, 0)
+    (m.func_type(i)?, 0)
 }
 /// The types a branch to the block brings: a loop's parameters, another's results.
-fn Translator.label_types(t: Translator, m: Module, block: u64) -> Vec<u8> {
+fn Translator.label_types(t: Translator, m: Module, block: u64) -> Vec<u32> {
     if t.blocks[block].kind == LOOP { t.start_types(m, block) } else { t.end_types(m, block) }
 }
-fn Translator.start_types(t: Translator, m: Module, block: u64) -> Vec<u8> {
+fn Translator.start_types(t: Translator, m: Module, block: u64) -> Vec<u32> {
     let i = t.blocks[block].typ
     if i == NO_TYPE || t.blocks[block].kind == BODY { [] } else { m.types[i].params.clone() }
 }
-fn Translator.end_types(t: Translator, m: Module, block: u64) -> Vec<u8> {
+fn Translator.end_types(t: Translator, m: Module, block: u64) -> Vec<u32> {
     let i = t.blocks[block].typ
     if i != NO_TYPE { return m.types[i].results.clone() }
     let one = t.blocks[block].one
@@ -264,8 +275,8 @@ fn Translator.end_types(t: Translator, m: Module, block: u64) -> Vec<u8> {
 // ---- the operand stack ----
 
 /// A new entry whose value is, or will be, in its slot. Returns the slot.
-fn Translator.push(mut t: Translator, typ: u8) -> u32 fails { Bad } { t.push_at(typ, AT_SLOT, 0)? }
-fn Translator.push_at(mut t: Translator, typ: u8, at: u8, v: u64) -> u32 fails { Bad } {
+fn Translator.push(mut t: Translator, typ: u32) -> u32 fails { Bad } { t.push_at(typ, AT_SLOT, 0)? }
+fn Translator.push_at(mut t: Translator, typ: u32, at: u8, v: u64) -> u32 fails { Bad } {
     let slot = t.top
     t.top += width(typ)
     if t.top > t.most {
@@ -277,10 +288,10 @@ fn Translator.push_at(mut t: Translator, typ: u8, at: u8, v: u64) -> u32 fails {
     t.stack.push(Entry { at, typ, slot, v })
     slot
 }
-fn Translator.push_all(mut t: Translator, types: [u8]) fails { Bad } { for x in types { let _ = t.push(x)? } }
+fn Translator.push_all(mut t: Translator, types: [u32]) fails { Bad } { for x in types { let _ = t.push(x)? } }
 
 @cold
-priv fn mismatch(want: u8, got: u8) -> Bad { Bad { msg: "type error: expected type ${type_name(want)}, found ${type_name(got)}" } }
+priv fn mismatch(want: u32, got: u32) -> Bad { Bad { msg: "type error: expected type ${type_name(want)}, found ${type_name(got)}" } }
 
 fn Translator.pop_any(mut t: Translator) -> Entry fails { Bad } {
     let n = t.stack.len()
@@ -295,17 +306,35 @@ fn Translator.pop_any(mut t: Translator) -> Entry fails { Bad } {
     if e.at == AT_LOCAL { let _ = t.lazy.try_pop() }
     e
 }
+/// Puts back what was just popped, as a value of another type.
+fn Translator.put_back(mut t: Translator, e: Entry, typ: u32) fails { Bad } {
+    if e.at == AT_LOCAL { t.lazy.push(t.stack.len().to_u32()) }
+    let _ = t.push_at(typ, e.at, e.v)?
+}
+/// Pops a value of a type that nothing extends: a number or a vector.
 @inline(always)
-fn Translator.pop(mut t: Translator, want: u8) -> Entry fails { Bad } {
+fn Translator.pop(mut t: Translator, want: u32) -> Entry fails { Bad } {
     let e = t.pop_any()?
     if e.typ != want && e.typ != ANY && want != ANY { fail mismatch(want, e.typ) }
     e
 }
-fn Translator.pop_all(mut t: Translator, types: [u8]) fails { Bad } {
+fn Translator.pop_as(mut t: Translator, m: Module, want: u32) -> Entry fails { Bad } {
+    let e = t.pop_any()?
+    if e.typ != want && !m.fits(e.typ, want) { fail mismatch(want, e.typ) }
+    e
+}
+/// Pops a reference of any type.
+fn Translator.pop_ref(mut t: Translator) -> Entry fails { Bad } {
+    let e = t.pop_any()?
+    if e.typ == ANY { return Entry { typ: SOME_REF, ..e } }
+    if !is_ref(e.typ) { fail Bad { msg: "expected reference type, found ${type_name(e.typ)}" } }
+    e
+}
+fn Translator.pop_all(mut t: Translator, m: Module, types: [u32]) fails { Bad } {
     let i = types.len
     while i > 0 {
         i -= 1
-        let _ = t.pop(types[i])?
+        let _ = t.pop_as(m, types[i])?
     }
 }
 
@@ -402,10 +431,10 @@ fn Translator.settle(mut t: Translator, from: u64) {
     while !t.lazy.is_empty() && t.lazy[t.lazy.len() - 1].to_u64() >= from { let _ = t.lazy.try_pop() }
 }
 /// Pops arguments into consecutive slots. Returns the first.
-fn Translator.pop_args(mut t: Translator, types: [u8]) -> u32 fails { Bad } {
+fn Translator.pop_args(mut t: Translator, m: Module, types: [u32]) -> u32 fails { Bad } {
     let n = t.stack.len()
     if n >= types.len { t.settle(std.num.max(n - types.len, t.blocks[t.blocks.len() - 1].height.to_u64())) }
-    t.pop_all(types)?
+    t.pop_all(m, types)?
     t.top
 }
 
@@ -543,8 +572,8 @@ priv fn Translator.give_back(mut t: Translator, n: u64) {
     t.emit(word(OP_RETN, e.slot, t.saved, size))
 }
 
-/// Checks the last entries against the types, and gives those of unknown type theirs.
-fn Translator.expect(mut t: Translator, types: [u8]) fails { Bad } {
+/// Checks the last entries against the types. From then on they have those.
+fn Translator.expect(mut t: Translator, m: Module, types: [u32]) fails { Bad } {
     t.work += types.len >> 4
     let last = t.blocks.len() - 1
     let have = t.stack.len() - t.blocks[last].height.to_u64()
@@ -552,13 +581,15 @@ fn Translator.expect(mut t: Translator, types: [u8]) fails { Bad } {
         fail Bad { msg: "expected ${types.len} elements on the stack, found $have" }
     }
     if t.blocks[last].open {
-        t.pop_all(types)?
+        t.pop_all(m, types)?
         return t.push_all(types)?
     }
     let first = t.stack.len() - types.len
     for i in 0..types.len {
         let got = t.stack[first + i].typ
-        if got != types[i] && got != ANY { fail mismatch(types[i], got) }
+        if got == types[i] { continue }
+        if !m.fits(got, types[i]) { fail mismatch(types[i], got) }
+        t.stack[first + i].typ = types[i]
     }
 }
 fn Translator.depth(t: Translator, d: u32) -> u64 fails { Bad } {
@@ -568,12 +599,12 @@ fn Translator.depth(t: Translator, d: u32) -> u64 fails { Bad } {
 
 // ---- control ----
 
-priv fn Translator.open_block(mut t: Translator, m: Module, kind: u8, typ: (u32, u8), x: Option<Test>) fails { Bad } {
-    let block = Block { kind, typ: typ.0, one: typ.1, dead: t.dead }
+priv fn Translator.open_block(mut t: Translator, m: Module, kind: u8, typ: (u32, u32), x: Option<Test>) fails { Bad } {
+    let block = Block { kind, typ: typ.0, one: typ.1, dead: t.dead, filled: t.filled.len() }
     t.settle(t.blocks[t.blocks.len() - 1].height.to_u64())
-    let params: Vec<u8> = if typ.0 == NO_TYPE { [] } else { m.types[typ.0].params.clone() }
+    let params: Vec<u32> = if typ.0 == NO_TYPE { [] } else { m.types[typ.0].params.clone() }
     if x is .Some(cond) { block.otherwise = t.branch_on(cond, false) }
-    t.pop_all(params)?
+    t.pop_all(m, params)?
     block.height = t.stack.len().to_u32()
     block.slot = t.top
     if kind == LOOP {
@@ -585,17 +616,26 @@ priv fn Translator.open_block(mut t: Translator, m: Module, kind: u8, typ: (u32,
 }
 
 /// The end of a block, or of the part before its else: its results are the entries above its height, and settled.
-priv fn Translator.close(mut t: Translator, types: [u8]) fails { Bad } {
+priv fn Translator.close(mut t: Translator, m: Module, types: [u32]) fails { Bad } {
     let last = t.blocks.len() - 1
-    t.expect(types)?
+    t.expect(m, types)?
+    t.empty_locals(t.blocks[last].filled)
     let have = t.stack.len() - t.blocks[last].height.to_u64()
     if have != types.len { fail Bad { msg: "expected ${types.len} elements on the stack for fallthru, found $have" } }
+}
+
+/// After a block its locals without a value to start with have none again.
+priv fn Translator.empty_locals(mut t: Translator, n: u64) {
+    while t.filled.len() > n {
+        let .Some(i) = t.filled.try_pop() else { return }
+        t.unset[i] = true
+    }
 }
 
 priv fn Translator.otherwise(mut t: Translator, m: Module) fails { Bad } {
     let last = t.blocks.len() - 1
     if t.blocks[last].kind != IF { fail bad("else does not match an if") }
-    t.close(t.end_types(m, last))?
+    t.close(m, t.end_types(m, last))?
     t.settle(t.blocks[last].height.to_u64())
     let p = t.jump()
     t.aim(p, last)
@@ -611,13 +651,13 @@ priv fn Translator.otherwise(mut t: Translator, m: Module) fails { Bad } {
 priv fn Translator.end(mut t: Translator, m: Module) fails { Bad } {
     let last = t.blocks.len() - 1
     let types = t.end_types(m, last)
-    t.close(types)?
+    t.close(m, types)?
     if t.blocks[last].kind == BODY {
         if !t.dead { t.give_back(types.len()) }
         t.blocks.clear()
         return
     }
-    if t.blocks[last].kind == IF && !same_bytes(t.start_types(m, last), types) { fail bad("type error in fallthru: an if without else must give what it takes") }
+    if t.blocks[last].kind == IF && !m.all_fit(t.start_types(m, last), types) { fail bad("type error in fallthru: an if without else must give what it takes") }
     // After an older catch the values are a slot higher.
     if t.blocks[last].kind == CATCH { if !t.dead { t.bring(last, types.len()) } } else { t.settle(t.blocks[last].height.to_u64()) }
     let .Some(block) = t.blocks.try_pop() else { return }
@@ -647,7 +687,7 @@ priv fn Translator.end_body(mut t: Translator) {
     t.tries[last].to = t.code.len().to_u32()
     t.label = t.code.len()
 }
-priv fn Translator.tag_types(t: Translator, m: Module, tag: u32) -> Vec<u8> fails { Bad } {
+priv fn Translator.tag_types(t: Translator, m: Module, tag: u32) -> Vec<u32> fails { Bad } {
     let _ = t.typ
     if tag == ANY_TAG { return [] }
     if tag.to_u64() >= m.tags.len() { fail Bad { msg: "unknown tag $tag" } }
@@ -671,8 +711,8 @@ priv fn Translator.try_table(mut t: Translator, m: Module, mut r: Reader, b: [u8
         let tag = if kind < 2 { r.u32(b)? } else { ANY_TAG }
         let block = t.depth(r.u32(b)?)?
         let types = t.tag_types(m, tag)?
-        if kind & 1 != 0 { types.push(EXNREF) }
-        if !same_bytes(types, t.label_types(m, block)) { fail bad("catch: type mismatch between the exception and the label") }
+        if kind & 1 != 0 { types.push(EXNREF | NON_NULL) }
+        if !m.all_fit(types, t.label_types(m, block)) { fail bad("catch: type mismatch between the exception and the label") }
         clauses.push(Clause { tag, keeps: kind & 1 != 0, block: block.to_u32() })
     }
     t.open_block(m, TRY_TABLE, typ, .None)?
@@ -688,7 +728,7 @@ priv fn Translator.catch_part(mut t: Translator, m: Module, tag: u32) fails { Ba
     if n > 0 && t.tries[k].clauses[n - 1].tag == ANY_TAG { fail bad("catch after catch_all") }
     let types = t.tag_types(m, tag)?
     let results = t.end_types(m, last)
-    t.close(results)?
+    t.close(m, results)?
     t.go(last, results.len())
     t.end_body()
     t.cut(t.blocks[last].height, t.blocks[last].slot)
@@ -721,7 +761,7 @@ priv fn Translator.end_try(mut t: Translator, m: Module, block: Block) -> u64 fa
         t.cut(block.height, block.slot)
         let types = t.tag_types(m, c.tag)?
         let words = widths(types)
-        if c.keeps { types.push(EXNREF) }
+        if c.keeps { types.push(EXNREF | NON_NULL) }
         t.handlers.push(Handler { tag: c.tag, target: t.caught(widths(types)), keep: if c.keeps { h.slot + words } else { NO_SLOT }, ..h })
         t.push_all(types)?
         t.go(c.block.to_u64(), types.len())
@@ -739,7 +779,7 @@ priv fn Translator.delegate(mut t: Translator, m: Module, d: u32) fails { Bad } 
 }
 priv fn Translator.throw(mut t: Translator, m: Module, tag: u32) fails { Bad } {
     let types = t.tag_types(m, tag)?
-    let base = t.pop_args(types)?
+    let base = t.pop_args(m, types)?
     t.emit(word_n(OP_THROW, base, tag))
     t.stop()
 }
@@ -781,7 +821,7 @@ priv fn Translator.br_table(mut t: Translator, m: Module, mut r: Reader, b: [u8]
         if checked.insert(d) {
             let types = t.label_types(m, block)
             if types.len() != count { fail bad("br_table: label arity inconsistent with the others") }
-            t.expect_loose(types)?
+            t.expect_loose(m, types)?
         }
         if t.dead { continue }
         let p = (table + k) << 1 | 1
@@ -799,15 +839,15 @@ priv fn Translator.br_table(mut t: Translator, m: Module, mut r: Reader, b: [u8]
     }
     t.stop()
 }
-/// As `expect`, but entries of unknown type stay so: the next label may want others.
-priv fn Translator.expect_loose(mut t: Translator, types: [u8]) fails { Bad } {
+/// As `expect`, but the entries keep their types: the next label may want others.
+priv fn Translator.expect_loose(t: Translator, m: Module, types: [u32]) fails { Bad } {
     let last = t.blocks.len() - 1
-    if !t.blocks[last].open { return t.expect(types)? }
     let have = t.stack.len() - t.blocks[last].height.to_u64()
+    if have < types.len && !t.blocks[last].open { fail Bad { msg: "expected ${types.len} elements on the stack, found $have" } }
     for i in 0..std.num.min(have, types.len) {
         let got = t.stack[t.stack.len() - 1 - i].typ
         let want = types[types.len - 1 - i]
-        if got != want && got != ANY { fail mismatch(want, got) }
+        if !m.fits(got, want) { fail mismatch(want, got) }
     }
 }
 
@@ -815,15 +855,18 @@ priv fn Translator.br_if(mut t: Translator, m: Module, d: u32) fails { Bad } {
     let c = t.pop(I32)?
     let block = t.depth(d)?
     let types = t.label_types(m, block)
-    t.expect(types)?
+    t.expect(m, types)?
     if t.dead { return }
-    let x = t.test_of(c)
-    if !t.moves(block, types.len()) {
+    t.branch_if(t.test_of(c), block, types.len())
+}
+/// Goes to the block with the values of the last `n` entries if the test says so.
+fn Translator.branch_if(mut t: Translator, x: Test, block: u64, n: u64) {
+    if !t.moves(block, n) {
         let p = t.branch_on(x, true)
         return t.aim(p, block)
     }
     let past = t.branch_on(x, false)
-    t.go(block, types.len())
+    t.go(block, n)
     t.land(past)
 }
 
@@ -832,7 +875,7 @@ priv fn Translator.br_if(mut t: Translator, m: Module, d: u32) fails { Bad } {
 priv fn Translator.call(mut t: Translator, m: Module, f: u32) fails { Bad } {
     if f.to_u64() >= m.funcs.len() { fail Bad { msg: "function index #$f is out of bounds" } }
     let typ = m.funcs[f]
-    let base = t.pop_args(m.types[typ].params)?
+    let base = t.pop_args(m, m.types[typ].params)?
     if !t.dead {
         if f >= m.imported_funcs { t.calls.push(t.code.len() << 1) }
         t.code.push(word_n(if f >= m.imported_funcs { OP_CALL } else { OP_CALL_IMPORT }, base, f))
@@ -840,14 +883,13 @@ priv fn Translator.call(mut t: Translator, m: Module, f: u32) fails { Bad } {
     t.push_all(m.types[typ].results)?
 }
 priv fn Translator.call_indirect(mut t: Translator, m: Module, mut r: Reader, b: [u8], tail: bool) fails { Bad } {
-    let typ = r.u32(b)?
+    let typ = m.func_type(r.u32(b)?)?
     let table = r.u32(b)?
-    if typ.to_u64() >= m.types.len() { fail Bad { msg: "type index #$typ is not a signature definition" } }
-    if t.table(m, table)? != FUNCREF { fail bad("call_indirect: immediate table is not of function type") }
-    let i = t.pop(I32)?
+    let e = t.table(m, table)?
+    if !m.fits(e.typ, FUNCREF) { fail bad("call_indirect: immediate table is not of function type") }
     // The index is read before the called function's frame is written.
-    let at = t.use_of(i)
-    let base = t.pop_args(m.types[typ].params)?
+    let at = t.pop_address(e.limits.wide)?
+    let base = t.pop_args(m, m.types[typ].params)?
     let same = m.same[typ].to_u64()
     if tail {
         t.same_results(m, typ)?
@@ -860,19 +902,35 @@ priv fn Translator.call_indirect(mut t: Translator, m: Module, mut r: Reader, b:
     t.emit(same)
     t.push_all(m.types[typ].results)?
 }
+priv fn Translator.call_ref(mut t: Translator, m: Module, typ: u32, tail: bool) fails { Bad } {
+    let _ = m.func_type(typ)?
+    let e = t.pop_as(m, defined(m.same[typ]))?
+    let at = t.use_of(e)
+    let base = t.pop_args(m, m.types[typ].params)?
+    if tail {
+        t.same_results(m, typ)?
+        t.not_caught(2)
+        t.emit(word(OP_CALL_REF, base, at, 1))
+        t.emit(widths(m.types[typ].params).to_u64() << 32 | t.saved.to_u64() << 48)
+        return t.after_tail(m, typ)?
+    }
+    t.emit(word(OP_CALL_REF, base, at, 0))
+    t.emit(0)
+    t.push_all(m.types[typ].results)?
+}
 priv fn Translator.tail_call(mut t: Translator, m: Module, f: u32) fails { Bad } {
     if f.to_u64() >= m.funcs.len() { fail Bad { msg: "function index #$f is out of bounds" } }
     let typ = m.funcs[f]
     t.same_results(m, typ)?
     if f < m.imported_funcs {
-        let _ = t.pop_args(m.types[typ].params)?
+        let _ = t.pop_args(m, m.types[typ].params)?
         t.push_all(m.types[typ].params)?
         t.not_caught(1)
         t.call(m, f)?
         if !t.dead { t.give_back(m.types[typ].results.len()) }
         return t.stop()
     }
-    let base = t.pop_args(m.types[typ].params)?
+    let base = t.pop_args(m, m.types[typ].params)?
     if !t.dead {
         t.code.push(word(OP_TAIL_CALL, base, widths(m.types[typ].params), t.saved))
         t.calls.push(t.code.len() << 1 | 1)
@@ -881,7 +939,7 @@ priv fn Translator.tail_call(mut t: Translator, m: Module, f: u32) fails { Bad }
     t.stop()
 }
 priv fn Translator.same_results(t: Translator, m: Module, typ: u32) fails { Bad } {
-    if !same_bytes(m.types[typ].results, m.types[t.typ].results) { fail bad("tail call type error") }
+    if !m.all_fit(m.types[typ].results, m.types[t.typ].results) { fail bad("tail call type error") }
 }
 /// The called function may be another instance's: that one is called as usual, and returns to a return.
 priv fn Translator.after_tail(mut t: Translator, m: Module, typ: u32) fails { Bad } {
@@ -892,12 +950,13 @@ priv fn Translator.after_tail(mut t: Translator, m: Module, typ: u32) fails { Ba
 
 // ---- locals and globals ----
 
-priv fn Translator.local(t: Translator, i: u32) -> u8 fails { Bad } {
+priv fn Translator.local(t: Translator, i: u32) -> u32 fails { Bad } {
     if i.to_u64() >= t.local_types.len() { fail Bad { msg: "invalid local index: $i" } }
     t.local_types[i]
 }
 priv fn Translator.local_get(mut t: Translator, i: u32) fails { Bad } {
     let typ = t.local(i)?
+    if i.to_u64() < t.unset.len() && t.unset[i] { fail Bad { msg: "uninitialized local: $i" } }
     let from = t.local_slots[i]
     if t.lazy.len() >= MAX_LAZY {
         let slot = t.push(typ)?
@@ -906,9 +965,13 @@ priv fn Translator.local_get(mut t: Translator, i: u32) fails { Bad } {
     t.lazy.push(t.stack.len().to_u32())
     let _ = t.push_at(typ, AT_LOCAL, from.to_u64())?
 }
-priv fn Translator.local_set(mut t: Translator, i: u32, keep: bool) fails { Bad } {
+priv fn Translator.local_set(mut t: Translator, m: Module, i: u32, keep: bool) fails { Bad } {
     let typ = t.local(i)?
-    let e = t.pop(typ)?
+    let e = t.pop_as(m, typ)?
+    if i.to_u64() < t.unset.len() && t.unset[i] {
+        t.unset[i] = false
+        t.filled.push(i)
+    }
     let to = t.local_slots[i]
     // Entries that still are this local get its old value.
     let k: u64 = 0
@@ -944,39 +1007,84 @@ priv fn Translator.global(mut t: Translator, m: Module, i: u32, set: bool) fails
         return t.define(word_n(op, to, m.places[i]))
     }
     if !g.mutable { fail Bad { msg: "immutable global #$i cannot be assigned" } }
-    let e = t.pop(g.typ)?
+    let e = t.pop_as(m, g.typ)?
     let from = t.use_of(e)
     t.emit(word_n(op + 1, from, m.places[i]))
 }
 
 // ---- tables and memories ----
 
-/// The type of a table's elements.
-priv fn Translator.table(t: Translator, m: Module, i: u32) -> u8 fails { Bad } {
+priv fn Translator.table(t: Translator, m: Module, i: u32) -> Extern fails { Bad } {
     if i.to_u64() >= m.tables.len() || i > 0xffff { fail Bad { msg: "table index $i is out of bounds" } }
     let _ = t.typ
-    m.tables[i].typ
+    m.tables[i]
 }
-fn Translator.memory(t: Translator, m: Module) fails { Bad } {
+/// The memory's limits.
+fn Translator.memory(t: Translator, m: Module, i: u32) -> Limits fails { Bad } {
     let _ = t.typ
-    if m.memories.is_empty() { fail bad("memory index 0 exceeds number of declared memories (0)") }
+    if i.to_u64() >= m.memories.len() || i > 0xffff { fail Bad { msg: "memory index $i exceeds number of declared memories (${m.memories.len()})" } }
+    m.memories[i].limits
 }
-/// The offset of a load or store of 2^`most` bytes.
-fn Translator.offset(t: Translator, m: Module, mut r: Reader, b: [u8], most: u32) -> u32 fails { Bad } {
-    t.memory(m)?
+/// Where in memory a load or store is, besides its address.
+@derive(Copy)
+struct Offset {
+    memory: u32
+    wide: bool
+    /// Below 2^32: the address is a constant for a greater one.
+    n: u32
+    /// No memory has room for the offset alone.
+    beyond: bool = false
+}
+/// The memory and offset of a load or store of 2^`most` bytes.
+fn Translator.offset(t: Translator, m: Module, mut r: Reader, b: [u8], most: u32) -> Offset fails { Bad } {
     let align = r.u32(b)?
+    // Bit 6 says that the memory's index comes next.
+    let memory = if align & 64 != 0 { r.u32(b)? } else { 0 }
+    let l = t.memory(m, memory)?
+    align &= ~64
     if align > most { fail Bad { msg: "invalid alignment; expected maximum alignment is $most, actual alignment is $align" } }
-    r.u32(b)?
+    let n = if l.wide { r.u64(b)? } else { r.u32(b)?.to_u64() }
+    Offset { memory, wide: l.wide, n: std.num.min(n, 0xffff_ffff).to_u32(), beyond: n > 0xffff_ffff }
+}
+/// Pops an address and returns its slot, where only the lower 32 bits count. No memory or table has as many as 2^32 bytes or
+/// elements if its addresses have 64 bits, so 0xffff_ffff can stand for all greater ones.
+fn Translator.pop_address(mut t: Translator, wide: bool) -> u32 fails { Bad } {
+    let e = t.pop(if wide { I64 } else { I32 })?
+    if !wide { return t.low_of(e) }
+    t.narrow(e)
+}
+priv fn Translator.narrow(mut t: Translator, e: Entry) -> u32 {
+    if e.at == AT_CONST {
+        t.move_to(Entry { v: std.num.min(e.v, 0xffff_ffff), ..e }, e.slot)
+        return e.slot
+    }
+    let a = t.use_of(e)
+    t.define(word(OP_GC, e.slot, a, 0))
+    t.more(GC_NARROW.to_u64())
+    e.slot
+}
+/// The address of a load or store.
+fn Translator.pop_place(mut t: Translator, o: Offset) -> u32 fails { Bad } {
+    if !o.beyond { return t.pop_address(o.wide)? }
+    let e = t.pop(I64)?
+    t.move_to(Entry { at: AT_CONST, v: 0xffff_ffff, ..e }, e.slot)
+    e.slot
+}
+/// The same for operands that were popped into the slots from `slot` on: `wide` has a flag for each.
+priv fn Translator.narrow_args(mut t: Translator, slot: u32, wide: [bool]) {
+    for i in 0..wide.len { if wide[i] { let _ = t.narrow(Entry { typ: I64, slot: slot + lo(i) }) } }
+    t.forget()
+}
+/// Slot `to` has what a memory or table had before it grew, or 0xffff_ffff if it didn't: as a 64-bit number that is -1.
+priv fn Translator.grown(mut t: Translator, to: u32, wide: bool) {
+    if !wide { return }
+    t.emit(word(OP_GC, to, to, 0))
+    t.emit(GC_WIDEN.to_u64())
 }
 priv fn Translator.slow(mut t: Translator, base: u32, what: u32, x: u32, y: u32) {
     t.emit(word(OP_SLOW, base, what, x))
     t.emit(y.to_u64())
 }
-priv fn Translator.zero_byte(t: Translator, mut r: Reader, b: [u8]) fails { Bad } {
-    let _ = t.typ
-    if r.byte(b)? != 0 { fail bad("expected memory index 0") }
-}
-
 /// The operations behind the prefix 0xfc.
 priv fn Translator.misc(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails { Bad } {
     let op = r.u32(b)?
@@ -989,11 +1097,12 @@ priv fn Translator.misc(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fa
         }
         8 => {
             let i = r.u32(b)?
-            t.zero_byte(mut r, b)?
-            t.memory(m)?
+            let k = r.u32(b)?
+            let l = t.memory(m, k)?
             t.data(m, i)?
-            let base = t.pop_args([I32, I32, I32])?
-            t.slow(base, SLOW_MEMORY_INIT, 0, i)
+            let base = t.pop_args(m, [index_type(l), I32, I32])?
+            t.narrow_args(base, [l.wide])
+            t.slow(base, SLOW_MEMORY_INIT, k, i)
         }
         9 => {
             let i = r.u32(b)?
@@ -1001,25 +1110,30 @@ priv fn Translator.misc(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fa
             t.slow(t.top, SLOW_DATA_DROP, 0, i)
         }
         10 => {
-            t.zero_byte(mut r, b)?
-            t.zero_byte(mut r, b)?
-            t.memory(m)?
-            let base = t.pop_args([I32, I32, I32])?
-            t.emit(word(OP_MEMORY_COPY, base, 0, 0))
+            let to = r.u32(b)?
+            let from = r.u32(b)?
+            let p = t.memory(m, to)?
+            let q = t.memory(m, from)?
+            let both = p.wide && q.wide
+            let base = t.pop_args(m, [index_type(p), index_type(q), if both { I64 } else { I32 }])?
+            t.narrow_args(base, [p.wide, q.wide, both])
+            if to == 0 && from == 0 { t.emit(word(OP_MEMORY_COPY, base, 0, 0)) } else { t.slow(base, SLOW_MEMORY_COPY, to, from) }
         }
         11 => {
-            t.zero_byte(mut r, b)?
-            t.memory(m)?
-            let base = t.pop_args([I32, I32, I32])?
-            t.emit(word(OP_MEMORY_FILL, base, 0, 0))
+            let k = r.u32(b)?
+            let l = t.memory(m, k)?
+            let base = t.pop_args(m, [index_type(l), I32, index_type(l)])?
+            t.narrow_args(base, [l.wide, false, l.wide])
+            if k == 0 { t.emit(word(OP_MEMORY_FILL, base, 0, 0)) } else { t.slow(base, SLOW_MEMORY_FILL, k, 0) }
         }
         12 => {
             let i = r.u32(b)?
             let table = r.u32(b)?
-            let typ = t.table(m, table)?
+            let e = t.table(m, table)?
             if i.to_u64() >= m.elements.len() { fail Bad { msg: "invalid element segment index: $i" } }
-            if m.elements[i].typ != typ { fail bad("table.init: type mismatch") }
-            let base = t.pop_args([I32, I32, I32])?
+            if !m.fits(m.elements[i].typ, e.typ) { fail bad("table.init: type mismatch") }
+            let base = t.pop_args(m, [index_type(e.limits), I32, I32])?
+            t.narrow_args(base, [e.limits.wide])
             t.slow(base, SLOW_TABLE_INIT, table, i)
         }
         13 => {
@@ -1030,33 +1144,40 @@ priv fn Translator.misc(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fa
         14 => {
             let to = r.u32(b)?
             let from = r.u32(b)?
-            if t.table(m, to)? != t.table(m, from)? { fail bad("table.copy: type mismatch") }
-            let base = t.pop_args([I32, I32, I32])?
+            let p = t.table(m, to)?
+            let q = t.table(m, from)?
+            if !m.fits(q.typ, p.typ) { fail bad("table.copy: type mismatch") }
+            let both = p.limits.wide && q.limits.wide
+            let base = t.pop_args(m, [index_type(p.limits), index_type(q.limits), if both { I64 } else { I32 }])?
+            t.narrow_args(base, [p.limits.wide, q.limits.wide, both])
             t.slow(base, SLOW_TABLE_COPY, to, from)
         }
         15 => {
             let table = r.u32(b)?
-            let typ = t.table(m, table)?
-            let base = t.pop_args([typ, I32])?
+            let e = t.table(m, table)?
+            let base = t.pop_args(m, [e.typ, index_type(e.limits)])?
+            t.narrow_args(base, [false, e.limits.wide])
             t.slow(base, SLOW_TABLE_GROW, table, 0)
-            let _ = t.push(I32)?
+            t.grown(base, e.limits.wide)
+            let _ = t.push(index_type(e.limits))?
         }
         16 => {
             let table = r.u32(b)?
-            let _ = t.table(m, table)?
-            let base = t.push(I32)?
+            let e = t.table(m, table)?
+            let base = t.push(index_type(e.limits))?
             t.slow(base, SLOW_TABLE_SIZE, table, 0)
         }
         17 => {
             let table = r.u32(b)?
-            let typ = t.table(m, table)?
-            let base = t.pop_args([I32, typ, I32])?
+            let e = t.table(m, table)?
+            let base = t.pop_args(m, [index_type(e.limits), e.typ, index_type(e.limits)])?
+            t.narrow_args(base, [e.limits.wide, false, e.limits.wide])
             t.slow(base, SLOW_TABLE_FILL, table, 0)
         }
         _ => fail Bad { msg: "invalid numeric opcode 0xfc $op" }
     }
 }
-priv fn Translator.data(t: Translator, m: Module, i: u32) fails { Bad } {
+fn Translator.data(t: Translator, m: Module, i: u32) fails { Bad } {
     let _ = t.typ
     let .Some(n) = m.data_count else { fail bad("data count section required") }
     if i >= n { fail Bad { msg: "invalid data segment index: $i" } }
@@ -1065,7 +1186,7 @@ priv fn Translator.data(t: Translator, m: Module, i: u32) fails { Bad } {
 // ---- numbers ----
 
 /// What the numeric operations from 0x45 take (twice, for two operands) and give.
-priv fn numeric_type(op: u8) -> (u8, u8, bool) {
+priv fn numeric_type(op: u8) -> (u32, u32, bool) {
     match op {
         0x45 => (I32, I32, false)
         x if x >= 0x46 && x <= 0x4f => (I32, I32, true)
@@ -1125,7 +1246,7 @@ priv fn with_number(op: u8) -> u8 {
     }
 }
 /// The constant as a signed number.
-priv fn signed_constant(typ: u8, v: u64) -> i64 { if typ == I32 { v.to_u32().to_i32().to_i64() } else { v.to_i64() } }
+priv fn signed_constant(typ: u32, v: u64) -> i64 { if typ == I32 { v.to_u32().to_i32().to_i64() } else { v.to_i64() } }
 priv fn half(x: i64) -> u32 { x.to_u64().to_u32() & 0xffff }
 priv fn lower(x: i64) -> u32 { x.to_u64().to_u32() }
 
@@ -1147,7 +1268,7 @@ priv fn mirror(op: u8) -> u8 {
         _ => 0
     }
 }
-priv fn Translator.binary(mut t: Translator, op: u8, from: u8, to: u8, x: Entry, y: Entry) fails { Bad } {
+priv fn Translator.binary(mut t: Translator, op: u8, from: u32, to: u32, x: Entry, y: Entry) fails { Bad } {
     let compares = op >= 0x46 && op <= 0x5a
     if y.at == AT_CONST && (from == I32 || from == I64) {
         let n = signed_constant(from, y.v)
@@ -1198,14 +1319,11 @@ priv fn Translator.binary(mut t: Translator, op: u8, from: u8, to: u8, x: Entry,
     t.compared = 0
     t.define(word(if op >= 0x83 && op <= 0x85 { op - 0x12 } else { op }, slot, a, c))
 }
-priv fn Translator.low_or(mut t: Translator, e: Entry, typ: u8) -> u32 { if typ == I32 { t.low_of(e) } else { t.use_of(e) } }
-priv fn Translator.unary(mut t: Translator, op: u8, from: u8, to: u8) fails { Bad } {
+priv fn Translator.low_or(mut t: Translator, e: Entry, typ: u32) -> u32 { if typ == I32 { t.low_of(e) } else { t.use_of(e) } }
+priv fn Translator.unary(mut t: Translator, op: u8, from: u32, to: u32) fails { Bad } {
     // The same bits: only the entry's type changes.
     if (op >= 0xbc && op <= 0xbf) || op == 0xad {
-        let e = t.pop(from)?
-        if e.at == AT_LOCAL { t.lazy.push(t.stack.len().to_u32()) }
-        let _ = t.push_at(to, e.at, e.v)?
-        return
+        return t.put_back(t.pop(from)?, to)?
     }
     let e = t.pop(from)?
     if op == 0x45 && e.at == AT_SLOT && t.just_defined(e.slot) {
@@ -1224,7 +1342,7 @@ priv fn Translator.unary(mut t: Translator, op: u8, from: u8, to: u8) fails { Ba
 }
 
 /// The value's type and the largest alignment (as a power of 2) of a load or store.
-priv fn access_type(op: u8) -> (u8, u32) {
+fn access_type(op: u8) -> (u32, u32) {
     match op {
         0x28 | 0x36 => (I32, 2)
         0x29 | 0x37 => (I64, 3)
@@ -1259,26 +1377,35 @@ priv fn with_sum(store: bool, two: bool, kind: u8) -> u8 {
 }
 priv fn Translator.access(mut t: Translator, m: Module, given: u8, mut r: Reader, b: [u8]) fails { Bad } {
     let (typ, most) = access_type(given)
-    let offset = t.offset(m, mut r, b, most)?
+    let o = t.offset(m, mut r, b, most)?
+    let offset = o.n
     let far = offset > 0xffff
     let (op, kind) = plain(given)
     let value: u32 = 0
     if op >= 0x36 {
         let v = t.pop(typ)?
-        if v.at == AT_CONST && kind != 0 && !far {
+        if v.at == AT_CONST && kind != 0 && !far && o.memory == 0 {
             let n = signed_constant(if typ == I32 || typ == F32 { I32 } else { I64 }, v.v)
             if n >= -32768 && n <= 32767 {
-                let i = t.pop(I32)?
-                let at = t.low_of(i)
+                let at = t.pop_place(o)?
                 return t.emit(word(OP_STORE32_N + kind - 1, half(n), at, offset))
             }
         }
         value = t.low_or(v, typ)
     }
-    let i = t.pop(I32)?
-    let at = t.low_of(i)
+    let at = t.pop_place(o)?
     if op < 0x36 { value = t.push(typ)? }
-    if kind != 0 && offset <= 0xff && i.at == AT_SLOT && at == i.slot && t.just_defined(at) {
+    if o.memory != 0 {
+        let w = word(OP_MEMORY, value, at, op.to_u32())
+        let place = offset.to_u64() | o.memory.to_u64() << 32
+        if op >= 0x36 {
+            t.emit(w)
+            return t.emit(place)
+        }
+        t.define(w)
+        return t.more(place)
+    }
+    if kind != 0 && offset <= 0xff && at == (if op < 0x36 { value } else { t.top }) && t.just_defined(at) {
         // The address is a sum that nothing else needs.
         let sum = t.code[t.def]
         let add = (sum & 0xff).to_u8()
@@ -1299,10 +1426,10 @@ priv fn Translator.access(mut t: Translator, m: Module, given: u8, mut r: Reader
     if far { if op < 0x36 { t.more(offset.to_u64()) } else { t.emit(offset.to_u64()) } }
 }
 
-priv fn Translator.select(mut t: Translator, typ: u8) fails { Bad } {
+priv fn Translator.select(mut t: Translator, m: Module, typ: u32) fails { Bad } {
     let c = t.pop(I32)?
-    let y = t.pop(typ)?
-    let x = t.pop(typ)?
+    let y = t.pop_as(m, typ)?
+    let x = t.pop_as(m, typ)?
     let out = typ
     if typ == ANY {
         if is_ref(x.typ) || is_ref(y.typ) { fail bad("select without type is restricted to number and simd types") }
@@ -1316,7 +1443,6 @@ priv fn Translator.select(mut t: Translator, typ: u8) fails { Bad } {
     t.define(word(if out == V128 { OP_SELECT2 } else { OP_SELECT }, slot, cond, a))
     t.more(other.to_u64())
 }
-fn is_ref(t: u8) -> bool { t == FUNCREF || t == EXTERNREF || t == EXNREF }
 
 // ---- one instruction ----
 
@@ -1354,7 +1480,7 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
         0x08 => t.throw(m, r.u32(b)?)?
         0x09 => t.rethrow(r.u32(b)?)?
         0x0a => {
-            let e = t.pop(EXNREF)?
+            let e = t.pop_as(m, EXNREF)?
             let from = t.use_of(e)
             t.emit(word(OP_THROW_REF, from, 0, 0))
             t.stop()
@@ -1363,7 +1489,7 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
         0x0c => {
             let block = t.depth(r.u32(b)?)?
             let types = t.label_types(m, block)
-            t.expect(types)?
+            t.expect(m, types)?
             if !t.moves(block, types.len()) {
                 t.know(block)
                 let p = t.jump()
@@ -1377,7 +1503,7 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
         0x0e => t.br_table(m, mut r, b)?
         0x0f => {
             let types = m.types[t.typ].results.clone()
-            t.expect(types)?
+            t.expect(m, types)?
             if !t.dead { t.give_back(types.len()) }
             t.stop()
         }
@@ -1385,59 +1511,58 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
         0x11 => t.call_indirect(m, mut r, b, false)?
         0x12 => t.tail_call(m, r.u32(b)?)?
         0x13 => t.call_indirect(m, mut r, b, true)?
+        0x14 => t.call_ref(m, r.u32(b)?, false)?
+        0x15 => t.call_ref(m, r.u32(b)?, true)?
         0x18 => t.delegate(m, r.u32(b)?)?
         0x19 => t.catch_part(m, ANY_TAG)?
         0x1a => { let _ = t.pop_any()? }
         0x1f => t.try_table(m, mut r, b)?
-        0x1b => t.select(ANY)?
+        0x1b => t.select(m, ANY)?
         0x1c => {
             if r.u32(b)? != 1 { fail bad("invalid number of types: select accepts exactly one type") }
-            t.select(r.value_type(b)?)?
+            t.select(m, m.value_type(mut r, b)?)?
         }
         0x20 => t.local_get(r.u32(b)?)?
-        0x21 => t.local_set(r.u32(b)?, false)?
-        0x22 => t.local_set(r.u32(b)?, true)?
+        0x21 => t.local_set(m, r.u32(b)?, false)?
+        0x22 => t.local_set(m, r.u32(b)?, true)?
         0x23 => t.global(m, r.u32(b)?, false)?
         0x24 => t.global(m, r.u32(b)?, true)?
         0x25 => {
             let table = r.u32(b)?
-            let typ = t.table(m, table)?
-            let i = t.pop(I32)?
-            let at = t.use_of(i)
-            let to = t.push(typ)?
+            let e = t.table(m, table)?
+            let at = t.pop_address(e.limits.wide)?
+            let to = t.push(e.typ)?
             t.define(word(OP_TABLE_GET, to, at, table))
         }
         0x26 => {
             let table = r.u32(b)?
-            let typ = t.table(m, table)?
-            let v = t.pop(typ)?
-            let i = t.pop(I32)?
-            let at = t.use_of(i)
+            let e = t.table(m, table)?
+            let v = t.pop_as(m, e.typ)?
             let from = t.use_of(v)
+            let at = t.pop_address(e.limits.wide)?
             t.emit(word(OP_TABLE_SET, from, at, table))
         }
         0x3f => {
-            t.zero_byte(mut r, b)?
-            t.memory(m)?
-            let to = t.push(I32)?
-            t.define(word(OP_MEMORY_SIZE, to, if m.memories[0].limits.page == 1 { 0 } else { 16 }, 0))
+            let k = r.u32(b)?
+            let l = t.memory(m, k)?
+            let to = t.push(index_type(l))?
+            if k > 0 { t.slow(to, SLOW_MEMORY_SIZE, k, 0) } else { t.define(word(OP_MEMORY_SIZE, to, if l.page == 1 { 0 } else { 16 }, 0)) }
         }
         0x40 => {
-            t.zero_byte(mut r, b)?
-            t.memory(m)?
-            let e = t.pop(I32)?
-            let n = t.use_of(e)
-            let to = t.push(I32)?
-            t.define(word(OP_MEMORY_GROW, to, n, 0))
+            let k = r.u32(b)?
+            let l = t.memory(m, k)?
+            let n = t.pop_address(l.wide)?
+            let to = t.push(index_type(l))?
+            if k > 0 { t.slow(to, SLOW_MEMORY_GROW, k, n) } else { t.emit(word(OP_MEMORY_GROW, to, n, 0)) }
+            t.grown(to, l.wide)
         }
         0x41 => { let _ = t.push_at(I32, AT_CONST, bits32(r.i32(b)?))? }
         0x42 => { let _ = t.push_at(I64, AT_CONST, r.i64(b)?)? }
         0x43 => { let _ = t.push_at(F32, AT_CONST, r.fixed32(b)?)? }
         0x44 => { let _ = t.push_at(F64, AT_CONST, r.fixed64(b)?)? }
-        0xd0 => { let _ = t.push_at(r.ref_type(b)?, AT_CONST, 0)? }
+        0xd0 => { let _ = t.push_at(m.heap_type(mut r, b)?, AT_CONST, 0)? }
         0xd1 => {
-            let e = t.pop_any()?
-            if e.typ != ANY && !is_ref(e.typ) { fail bad("ref.is_null: expected reference type") }
+            let e = t.pop_ref()?
             let a = t.use_of(e)
             let slot = t.push(I32)?
             t.define(word(0x50, slot, a, 0))
@@ -1446,9 +1571,24 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
             let f = r.u32(b)?
             if f.to_u64() >= m.funcs.len() { fail Bad { msg: "function index #$f is out of bounds" } }
             if !m.declared[f] { fail Bad { msg: "undeclared reference to function #$f" } }
-            let to = t.push(FUNCREF)?
+            let to = t.push(m.type_of_func(f))?
             t.define(word_n(OP_REF_FUNC, to, f))
         }
+        0xd3 => {
+            let y = t.pop_as(m, EQREF)?
+            let x = t.pop_as(m, EQREF)?
+            t.binary(0x51, I64, I32, x, y)?
+        }
+        0xd4 => {
+            let e = t.pop_ref()?
+            let a = t.use_of(e)
+            let to = t.push(e.typ | NON_NULL)?
+            t.define(word(OP_GC, to, a, 0))
+            t.more(GC_NON_NULL.to_u64())
+        }
+        0xd5 => t.br_on_null(m, r.u32(b)?)?
+        0xd6 => t.br_on_non_null(m, r.u32(b)?)?
+        0xfb => t.object(m, mut r, b)?
         0xfc => t.misc(m, mut r, b)?
         0xfd => t.vector(m, mut r, b)?
         _ => fail Bad { msg: "invalid opcode 0x${hex(op)}" }

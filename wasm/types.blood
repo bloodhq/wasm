@@ -1,0 +1,502 @@
+namespace wasm
+
+// Types. A value's type is a number: for a number or a vector the byte of the binary format; for a reference that of the
+// abstract type, or INDEXED and the index of a defined one from bit 9 on, and NON_NULL if it can't be null.
+//
+// Types that are defined in the same way are the same type, in groups that may refer to themselves. In a module every index
+// in a type is that of the first group like it, so equal types are equal numbers. A store has numbers of its own for the
+// defined types of all modules, by which it compares those of different ones, and objects have them: see `Kind`.
+
+pub const I32: u32 = 0x7f
+pub const I64: u32 = 0x7e
+pub const F32: u32 = 0x7d
+pub const F64: u32 = 0x7c
+pub const V128: u32 = 0x7b
+/// Only of fields.
+pub const I8: u32 = 0x78
+pub const I16: u32 = 0x77
+pub const NOEXNREF: u32 = 0x74
+pub const NOFUNCREF: u32 = 0x73
+pub const NOEXTERNREF: u32 = 0x72
+pub const NONEREF: u32 = 0x71
+pub const FUNCREF: u32 = 0x70
+pub const EXTERNREF: u32 = 0x6f
+pub const ANYREF: u32 = 0x6e
+pub const EQREF: u32 = 0x6d
+pub const I31REF: u32 = 0x6c
+pub const STRUCTREF: u32 = 0x6b
+pub const ARRAYREF: u32 = 0x6a
+/// A reference to an exception: see `Store.exception`.
+pub const EXNREF: u32 = 0x69
+pub const NON_NULL: u32 = 0x100
+/// A defined type.
+const INDEXED: u32 = 0x63
+/// A reference in code that never runs, of a type that nobody knows.
+const SOME_REF: u32 = 0x162
+/// A value of such code: it passes for any type.
+const ANY: u32 = 0
+
+const FUNC: u8 = 0x60
+const STRUCT: u8 = 0x5f
+const ARRAY: u8 = 0x5e
+
+@derive(Copy)
+struct Field {
+    typ: u32
+    mutable: bool
+    /// Where it is in an object, in bytes.
+    offset: u32 = 0
+}
+/// What the module says of a type besides a function's `Sig`.
+struct Def {
+    kind: u8 = FUNC
+    /// Others may extend it.
+    open: bool = false
+    parent: u32 = NO_TYPE
+    /// How many types it extends, one through the other.
+    depth: u32 = 0
+    /// An array has one.
+    fields: Vec<Field> = []
+    /// How many words a structure takes.
+    words: u32 = 0
+}
+const MAX_TYPES: u64 = 1_000_000
+const MAX_FIELDS: u64 = 10_000
+const MAX_DEPTH: u32 = 63
+
+@inline(always)
+fn defined(i: u32) -> u32 { INDEXED | i << 9 }
+@inline(always)
+fn type_index(t: u32) -> u32 { t >> 9 }
+@inline(always)
+pub fn is_ref(t: u32) -> bool { t & 0xff >= 0x62 && t & 0xff <= 0x74 }
+@inline(always)
+fn is_defined(t: u32) -> bool { t & 0xff == INDEXED }
+/// What a field's value is on the stack.
+fn unpacked(t: u32) -> u32 { if t == I8 || t == I16 { I32 } else { t } }
+/// A type has a value to start with, unless it is a reference that can't be null.
+fn has_default(t: u32) -> bool { !is_ref(t) || t & NON_NULL == 0 }
+
+// ---- in a module ----
+
+/// The function type with the index.
+fn Module.func_type(m: Module, i: u32) -> u32 fails { Bad } {
+    if i.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $i" } }
+    if m.defs[i].kind != FUNC { fail Bad { msg: "type index #$i is not a function type" } }
+    i
+}
+fn Module.has_kind(m: Module, i: u32, kind: u8) -> u32 fails { Bad } {
+    if i.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $i" } }
+    if m.defs[i].kind != kind { fail Bad { msg: "type index #$i is not ${if kind == STRUCT { "a structure" } else { "an array" }} type" } }
+    m.same[i]
+}
+/// Whether a value of type `got` passes for one of type `want`.
+fn Module.fits(m: Module, got: u32, want: u32) -> bool {
+    if got == want || got == ANY || want == ANY { return true }
+    if !is_ref(got) || !is_ref(want) { return false }
+    if want & NON_NULL != 0 && got & NON_NULL == 0 { return false }
+    m.extends(got & ~NON_NULL, want & ~NON_NULL)
+}
+fn Module.all_fit(m: Module, got: [u32], want: [u32]) -> bool {
+    if got.len != want.len { return false }
+    for i in 0..got.len { if !m.fits(got[i], want[i]) { return false } }
+    true
+}
+/// The same without null.
+fn Module.extends(m: Module, a: u32, b: u32) -> bool {
+    if a == b || a == SOME_REF & ~NON_NULL { return true }
+    if is_defined(a) {
+        if is_defined(b) {
+            let i = type_index(a)
+            while m.defs[i].parent != NO_TYPE {
+                i = m.defs[i].parent
+                if i == type_index(b) { return true }
+            }
+            return false
+        }
+        return abstract_fits(abstract_of(m.defs[type_index(a)].kind), b)
+    }
+    if is_defined(b) {
+        return match m.defs[type_index(b)].kind {
+            FUNC => a == NOFUNCREF
+            _ => a == NONEREF
+        }
+    }
+    abstract_fits(a, b)
+}
+fn abstract_of(kind: u8) -> u32 {
+    match kind {
+        FUNC => FUNCREF
+        STRUCT => STRUCTREF
+        _ => ARRAYREF
+    }
+}
+fn abstract_fits(a: u32, b: u32) -> bool {
+    if a == b { return true }
+    match a {
+        NONEREF => b >= ARRAYREF && b <= ANYREF
+        NOFUNCREF => b == FUNCREF
+        NOEXTERNREF => b == EXTERNREF
+        NOEXNREF => b == EXNREF
+        I31REF | STRUCTREF | ARRAYREF => b == EQREF || b == ANYREF
+        EQREF => b == ANYREF
+        _ => false
+    }
+}
+/// The type from which all of a reference's kind come: any, func, extern or exn.
+fn Module.top(m: Module, t: u32) -> u32 {
+    let h = t & ~NON_NULL
+    if is_defined(h) { return if m.defs[type_index(h)].kind == FUNC { FUNCREF } else { ANYREF } }
+    match h {
+        FUNCREF | NOFUNCREF => FUNCREF
+        EXTERNREF | NOEXTERNREF => EXTERNREF
+        EXNREF | NOEXNREF => EXNREF
+        _ => ANYREF
+    }
+}
+
+fn Module.value_type(m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } {
+    let c = r.byte(b)?.to_u32()
+    if c >= V128 && c <= I32 || c >= EXNREF && c <= NOEXNREF { return c }
+    if c == 0x63 { return m.heap_type(mut r, b)? }
+    if c == 0x64 { return m.heap_type(mut r, b)? | NON_NULL }
+    fail Bad { msg: "invalid value type 0x${hex(byte_of(c.to_u64()))}" }
+}
+fn Module.ref_type(m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } {
+    let t = m.value_type(mut r, b)?
+    if !is_ref(t) { fail bad("invalid reference type") }
+    t
+}
+fn Module.heap_type(m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } {
+    let c = r.byte(b)?.to_u32()
+    if c >= EXNREF && c <= NOEXNREF { return c }
+    let i = r.leb(b, 33, true)?
+    if i >> 32 != 0 { fail bad("invalid heap type") }
+    if i < m.same.len() { return defined(m.same[i]) }
+    // In a group that is being read.
+    if i >= m.type_limit { fail Bad { msg: "unknown type $i" } }
+    defined(lo(i))
+}
+fn Module.value_types(m: Module, mut r: Reader, b: [u8]) -> Vec<u32> fails { Bad } {
+    let n = r.count(b)?
+    if n > 1000 { fail bad("a function type has too many values") }
+    let out: Vec<u32> = []
+    for _ in 0..n { out.push(m.value_type(mut r, b)?) }
+    out
+}
+priv fn Module.field(m: Module, mut r: Reader, b: [u8]) -> Field fails { Bad } {
+    if r.at >= r.end { fail bad("unexpected end") }
+    let c = b[r.at].to_u32()
+    let typ = c
+    if c == I8 || c == I16 { r.at += 1 } else { typ = m.value_type(mut r, b)? }
+    let x = r.byte(b)?
+    if x > 1 { fail bad("invalid mutability") }
+    Field { typ, mutable: x == 1 }
+}
+
+/// Reads one entry of the type section: a type or a group of them.
+fn Module.read_group(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } {
+    if r.at >= r.end { fail bad("unexpected end") }
+    let n: u32 = 1
+    if b[r.at] == 0x4e {
+        r.at += 1
+        n = r.count(b)?
+    }
+    let start = m.types.len()
+    if start + n.to_u64() > MAX_TYPES { fail Bad { msg: "a module can't have more than $MAX_TYPES types" } }
+    m.type_limit = start + n.to_u64()
+    for _ in 0..n { m.read_type(mut r, b)? }
+    m.end_group(start)?
+}
+priv fn Module.read_type(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } {
+    let form = r.byte(b)?
+    let d = Def {}
+    if form == 0x50 || form == 0x4f {
+        d.open = form == 0x50
+        let n = r.count(b)?
+        if n > 1 { fail bad("a type can extend only one other") }
+        if n == 1 {
+            d.parent = r.u32(b)?
+            if d.parent.to_u64() >= m.types.len() { fail Bad { msg: "unknown type ${d.parent}" } }
+        }
+        form = r.byte(b)?
+    }
+    d.kind = form
+    let sig = Sig { params: [], results: [] }
+    match form {
+        FUNC => {
+            sig.params = m.value_types(mut r, b)?
+            sig.results = m.value_types(mut r, b)?
+        }
+        ARRAY => {
+            let f = m.field(mut r, b)?
+            f.offset = 8
+            d.fields.push(f)
+        }
+        STRUCT => {
+            let n = r.count(b)?
+            if n.to_u64() > MAX_FIELDS { fail bad("a structure has too many fields") }
+            // Each field where its size allows, so those of a type that extends another are where the other has them.
+            let at: u32 = 8
+            for _ in 0..n {
+                let f = m.field(mut r, b)?
+                let size = field_size(f.typ)
+                let step = std.num.min(size, 8u32)
+                at = (at + step - 1) & ~(step - 1)
+                f.offset = at
+                at += size
+                d.fields.push(f)
+            }
+            d.words = (at + 7) >> 3
+        }
+        _ => fail Bad { msg: "type 0x${hex(form)} isn't supported" }
+    }
+    m.types.push(move sig)
+    m.defs.push(move d)
+}
+/// The bytes of a field or an element.
+fn field_size(t: u32) -> u32 {
+    match t {
+        I8 => 1
+        I16 => 2
+        I32 | F32 => 4
+        V128 => 16
+        _ => 8
+    }
+}
+/// A group is complete: it is that of an earlier one if there is one like it.
+priv fn Module.end_group(mut m: Module, start: u64) fails { Bad } {
+    let end = m.types.len()
+    if end == start { return }
+    let key = m.group_key(start, end, m.same)
+    if m.known.get_cloned(key) is .Some(first) {
+        for k in 0..end - start {
+            let i = first.to_u64() + k
+            m.same.push(lo(i))
+            m.types[start + k] = Sig { params: m.types[i].params.clone(), results: m.types[i].results.clone() }
+            m.defs[start + k] = m.defs[i].clone()
+        }
+        return
+    }
+    m.known.insert(move key, lo(start))
+    m.groups.push((lo(start), lo(end)))
+    for i in start..end { m.same.push(lo(i)) }
+    for i in start..end { if m.defs[i].parent != NO_TYPE { m.defs[i].parent = m.same[m.defs[i].parent] } }
+    for i in start..end {
+        if m.defs[i].parent == NO_TYPE { continue }
+        let p = m.defs[i].parent
+        m.defs[i].depth = m.defs[p].depth + 1
+        if m.defs[i].depth > MAX_DEPTH { fail bad("a type extends too many others") }
+        if !m.defs[p].open || !m.can_extend(i, p.to_u64()) { fail Bad { msg: "type $i does not match its supertype $p" } }
+    }
+}
+priv fn Module.can_extend(m: Module, i: u64, p: u64) -> bool {
+    if m.defs[i].kind != m.defs[p].kind { return false }
+    if m.defs[i].kind == FUNC { return m.all_fit(m.types[p].params, m.types[i].params) && m.all_fit(m.types[i].results, m.types[p].results) }
+    if m.defs[i].fields.len() < m.defs[p].fields.len() { return false }
+    for k in 0..m.defs[p].fields.len() {
+        let a = m.defs[i].fields[k]
+        let b = m.defs[p].fields[k]
+        if a.mutable != b.mutable || (a.typ != b.typ && (a.mutable || !m.fits(a.typ, b.typ))) { return false }
+    }
+    true
+}
+/// The group from `start` to `end` as bytes. Groups that are the same type have the same. `ids` are the numbers of the types
+/// before it.
+fn Module.group_key(m: Module, start: u64, end: u64, ids: [u32]) -> Vec<u8> {
+    let k: Vec<u8> = []
+    k.push_u32_le(lo(end - start))
+    for i in start..end {
+        let d = m.defs[i]
+        k.push(d.kind)
+        k.push(if d.open { 1 } else { 0 })
+        if d.parent != NO_TYPE { key_index(mut k, d.parent, start, end, ids) } else { k.push(2) }
+        k.push_u32_le(lo(if d.kind == FUNC { m.types[i].params.len() } else { d.fields.len() }))
+        for t in m.types[i].params { key_type(mut k, t, start, end, ids) }
+        for t in m.types[i].results { key_type(mut k, t, start, end, ids) }
+        for f in d.fields {
+            key_type(mut k, f.typ, start, end, ids)
+            k.push(if f.mutable { 1 } else { 0 })
+        }
+        // Nothing else starts with this byte.
+        k.push(0xff)
+    }
+    k
+}
+priv fn key_type(mut k: Vec<u8>, t: u32, start: u64, end: u64, ids: [u32]) {
+    k.push(byte_of(t.to_u64()))
+    if t & 0xff < INDEXED || t & 0xff > 0x74 { return }
+    k.push(if t & NON_NULL != 0 { 1 } else { 0 })
+    if is_defined(t) { key_index(mut k, type_index(t), start, end, ids) }
+}
+priv fn key_index(mut k: Vec<u8>, i: u32, start: u64, end: u64, ids: [u32]) {
+    let inside = i.to_u64() >= start && i.to_u64() < end
+    k.push(if inside { 1 } else { 0 })
+    k.push_u32_le(if inside { i - lo(start) } else { ids[i] })
+}
+
+// ---- in a store ----
+
+/// A defined type of the store's modules.
+struct Kind {
+    kind: u8 = 0
+    /// The types that it extends, from the first one on, and then itself.
+    line: Vec<u32> = []
+    /// Of a structure its words. Of an array the bytes of an element.
+    size: u32 = 0
+    /// Where a structure has references that a collection follows, in words. An array has them if there is one here.
+    refs: Vec<u32> = []
+    /// The same for references to exceptions.
+    exns: Vec<u32> = []
+    /// The first type of its group.
+    group: u32 = 0
+    /// Of the first type: how many types the group has, how many modules have it, and its key.
+    count: u32 = 0
+    users: u32 = 0
+    key: Vec<u8> = []
+    /// The first types of the other groups that this one names.
+    needs: Vec<u32> = []
+    /// There are objects of its group, as the last collection found.
+    seen: bool = false
+}
+
+/// Whether type a is b or extends it.
+@inline(always)
+fn is_kind(kinds: [Kind], a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let at = kinds[b].line.len() - 1
+    at < kinds[a].line.len() && kinds[a].line[at] == b
+}
+/// The numbers of a module's types here. Each group has one user more.
+fn Store.add_types(mut s: Store, m: Module) -> Vec<u32> {
+    let ids = Vec.filled<u32>(m.types.len(), 0)
+    for (start, end) in m.groups {
+        let key = m.group_key(start.to_u64(), end.to_u64(), ids)
+        let first = s.kinds_known.get_cloned(key) ?? NO_TYPE
+        if first == NO_TYPE { first = s.add_group(m, start.to_u64(), end.to_u64(), move key, ids) }
+        s.kinds[first].users += 1
+        for i in start..end { ids[i] = first + (i - start) }
+    }
+    for i in 0..ids.len() { ids[i] = ids[m.same[i]] }
+    ids
+}
+priv fn Store.add_group(mut s: Store, m: Module, start: u64, end: u64, move key: Vec<u8>, ids: [u32]) -> u32 {
+    let n = end - start
+    let first = s.kinds.len()
+    // Free groups of the same length are used again.
+    for k in 0..s.free_kinds.len() {
+        let (at, len) = s.free_kinds[k]
+        if len.to_u64() != n { continue }
+        first = at.to_u64()
+        let _ = s.free_kinds.try_remove(k)
+        break
+    }
+    while s.kinds.len() < first + n { s.kinds.push(Kind {}) }
+    for k in 0..n {
+        let d = m.defs[start + k]
+        let x = Kind { kind: d.kind, size: d.words, group: lo(first) }
+        if d.parent != NO_TYPE {
+            let p = d.parent.to_u64()
+            let up = if p >= start { first + (p - start) } else { ids[p].to_u64() }
+            x.line = s.kinds[up].line.clone()
+        }
+        x.line.push(lo(first + k))
+        if d.kind == ARRAY { x.size = field_size(d.fields[0].typ) }
+        for f in d.fields {
+            if !is_ref(f.typ) { continue }
+            match m.top(f.typ) {
+                ANYREF | EXTERNREF => x.refs.push(f.offset >> 3)
+                EXNREF => {
+                    x.exns.push(f.offset >> 3)
+                    s.exceptions_stored = true
+                    s.exceptions_in_kinds = true
+                }
+                _ => {}
+            }
+        }
+        s.kinds[first + k] = move x
+    }
+    let needs: Vec<u32> = []
+    for i in start..end {
+        let d = m.defs[i]
+        if d.parent != NO_TYPE && d.parent.to_u64() < start { needs.push(s.kinds[ids[d.parent]].group) }
+        for t in m.types[i].params { s.needs_type(t, start, ids, mut needs) }
+        for t in m.types[i].results { s.needs_type(t, start, ids, mut needs) }
+        for f in d.fields { s.needs_type(f.typ, start, ids, mut needs) }
+    }
+    s.kinds[first].needs = move needs
+    s.kinds[first].count = lo(n)
+    s.kinds[first].key = key.clone()
+    s.kinds_known.insert(move key, lo(first))
+    lo(first)
+}
+priv fn Store.needs_type(s: Store, t: u32, start: u64, ids: [u32], mut out: Vec<u32>) {
+    if !is_defined(t) || type_index(t).to_u64() >= start { return }
+    let g = s.kinds[ids[type_index(t)]].group
+    if !out.contains(g) { out.push(g) }
+}
+/// A module with these types is gone.
+fn Store.drop_types(mut s: Store, m: Module, ids: [u32]) {
+    for (start, _) in m.groups {
+        let first = ids[start]
+        s.kinds[first].users -= 1
+        if s.kinds[first].users == 0 && s.heap.is_empty() { s.free_group(first) }
+    }
+}
+/// Frees the groups that no module has any more and no object: a collection just looked for those.
+fn Store.free_groups(mut s: Store) {
+    let found: Vec<u32> = []
+    for i in 0..s.kinds.len() { if s.kinds[i].seen && s.kinds[i].users == 0 { found.push(lo(i)) } }
+    while found.try_pop() is .Some(i) {
+        for k in 0..s.kinds[i].needs.len() {
+            let g = s.kinds[i].needs[k]
+            if s.kinds[g].seen || s.kinds[g].users > 0 { continue }
+            s.kinds[g].seen = true
+            found.push(g)
+        }
+    }
+    for i in 0..s.kinds.len() {
+        if s.kinds[i].count > 0 && s.kinds[i].users == 0 && !s.kinds[i].seen { s.free_group(lo(i)) }
+    }
+    for i in 0..s.kinds.len() { s.kinds[i].seen = false }
+}
+priv fn Store.free_group(mut s: Store, first: u32) {
+    let n = s.kinds[first].count
+    let _ = s.kinds_known.remove(s.kinds[first].key)
+    for i in first..first + n { s.kinds[i] = Kind {} }
+    s.free_kinds.push((first, n))
+}
+/// The number of a function type that nothing extends, for a tag of the caller's. It stays.
+fn Store.sig_kind(mut s: Store, params: [u32], results: [u32]) -> u32 {
+    let m = Module {}
+    m.types.push(Sig { params: params.to_vec(), results: results.to_vec() })
+    m.defs.push(Def {})
+    m.same.push(0)
+    m.groups.push((0, 1))
+    s.add_types(m)[0]
+}
+
+/// A module's type with the store's number for a defined one.
+fn outer(ids: [u32], t: u32) -> u32 { if is_defined(t) { t & 0x1ff | ids[type_index(t)] << 9 } else { t } }
+/// The same for a module of the store.
+pub fn Store.type_of(s: Store, module: u32, t: u32) -> u32 { outer(s.modules[module].ids, t) }
+
+/// Whether a value of type `got` passes for one of type `want`, both with the store's numbers.
+pub fn Store.fits(s: Store, got: u32, want: u32) -> bool {
+    if got == want { return true }
+    if !is_ref(got) || !is_ref(want) || want & NON_NULL != 0 && got & NON_NULL == 0 { return false }
+    let a = got & ~NON_NULL
+    let b = want & ~NON_NULL
+    if a == b { return true }
+    if is_defined(a) {
+        if is_defined(b) { return is_kind(s.kinds, type_index(a), type_index(b)) }
+        return abstract_fits(abstract_of(s.kinds[type_index(a)].kind), b)
+    }
+    if is_defined(b) { return a == (if s.kinds[type_index(b)].kind == FUNC { NOFUNCREF } else { NONEREF }) }
+    abstract_fits(a, b)
+}
+/// The type of the function that a reference is to.
+fn Store.func_kind(s: Store, inst: u32, f: u32) -> u32 {
+    let k = s.instances[inst].module
+    s.modules[k].ids[s.modules[k].m.funcs[f]]
+}

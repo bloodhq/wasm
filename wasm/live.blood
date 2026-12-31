@@ -97,7 +97,7 @@ fn Live.look(mut l: Live, m: Module, pc: u64, labels: [u32]) {
     while at < l.end && l.pcs.len() < 32 && (at == pc || labels[at - l.start] == 0) {
         l.pcs.push(lo(at))
         let op = byte_of(m.code[at])
-        if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
+        if op == OP_JUMP || op == OP_BR_TABLE || op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_CALL_REF || (op >= OP_TAIL_CALL && op <= OP_RETN) { break }
         at += length(m.code[at])
     }
     l.nothing()
