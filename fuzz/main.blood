@@ -78,7 +78,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<R
     out
 }
 
-fn show(typ: u8, lo: u64) -> str {
+fn show(typ: u32, lo: u64) -> str {
     match typ {
         wasm.I32 => "${lo & 0xffff_ffff}"
         wasm.I64 => "$lo"
@@ -103,7 +103,7 @@ fn hash(b: [u8]) -> u32 {
 
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
 priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, between: u64, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
-    if !m.memories.is_empty() && m.memories[0].limits.min * m.memories[0].limits.page > MOST { return true }
+    for x in m.memories { if x.limits.bytes() > MOST { return true } }
     let given: Vec<wasm.Given> = []
     for im in m.imports {
         if im.ext.kind != wasm.FUNCTION { return true }

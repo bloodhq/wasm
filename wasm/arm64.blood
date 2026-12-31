@@ -2086,6 +2086,7 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
         }
         0x45 | 0x50 | 0x67 | 0x68 | 0x69 | 0x79 | 0x7a | 0x7b | 0x8b | 0x8c | 0x99 | 0x9a | 0xa7 | 0xac | 0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc4 => g.unary(op, a, b)
         x if (x >= 0x46 && x <= 0x5a) || (x >= 0x6a && x <= 0x8a) => g.integer(op, a, b, c)
+        OP_GC => g.step()
         x if x >= 0xa8 && x <= 0xb1 => g.convert(op, a, b)
         x if (x >= 0x5b && x <= 0x66) || (x >= 0x8d && x <= 0xbb) => g.floating(op, a, b, c)
         x if x >= OP_IMM32 && x < OP_BR32 => g.with_number((op - OP_IMM32) & 7, op >= OP_IMM64, a, b, sl(number(w)))

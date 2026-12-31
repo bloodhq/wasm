@@ -8,21 +8,25 @@ struct Tally {
     fail: u64 = 0
     /// Modules in the text format, which this runtime doesn't read.
     text: u64 = 0
-    /// Commands of version 1 that version 2 made wrong.
+    /// Commands of older versions that a later one made wrong.
     changed: u64 = 0
 }
 
 /// Version 2 allows several results and tables, types unreachable code more loosely, and keeps what the segments before
-/// a failing one wrote. These commands of version 1 say otherwise.
-const CHANGED: [str; 12] = [
-    "func:493", "func:497", "type:53", "type:57"
-    "imports:310", "imports:314", "imports:318"
-    "linking:236", "linking:248", "linking:342", "linking:354"
-    "unreached-invalid:539"
+/// a failing one wrote. In version 3 a constant expression may read the module's own globals. These commands say otherwise.
+const CHANGED: [str; 24] = [
+    "v1/func:493", "v1/func:497", "v1/type:53", "v1/type:57"
+    "v1/imports:310", "v1/imports:314", "v1/imports:318"
+    "v1/linking:236", "v1/linking:248", "v1/linking:342", "v1/linking:354"
+    "v1/unreached-invalid:539"
+    "v2/data:89", "v2/data:93", "v2/elem:171", "v2/elem:175", "v2/global:352", "v2/global:356"
+    "extended-const/data:85", "extended-const/data:89", "extended-const/elem:171", "extended-const/elem:175"
+    "extended-const/global:364", "extended-const/global:368"
 ]
-fn changed(place: str) -> bool {
+/// Version 3 allows several memories, and has their index where there was a byte that had to be 0.
+fn changed(place: str, wanted: str) -> bool {
     for x in CHANGED { if x == place { return true } }
-    false
+    !place.starts_with("v3/") && (wanted == "multiple memories" || wanted == "zero byte expected" || wanted == "zero flag expected")
 }
 fn Tally.add(mut t: Tally, x: Tally) {
     t.pass += x.pass
@@ -399,7 +403,7 @@ fn Run.command(mut r: Run, c: std.json.Value) -> str needs { native.Machine, std
     }
 }
 
-priv fn run_file(dir: str, name: str, compile: bool, reserve: bool, mut failures: Vec<str>) -> Tally needs { native.Machine, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_file(dir: str, set: str, name: str, compile: bool, reserve: bool, mut failures: Vec<str>) -> Tally needs { native.Machine, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let t = Tally {}
     let json = std.json.decode_value_bytes(std.sys.Fs.read(std.path.join(dir, name))?, 64)?
     let r = Run.new(dir)
@@ -421,7 +425,7 @@ priv fn run_file(dir: str, name: str, compile: bool, reserve: bool, mut failures
         }
         let line = if c.get_view("line") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
         let place = "${name.replace(".json", "")}:$line"
-        if dir.ends_with("/v1") && changed(place) {
+        if changed("$set/$place", text(c, "text")) {
             t.changed += 1
             continue
         }
@@ -448,8 +452,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
             names.sort()
             let sum = Tally {}
             let failures: Vec<str> = []
-            for n in names { sum.add(run_file(dir, n, compile, reserve, mut failures)?) }
-            std.sys.Stdio.write_out("$set: ${names.len()} files, ${sum.pass} passed, ${sum.fail} failed, ${sum.text} skipped (text format), ${sum.changed} changed by version 2\n")?
+            for n in names { sum.add(run_file(dir, set, n, compile, reserve, mut failures)?) }
+            std.sys.Stdio.write_out("$set: ${names.len()} files, ${sum.pass} passed, ${sum.fail} failed, ${sum.text} skipped (text format), ${sum.changed} changed by a later version\n")?
             for f in failures { std.sys.Stdio.write_out("  $f\n")? }
             if sum.fail > 0 { failed = true }
         }

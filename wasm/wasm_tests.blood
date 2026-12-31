@@ -203,7 +203,7 @@ test "wasm: modules that are refused" {
         ("0105016000017f030201000a0601040042000b", "expected type i32, found i64")
         ("0105016000017f030201000a0601040020000b", "invalid local index: 0")
         // Two tables of 999 elements.
-        ("0409027000e7077000e707", "tables of 1998 elements")
+        ("0409027000e7077000e707", "a table of 999 elements")
     ] {
         let b = head.to_vec()
         let _ = b.push_hex_decoded(rest)?

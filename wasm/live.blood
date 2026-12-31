@@ -213,6 +213,7 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             l.writes(a)
             l.reads(b)
         }
+        OP_GC => l.object(m, a, b, c, next)
         // The operations with one or two operands. c is 0 or no slot with one, which does no harm.
         x if (x >= 0x45 && x <= 0x82) || (x >= 0x86 && x <= 0xbb) || x == OP_LOAD32_SUM || x == OP_LOAD64_SUM || x == OP_LOAD8_SUM => {
             l.writes(a)
@@ -237,6 +238,37 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
         _ => for i in 0..l.width { l.now[i] = if l.alone { 0 } else { std.u64.MAX } }
     }
     false
+}
+/// OP_GC: see objects.blood.
+priv fn Live.object(mut l: Live, m: Module, a: u32, b: u32, c: u32, next: u64) {
+    let sub = byte_of(next)
+    let two = byte_of(next >> 8) == VECTOR
+    if sub == GC_SET || sub == GC_SET_ELEMENT {
+        l.reads(a)
+        if two { l.reads(a + 1) }
+        l.reads(b)
+        if sub == GC_SET_ELEMENT { l.reads(c) }
+        return
+    }
+    l.writes(a)
+    if two && (sub == GC_GET || sub == GC_ELEMENT) { l.writes(a + 1) }
+    let values: u32 = match sub {
+        GC_STRUCT => {
+            let n: u32 = 0
+            for f in m.defs[next >> 32].fields { n += width(f.typ) }
+            n
+        }
+        GC_STRUCT_DEFAULT => 0
+        GC_ARRAY => if two { 3 } else { 2 }
+        GC_ARRAY_DEFAULT => 1
+        GC_ARRAY_FIXED => if two { b * 2 } else { b }
+        _ => {
+            l.reads(b)
+            if sub == GC_ELEMENT { l.reads(c) }
+            return
+        }
+    }
+    for i in 0..values { l.reads(a + i) }
 }
 priv fn Live.calls(mut l: Live, t: Sig, a: u32) {
     let first = a.to_u64()

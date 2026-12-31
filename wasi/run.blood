@@ -59,7 +59,7 @@ pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u
         let .Some(f) = found else { fail wasm.Bad { msg: "the import ${im.module}.${im.name} isn't a function of WASI preview 1" } }
         calls.push(f)
     }
-    if !s.module(m).memories.is_empty() && s.module(m).memories[0].limits.min * s.module(m).memories[0].limits.page > o.memory { fail wasm.Bad { msg: "the program starts with more memory than it may have" } }
+    if !s.module(m).memories.is_empty() && s.module(m).memories[0].limits.bytes() > o.memory { fail wasm.Bad { msg: "the program starts with more memory than it may have" } }
     let given: Vec<wasm.Given> = []
     for _ in calls { given.push(.Host) }
     let (inst, trap) = s.instantiate(m, given)
