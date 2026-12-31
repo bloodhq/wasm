@@ -190,3 +190,15 @@ test "wasm: a task that rests doesn't keep objects" {
     s.finish(mut u)
     assert s.begun == 0
 }
+test "wasm: memory of dead objects is given back" {
+    let (s, inst) = objects()?
+    let first = s.heap_bytes()
+    assert ask(mut s, inst, "junk", [20_000], 0) == .Ok(1)
+    assert s.heap_bytes() > first
+    s.collect_objects()
+    let least = s.heap_bytes()
+    assert least < 100_000
+    assert ask(mut s, inst, "junk", [500_000], 0) == .Ok(1)
+    s.collect_objects()
+    assert s.heap_bytes() <= least + 65536
+}

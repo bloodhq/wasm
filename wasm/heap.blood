@@ -204,8 +204,26 @@ pub fn Store.let_go(mut s: Store, r: u64) {
     let n = s.kept.lookup(r) ?? return
     if n > 1 { s.kept.insert(r, n - 1) } else { let _ = s.kept.remove(r) }
 }
-/// Frees all objects that nothing refers to. Only while no call is in progress but parked ones.
-pub fn Store.collect_objects(mut s: Store) { if s.begun == s.parked.len() { s.collect([]) } }
+/// Frees all objects that nothing refers to, and gives back the memory behind the last object that stays if that is half of
+/// it or more. Only while no call is in progress but parked ones.
+pub fn Store.collect_objects(mut s: Store) {
+    if s.begun != s.parked.len() { return }
+    s.collect([])
+    s.heap.shrink()
+}
+/// After a collection
+priv fn Heap.shrink(mut h: Heap) {
+    let end: u64 = 0
+    let size = h.size()
+    if h.live > 0 {
+        end = size
+        if h.parts.len() > 0 && h.parts[h.parts.len() - 1].1.to_u64() == size { end = h.parts[h.parts.len() - 1].0.to_u64() }
+    }
+    if size == 0 || end > size / 2 { return }
+    if end > 0 { let _ = h.parts.try_pop() } else { h.parts.clear() }
+    h.bytes = h.bytes[0..end << 3].to_vec()
+    h.starts.truncate(end / 64 + 1)
+}
 
 /// Whether a table with elements of the type, or a global, may have a reference to an object.
 fn Store.may_have_objects(s: Store, typ: u32) -> bool {
