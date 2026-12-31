@@ -69,6 +69,17 @@ wait $ours; wait $compiled; wait $unchecked
 # The memory isn't exported, so V8 doesn't show it.
 if cmp "$out/joins.ours" "$out/joins.compiled" && cmp "$out/joins.ours" "$out/joins.unchecked" && diff <(grep -v '^  memory' "$out/joins.ours") "$out/joins.v8" >"$out/joins.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/joins.ours") calls do the same"; else echo "FAILED: see $out/joins.diff"; failed=1; fi
 
+echo "3,000 modules with vectors, here and in V8"
+mkdir "$out/vectors"
+seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/vectors.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/vectors"
+find "$out/vectors" -name '*.wasm' | sort >"$out/vectors.list"
+build/fuzz run "$out/vectors.list" >"$out/vectors.ours" & ours=$!
+build/fuzz --compile run "$out/vectors.list" >"$out/vectors.compiled" & compiled=$!
+build/fuzz --unchecked run "$out/vectors.list" >"$out/vectors.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/vectors.list" >"$out/vectors.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/vectors.ours" "$out/vectors.compiled" && cmp "$out/vectors.ours" "$out/vectors.unchecked" && cmp "$out/vectors.ours" "$out/vectors.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/vectors.ours") calls do the same"; else echo "FAILED: see $out/vectors.*"; failed=1; fi
+
 echo "3,000 modules with loads and stores near the memory's ends, here and in V8"
 mkdir "$out/memory"
 seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/memory.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/memory"

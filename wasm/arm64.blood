@@ -1956,9 +1956,12 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             g.r3(0xeb00_0000, 31, 16, 8)
             g.exits.push(Fix { at: g.here(), pc: g.pc, how: 1, owes: which })
             g.put(0x5400_0000 | HI)
-            g.r2(0xf100_0000 | (1 + (b >> 5)) << 10, 5, 5)
+            // The interpreter goes on with less, if there is any: it has to see how much is left.
+            let cost = (1 + (b >> 5)) << 10
+            g.r2(0xf100_0000 | cost, if cost > 1 << 10 { 31 } else { 5 }, 5)
             g.exits.push(Fix { at: g.here(), pc: g.pc, how: 1, owes: which })
             g.put(0x5400_0000 | LT)
+            if cost > 1 << 10 { g.r2(0xd100_0000 | cost, 5, 5) }
             g.write(17, a)
             if !g.clear_live(a + 1, b) {
                 g.add(16, 1, (a + 1).to_i64() * 8, true)
