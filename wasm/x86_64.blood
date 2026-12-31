@@ -1618,7 +1618,8 @@ priv fn X.instruction(mut x: X, m: Module, w: u64, end: u64) {
         OP_JUMP => if n.to_u64() != pc + 1 || !x.g.small { x.jump(n.to_u64()) }
         OP_BR_IF | OP_BR_UNLESS => {
             let to = n.to_u64()
-            let dead = !x.g.live.at(pc + 1, a) && !x.g.live.at(to, a)
+            // Without fuel the interpreter does the branch, and needs the number.
+            let dead = !x.g.costs(to) && !x.g.live.at(pc + 1, a) && !x.g.live.at(to, a)
             let flags = x.flagged(a, dead)
             if flags != X_NONE { return x.branch(if op == OP_BR_IF { flags } else { flags ^ 1 }, to) }
             let r = x.low(a)

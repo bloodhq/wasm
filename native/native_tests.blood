@@ -436,6 +436,10 @@ const ARRAYS: str = "0061736d010000000109025e7e0160017e017e030201010705010166000
 const VECTORS: str = "0061736d0100000001060160017e017e030201000503010001070501016600000a7e017c02027b017ffd0c0100000002000000030000000400000021010340200220012003fd11fdb501fdae01210220012002fd0d0405060708090a0b0c0d0e0f10111213210120034104742002fd0b041020022003410474fd000400fd512102200341016a22032000a7490d000b2002fd1d0020014103fdab01fd1d01850b"
 /// The same with calls of a function that has 72 locals, so its start costs more than 1 fuel.
 const LOCALS: str = "0061736d0100000001060160017e017e0303020000070501016600010a37021301467e200042037e213c203c20002040857c0b2101017e03402001421f7e200010007c2101200042017d22004200520d000b20010b"
+/// (func (export "f") (param i64) (result i64) three loops that end with a branch right after a comparison of doubles, a
+/// `v128.any_true` and a `ref.test`. Before each an atomic load, which the interpreter does, puts 0 where the condition is in
+/// the frame. The answers in the test are V8's.
+const FLAGS: str = "0061736d01000000010d035f017e005e780060017e017e030201020503010001070501016600000a880101850102027e016e03402002421f7e20017c2102200142017c21014100fe1002001a2001ba2000ba630d000b0340200242217e20017c2102200142017d21014100fe1002001a2001fd12fd530d000b0340200242237e20017c2102200142017c21012001fb00004101fb070120012000541c016e21034100fe1002001a2003fb14000d000b20020b"
 priv fn the_same_as_elsewhere(code: str, want: [(u64, u64)], unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
     if !supported() { return }
     let b: Vec<u8> = []
@@ -469,4 +473,8 @@ test "native: vectors in a loop" {
 test "native: a function with many locals that stops often" {
     let want: [(u64, u64); 3] = [(1, 4), (20, 6969165694801089496), (1000, 5708455754096551984)]
     provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(LOCALS, want, unchecked)? } }
+}
+test "native: stops at branches that use what was just compared" {
+    let want: [(u64, u64); 3] = [(1, 35), (20, 12086914363722745846), (1000, 11086618161853629916)]
+    provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(FLAGS, want, unchecked)? } }
 }
