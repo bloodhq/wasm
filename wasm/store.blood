@@ -564,6 +564,8 @@ pub struct Task {
     host: u8 = 0
     /// Its number: exceptions have it.
     id: u64 = 0
+    /// See `rest`.
+    resting: bool = false
 }
 
 /// Why `run` returned. All but `Done`, `Trap` and `Thrown` go on with the next `run`.
@@ -623,6 +625,7 @@ pub fn Store.restart(mut s: Store, mut t: Task, r: u64) -> bool {
         t.stack.push(0)
         s.stack_slots += 1
     }
+    s.wake(mut t)
     s.sweep_task(t.id)
     s.calls += 1
     t.id = s.calls
@@ -638,8 +641,23 @@ pub fn Store.restart(mut s: Store, mut t: Task, r: u64) -> bool {
     }
     true
 }
+/// The call is over, and its task is kept for `restart`. Until then its stack doesn't count: without this no objects are
+/// freed while other calls run.
+@inline(always)
+pub fn Store.rest(mut s: Store, mut t: Task) {
+    if t.resting { return }
+    t.resting = true
+    s.begun -= 1
+}
+@inline(always)
+priv fn Store.wake(mut s: Store, mut t: Task) {
+    if !t.resting { return }
+    t.resting = false
+    s.begun += 1
+}
 /// The call is over, one way or another.
 pub fn Store.finish(mut s: Store, mut t: Task) {
+    s.wake(mut t)
     s.sweep_task(t.id)
     s.begun -= 1
     s.stack_slots -= t.stack.len()

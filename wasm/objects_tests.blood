@@ -171,3 +171,22 @@ test "wasm: types go with the modules that have them" {
     }
     assert ask(mut s, inst, "table", [10, 10], 0) == .Ok(55)
 }
+test "wasm: a task that rests doesn't keep objects" {
+    let (s, inst) = objects()?
+    let k = s.instances[inst].module
+    let f: Option<u32> = .None
+    for x in s.module(k).exports { if x.name == "local" { f = .Some(x.index) } }
+    let r = s.reference(inst, f ?? fail Bad { msg: "no function" })
+    let t = s.begin(r) ?? fail Bad { msg: "closed" }
+    s.rest(mut t)
+    s.rest(mut t)
+    assert ask(mut s, inst, "junk", [500_000], 0) == .Ok(1)
+    assert s.heap_bytes() <= 8_388_608
+    assert s.restart(mut t, r) && s.begun == 1
+    s.finish(mut t)
+    assert s.begun == 0
+    let u = s.begin(r) ?? fail Bad { msg: "closed" }
+    s.rest(mut u)
+    s.finish(mut u)
+    assert s.begun == 0
+}

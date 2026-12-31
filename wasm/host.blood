@@ -1,0 +1,88 @@
+namespace wasm
+
+// For a host with values of its own, such as a JavaScript engine: what references are, which of its values instances still
+// have, and arrays of characters.
+
+/// The type above all others that a reference type belongs to: FUNCREF, EXTERNREF, EXNREF or ANYREF. The type itself if it
+/// isn't one of references. `t` has the store's numbers.
+pub fn Store.family(s: Store, t: u32) -> u32 {
+    if !is_ref(t) { return t }
+    let h = t & ~NON_NULL
+    if is_defined(h) { return if s.kinds[type_index(h)].kind == FUNC { FUNCREF } else { ANYREF } }
+    match h {
+        FUNCREF | NOFUNCREF => FUNCREF
+        EXTERNREF | NOEXTERNREF => EXTERNREF
+        EXNREF | NOEXNREF => EXNREF
+        _ => ANYREF
+    }
+}
+/// Whether the reference `r`, which is one of the type's family, has the type. Values of the host pass for `any` and `extern`.
+pub fn Store.is_of(s: Store, r: u64, t: u32) -> bool {
+    if r == 0 { return t & NON_NULL == 0 }
+    match s.family(t) {
+        FUNCREF => if s.resolve(r) is .Some((i, f)) { s.fits(INDEXED | NON_NULL | s.func_kind(i, f) << 9, t) } else { false }
+        EXTERNREF => t & 0xff == EXTERNREF
+        EXNREF => t & 0xff == EXNREF
+        ANYREF => if r & OBJECT != 0 { s.object_at(r) is .Some(_) && s.fits(INDEXED | NON_NULL | kind_of(r) << 9, t) } else if r & SMALL_INT != 0 { s.fits(I31REF | NON_NULL, t) } else { t & 0xff == ANYREF }
+        _ => false
+    }
+}
+/// Whether two modules' types are the same.
+pub fn Store.same_type(s: Store, module: u32, index: u32, other: u32, n: u32) -> bool { s.modules[module].ids[index] == s.modules[other].ids[n] }
+
+/// Marks the numbers below `marks.len()` that are in a place where a value of the host can be: globals, tables, objects,
+/// exceptions, segments and the stacks of calls that are parked. A number of another type counts as well. The stacks of
+/// calls that aren't parked are left to the caller.
+pub fn Store.mark_values(mut s: Store, mut marks: Vec<bool>) {
+    if !s.heap.is_empty() { s.collect_objects() }
+    for x in s.globals { mark(mut marks, x) }
+    for t in s.tables {
+        let f = s.family(t.typ)
+        if f == EXTERNREF || f == ANYREF { for x in t.elems { mark(mut marks, x) } }
+    }
+    for e in s.exceptions { for x in e.values { mark(mut marks, x) } }
+    for i in s.instances { for l in i.others { for x in l { mark(mut marks, x) } } }
+    for p in s.parked { for i in 0..p.end { mark(mut marks, p.stack[i]) } }
+    for w in 0..s.heap.starts.len() {
+        let bits = s.heap.starts[w]
+        while bits != 0 {
+            let at = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let h = std.bytes.load_u64_le(s.heap.bytes, at << 3)
+            let d = s.kinds[h & 0xffff_ffff]
+            if d.refs.is_empty() { continue }
+            if d.kind == ARRAY {
+                for i in 1..(h >> 32) + 1 { mark(mut marks, std.bytes.load_u64_le(s.heap.bytes, (at + i) << 3)) }
+            } else {
+                for i in d.refs { mark(mut marks, std.bytes.load_u64_le(s.heap.bytes, (at + i.to_u64()) << 3)) }
+            }
+        }
+    }
+}
+@inline(always)
+priv fn mark(mut marks: Vec<bool>, x: u64) { if x < marks.len() { marks[x] = true } }
+
+/// How many elements an array has. None if the reference isn't to one.
+pub fn Store.array_length(s: Store, r: u64) -> Option<u64> {
+    let _ = s.object_at(r)?
+    if s.kinds[kind_of(r)].kind != ARRAY { return .None }
+    .Some(s.heap.length(r))
+}
+/// Copies `n` elements of an array of i16 from element `from` on. None if it is something else or has fewer.
+pub fn Store.read_units(s: Store, r: u64, from: u64, n: u64) -> Option<Vec<u16>> {
+    let at = s.units_at(r, from, n)?
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0..n { out.push(std.bytes.load_u16_le(s.heap.bytes, at + i * 2)) }
+    .Some(move out)
+}
+/// Writes elements of an array of i16 from element `from` on. False if it is something else or they don't fit.
+pub fn Store.write_units(mut s: Store, r: u64, from: u64, units: [u16]) -> bool {
+    let at = s.units_at(r, from, units.len) ?? return false
+    for i in 0..units.len { s.heap.bytes.put_u16_le(at + i * 2, units[i]) }
+    true
+}
+priv fn Store.units_at(s: Store, r: u64, from: u64, n: u64) -> Option<u64> {
+    let length = s.array_length(r)?
+    if s.kinds[kind_of(r)].size != 2 || from > length || n > length - from { return .None }
+    .Some(place_of(r) + 8 + from * 2)
+}
