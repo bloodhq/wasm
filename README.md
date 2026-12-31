@@ -171,6 +171,13 @@ provides `native.Machine`. An app that is signed with the hardened runtime needs
 `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are part
 of what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
+A compiler for another language can call a function without the store, which is what BloodJS does for calls from JavaScript.
+`store.prepare(mut task, r)`, with a `Task` that `store.rest` has put aside and `codes.way(mut way, ...)` in its block, notes
+in a `native.Way` where everything is. Machine code then puts the arguments at `way.slots()`, 8 bytes for each, and calls the
+C function at `way.call()` with `way.data()`. It returns 0 if the function stopped before its end, and `store.resume` and
+`store.run_with` go on with it. A `Way` is good until the store does anything else that grows a memory, changes a table, or
+uses the task.
+
 `native.compile_unchecked` leaves the checks out on Macs, which is faster, and the command uses it. On Linux it makes the same
 code as `native.compile`, and `native.protects()` is false: a store needs no `reserve` there. On Macs the store has to be made with
 `wasm.Store { reserve: true }`, so that each memory gets 8 GB of address space, of which it takes only what it uses. What
