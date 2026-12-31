@@ -43,6 +43,7 @@ priv fn Live.writes(mut l: Live, slot: u32) {
 }
 /// Adds what is live at `to`.
 priv fn Live.joins(mut l: Live, to: u64) { if !l.alone { for i in 0..l.width { l.now[i] |= l.bits[(to - l.start) * l.width + i] } } }
+priv fn Live.all(mut l: Live) { for i in 0..l.width { l.now[i] = if l.alone { 0 } else { std.u64.MAX } } }
 priv fn Live.nothing(mut l: Live) { for i in 0..l.width { l.now[i] = 0 } }
 
 /// Finds the live slots of the function from `start` to `end`.
@@ -156,6 +157,14 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             l.calls(m.types[lo(next)], a)
             l.reads(b)
         }
+        OP_CALL_REF => {
+            if c != 0 {
+                l.all()
+                return false
+            }
+            l.calls(m.types[lo(next)], a)
+            l.reads(b)
+        }
         OP_RET0 => {
             l.nothing()
             l.reads(b)
@@ -239,7 +248,7 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             return next & 0xffff_ffff <= pc
         }
         // The rest may read everything.
-        _ => for i in 0..l.width { l.now[i] = if l.alone { 0 } else { std.u64.MAX } }
+        _ => l.all()
     }
     false
 }

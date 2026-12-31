@@ -13,7 +13,7 @@ namespace wasm
 // stack of the one that waits with `park`, or nothing is freed until the inner call is over.
 
 pub struct Heap {
-    bytes: Vec<u8> = []
+    pub bytes: Vec<u8> = []
     /// Where the next object goes and where that free part ends, in words.
     at: u64 = 0
     end: u64 = 0
@@ -22,7 +22,10 @@ pub struct Heap {
     used: u64 = 0
     /// The larger ones. The next one to use is the last.
     large: Vec<(u32, u32)> = []
-    starts: Vec<u64> = []
+    pub starts: Vec<u64> = []
+    /// For the machine code: ROW numbers for each type in `Store.kinds`. The first is what kind it is, then come the types that
+    /// it extends, from the first one on, and itself, as far as there is room, and NO_TYPE in the rest.
+    pub lines: Vec<u32> = []
     /// How many words were given out since the last collection, and how many it found in use.
     since: u64 = 0
     live: u64 = 0
@@ -33,6 +36,8 @@ struct Parked {
     stack: Vec<u64>
     end: u64
 }
+
+const ROW: u64 = 8
 
 /// Free parts of less than this many words aren't used.
 priv const TINY: u64 = 4

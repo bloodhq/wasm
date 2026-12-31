@@ -95,12 +95,12 @@ priv fn load(path: str, until: u64) -> Option<wasm.Module> needs { std.sys.Clock
 priv fn start(mut job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
     let until = job.o.until()
     let .Some(m) = load(job.file, until)? else { return wasi.late() }
-    if !job.compile { return wasi.run_module(move m, job.o, until) { _, _, _, _, _, _ => false }? }
+    if !job.compile { return wasi.run_module(move m, job.o, until) { _, _, _, _, _, _, _, _ => false }? }
     let codes = native.Codes {}
     defer codes.drop()
     if native.compile_unchecked(m, { => until == std.u64.MAX || std.sys.Clock.now() < until }) is .Some(code) { codes.set(0, move code) }
     job.o.reserve = true
-    wasi.run_module(move m, job.o, until) { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }?
+    wasi.run_module(move m, job.o, until) { k, c, st, m, g, t, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut t, mut h, ids) }?
 }
 
 pub fn main() -> u8 {

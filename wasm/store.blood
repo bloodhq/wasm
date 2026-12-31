@@ -668,11 +668,11 @@ pub fn Store.finish(mut s: Store, mut t: Task) {
 }
 
 /// Runs until something of the caller is needed.
-pub fn Store.run(mut s: Store, mut t: Task) -> Event { s.run_with(mut t) { _, _, _, _, _, _ => false } }
+pub fn Store.run(mut s: Store, mut t: Task) -> Event { s.run_with(mut t) { _, _, _, _, _, _, _, _ => false } }
 /// The same with machine code: `native` gets a module's number, the context that arm64.blood describes, the stack, the
 /// memory, the globals and table 0. It runs the module's `Machine` with them, or returns false if it has none.
 @inline(always)
-pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> Event {
+pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64], mut Heap, [u32]) -> bool from { native }) -> Event {
     if t.host != 0 {
         if t.host == 2 { return .Done }
         t.host = 2
@@ -736,7 +736,7 @@ pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u
 /// Runs a call that has just begun, but only its machine code and only once. True if that was all of it. If not, `run_with`
 /// goes on. It takes less time than `run_with` alone when most calls end this way.
 @inline(always)
-pub fn Store.run_quick(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> bool {
+pub fn Store.run_quick(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64], mut Heap, [u32]) -> bool from { native }) -> bool {
     if t.host != 0 || !t.waiting.is_empty() { return false }
     let d = s.instances[t.inst].memory
     if d != NONE && !s.memories[d].here { return false }
@@ -746,8 +746,9 @@ pub fn Store.run_quick(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [
     let table = if s.instances[t.inst].tables.is_empty() { NONE } else { s.instances[t.inst].tables[0] }
     let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
     let p = t.place
-    let c: [u64; 15] = [p.pc, p.fp, p.link, p.fuel, 0, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0, 0]
-    let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
+    let c: [u64; 21] = [p.pc, p.fp, p.link, p.fuel, 0, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0, 0, s.heap.at, s.heap.end, 0, 0, 0, 0]
+    let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()], mut s.heap, s.modules[module].ids)
+        s.heap.at = c[CTX_AT]
     if table != NONE { s.tables[table].elems = move elements }
     if d != NONE {
         if open != NO_ROOM { s.memories[d].open = c[CTX_OPEN] }
@@ -762,7 +763,7 @@ pub fn Store.run_quick(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [
     byte_of(c[CTX_WHY]) == WHY_DONE
 }
 @inline(always)
-priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> u8 {
+priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64], mut Heap, [u32]) -> bool from { native }) -> u8 {
     let module = s.instances[t.inst].module
     // The slices are this function's own, so that `exec`, which becomes a part of it, has them in registers.
     let mem: Vec<u8> = if d == NONE { [] } else { std.mem.take(mut s.memories[d].data) }
@@ -776,8 +777,9 @@ priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut
         // Its elements are taken out for a while, so all of the store isn't borrowed.
         let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
         let p = t.place
-        let c: [u64; 15] = [p.pc, p.fp, p.link, p.fuel, grown, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0, 0]
-        let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
+        let c: [u64; 21] = [p.pc, p.fp, p.link, p.fuel, grown, mem.len(), t.stack.len(), s.instances[t.inst].globals.to_u64(), s.instances[t.inst].first, elements.len(), open, 0, 0, 0, 0, s.heap.at, s.heap.end, 0, 0, 0, 0]
+        let ran = native(module, mut c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()], mut s.heap, s.modules[module].ids)
+        s.heap.at = c[CTX_AT]
         if table != NONE { s.tables[table].elems = move elements }
         open = c[CTX_OPEN]
         if grown != 0 { break }

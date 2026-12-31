@@ -915,7 +915,7 @@ priv fn Translator.call_ref(mut t: Translator, m: Module, typ: u32, tail: bool) 
         return t.after_tail(m, typ)?
     }
     t.emit(word(OP_CALL_REF, base, at, 0))
-    t.emit(0)
+    t.emit(typ.to_u64())
     t.push_all(m.types[typ].results)?
 }
 priv fn Translator.tail_call(mut t: Translator, m: Module, f: u32) fails { Bad } {

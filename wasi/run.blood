@@ -33,7 +33,7 @@ const ELEMENTS: u64 = 10_000_000
 pub fn run(file: [u8], o: Options) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
     let until = o.until()
     let .Some(m) = load(file, until)? else { return late() }
-    run_module(move m, o, until) { _, _, _, _, _, _ => false }?
+    run_module(move m, o, until) { _, _, _, _, _, _, _, _ => false }?
 }
 /// When a program that starts now has to end.
 pub fn Options.until(o: Options) -> u64 needs { std.sys.Clock } { if o.time is .Some(t) { std.sys.Clock.now().saturating_add(t) } else { std.u64.MAX } }
@@ -50,7 +50,7 @@ pub fn load(file: [u8], until: u64) -> Option<wasm.Module> needs { std.sys.Clock
     .Some(move m)
 }
 /// Runs a module of `load`. `native` is what `wasm.Store.run_with` takes: it may run the module as machine code.
-pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64], mut wasm.Heap, [u32]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
     let s = wasm.Store { reserve: o.reserve, table_room: ELEMENTS }
     let m = s.add_module(move compiled)
     let calls: Vec<u32> = []
@@ -78,7 +78,7 @@ pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u
 }
 
 /// Runs one function to its end.
-priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64], mut wasm.Heap, [u32]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let .Some(t) = s.begin(f) else { return .Trap { why: "the instance is closed", trace: [] } }
     let end: End = loop {
         match s.run_with(mut t, native) {

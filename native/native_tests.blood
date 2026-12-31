@@ -41,7 +41,7 @@ fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8>
     let first = go_on(mut s, codes, mut t)
     assert s.restart(mut t, f)
     t.stack[0] = x
-    let is_done = s.run_quick(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) })
+    let is_done = s.run_quick(mut t, { k, c, st, m, g, e, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut e, mut h, ids) })
     let again: Result<u64, u8> = if is_done { .Ok(t.stack[0]) } else { go_on(mut s, codes, mut t) }
     match first {
         .Ok(v) => assert again is .Ok(w) && w == v
@@ -52,7 +52,7 @@ fn answer(mut s: wasm.Store, codes: Codes, inst: u32, x: u64) -> Result<u64, u8>
 }
 fn go_on(mut s: wasm.Store, codes: Codes, mut t: wasm.Task) -> Result<u64, u8> needs { Machine } {
     loop {
-        match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+        match s.run_with(mut t, { k, c, st, m, g, e, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut e, mut h, ids) }) {
             .Done => return .Ok(t.stack[0])
             .Trap(why) => return .Err(why)
             .Tick => {}
@@ -97,7 +97,7 @@ priv fn two_modules_of_a_store_with_traps(unchecked: bool) needs { Machine } fai
     for (f, x, want) in calls {
         assert s.restart(mut t, f)
         t.stack[0] = x
-        let is_done = s.run_quick(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) })
+        let is_done = s.run_quick(mut t, { k, c, st, m, g, e, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut e, mut h, ids) })
         assert is_done == (want != 0) && (!is_done || t.stack[0] == want)
     }
     s.close(insts[1])
@@ -185,7 +185,7 @@ priv fn values_only_in_registers_when_it_stops(unchecked: bool) needs { Machine 
             t.stack[0] = n
             t.place.fuel = fuel
             loop {
-                match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+                match s.run_with(mut t, { k, c, st, m, g, e, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut e, mut h, ids) }) {
                     .Done => break
                     .Tick => {}
                     _ => assert false
@@ -282,7 +282,7 @@ fn grown(mut s: wasm.Store, codes: Codes, inst: u32, x: u64, most: u64) -> Resul
     let .Some(t) = s.begin(f) else { return .Err(1) }
     t.stack[0] = x
     let out: Result<u64, u8> = loop {
-        match s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) {
+        match s.run_with(mut t, { k, c, st, m, g, e, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut e, mut h, ids) }) {
             .Done => break .Ok(t.stack[0])
             .Trap(why) => break .Err(why)
             .Grow { memory, pages, to } => {
@@ -337,7 +337,7 @@ priv fn memories_that_grow(unchecked: bool, reserve: bool) needs { Machine } fai
     let .Some(f) = s.exported(inst, "f") else { assert false }
     let .Function(r) = f else { assert false }
     let .Some(t) = s.begin(r) else { assert false }
-    assert s.run_with(mut t, { k, c, st, m, g, e => codes.run(k, mut c, mut st, mut m, mut g, mut e) }) is .Memory(x) && x == d
+    assert s.run_with(mut t, { k, c, st, m, g, e, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut e, mut h, ids) }) is .Memory(x) && x == d
     s.finish(mut t)
     bytes[0] = 6
     assert !s.put_memory(d, Vec.zeroed_u8(page))

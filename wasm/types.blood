@@ -414,6 +414,10 @@ priv fn Store.add_group(mut s: Store, m: Module, start: u64, end: u64, move key:
                 _ => {}
             }
         }
+        while s.heap.lines.len() < (first + k + 1) * ROW { s.heap.lines.push(NO_TYPE) }
+        let row = (first + k) * ROW
+        s.heap.lines[row] = d.kind.to_u32()
+        for i in 1..ROW { s.heap.lines[row + i] = if i <= x.line.len() { x.line[i - 1] } else { NO_TYPE } }
         s.kinds[first + k] = move x
     }
     let needs: Vec<u32> = []

@@ -1,0 +1,308 @@
+namespace wasm
+
+// The machine code for OP_GC, see objects.blood and heap.blood. x6 is where the heap is. New objects go into the free part
+// between CTX_AT and CTX_END. When that is used up, the interpreter does the instruction, and the store looks for more room.
+
+/// The most values or words that an object is made of with an instruction for each, and the elements that a loop sets.
+priv const MOST_VALUES: u32 = 32
+/// An instruction with slots from here on could need x16 for them.
+priv const FAR_SLOT: u32 = 4000
+
+fn Gen.object(mut g: Gen, m: Module, end: u64, w: u64, x: u64) {
+    let a = lo(w >> 16) & 0xffff
+    let b = lo(w >> 32) & 0xffff
+    let c = lo(w >> 48)
+    let how = byte_of(x >> 8)
+    let n = lo(x >> 32)
+    let sub = byte_of(x)
+    let sure = x & SURE != 0
+    if a >= FAR_SLOT || (b >= FAR_SLOT && sub != GC_ARRAY_FIXED) || c >= FAR_SLOT { return g.step() }
+    g.objects = true
+    match sub {
+        GC_GET => {
+            let size = 1u32 << lo(scale(how))
+            if how == VECTOR || n % size != 0 || n / size >= 4096 { return g.step() }
+            let r = g.full(b)
+            g.not_null(r, sure)
+            g.place(r)
+            g.load_part(m, end, how, a, 16, n / size)
+        }
+        GC_SET => {
+            let size = 1u32 << lo(scale(how))
+            if how == VECTOR || n % size != 0 || n / size >= 4096 { return g.step() }
+            let v = g.part(how, a)
+            let r = g.full(b)
+            g.not_null(r, sure)
+            g.place(r)
+            g.store_part(how, v, 16, n / size)
+        }
+        GC_ELEMENT | GC_SET_ELEMENT => {
+            if how == VECTOR { return g.step() }
+            let v = if sub == GC_ELEMENT { 0 } else { g.part(how, a) }
+            let i = g.low(c)
+            let r = g.full(b)
+            g.not_null(r, sure)
+            g.place(r)
+            g.r2(0xb940_0000 | 1 << 10, 17, 16)
+            g.r3(0x6b00_0000, 31, i, 17)
+            g.leave_if(HS)
+            g.r3(0x8b20_4000 | lo(scale(how)) << 10, 17, 16, i)
+            let first = 8u32 >> lo(scale(how))
+            if sub == GC_ELEMENT { g.load_part(m, end, how, a, 17, first) } else { g.store_part(how, v, 17, first) }
+        }
+        GC_LENGTH => {
+            let r = g.full(b)
+            g.not_null(r, sure)
+            g.place(r)
+            let d = g.dest(a)
+            g.r2(0xb940_0000 | 1 << 10, d, 16)
+            g.set(a, d, CLEAN)
+        }
+        GC_NON_NULL => {
+            let r = g.full(b)
+            g.not_null(r, false)
+            if a != b { g.set(a, r, FULL) }
+        }
+        GC_I31 => {
+            let r = g.low(b)
+            let d = g.dest(a)
+            g.r2(0x1200_7800, d, r)
+            g.r2(0xb242_0000, d, d)
+            g.set(a, d, FULL)
+            g.sure |= 1 << d
+        }
+        GC_I31_S | GC_I31_U => {
+            let r = g.full(b)
+            g.not_null(r, sure)
+            let d = g.dest(a)
+            g.r2(if sub == GC_I31_S { 0x1300_7800 } else { 0x1200_7800 }, d, r)
+            g.set(a, d, CLEAN)
+        }
+        GC_NARROW => {
+            let r = g.full(b)
+            let d = g.dest(a)
+            g.r2(0xd360_fc00, 17, r)
+            g.r2(0xf100_0000, 31, 17)
+            g.r3(0x5a80_0000 | EQ << 12, d, r, 31)
+            g.set(a, d, CLEAN)
+        }
+        GC_WIDEN => {
+            let r = g.full(b)
+            let d = g.dest(a)
+            g.r2(0x3100_0400, 31, r)
+            g.r3(0xda80_0000 | NE << 12, d, r, 31)
+            g.set(a, d, FULL)
+        }
+        GC_CAST => g.cast(m, a, b, n, x & 0x1_0000 != 0)
+        GC_TEST => g.test(m, a, b, n, x & 0x1_0000 != 0)
+        GC_STRUCT | GC_STRUCT_DEFAULT => {
+            let words = m.defs[n].words
+            let fields = m.defs[n].fields
+            if words > MOST_VALUES || fields.len() > MOST_VALUES.to_u64() || n >= 4096 { return g.step() }
+            for f in fields { if f.typ == V128 && sub == GC_STRUCT { return g.step() } }
+            let d = g.fresh(n, words, 32, 0)
+            if sub == GC_STRUCT_DEFAULT { g.zeros(words - 1) } else {
+                for i in 0..fields.len() {
+                    let how = how_stored(fields[i].typ, false)
+                    g.busy = 1 << d
+                    g.busy_floats = 0
+                    let v = g.part(how, a + lo(i))
+                    g.store_part(how, v, 16, fields[i].offset >> lo(scale(how)))
+                }
+            }
+            g.made(a, d)
+        }
+        GC_ARRAY_FIXED => {
+            let words = array_words(b.to_u64(), how)
+            if b > MOST_VALUES || a + b >= FAR_SLOT || how == VECTOR || n >= 4096 { return g.step() }
+            let d = g.fresh(n, lo(words), 32, b)
+            for i in 0..b {
+                g.busy = 1 << d
+                g.busy_floats = 0
+                let v = g.part(how, a + i)
+                g.store_part(how, v, 16, (8 >> lo(scale(how))) + i)
+            }
+            g.made(a, d)
+        }
+        _ => { // GC_ARRAY, GC_ARRAY_DEFAULT
+            if how == VECTOR || n >= 4096 { return g.step() }
+            let s = lo(scale(how))
+            let v = if sub == GC_ARRAY { g.get(a, if s == 3 { FULL } else { LOW }) } else { 31 }
+            let from = g.low(if sub == GC_ARRAY { a + 1 } else { a })
+            // Longer ones cost fuel.
+            g.r2(0x7140_0000 | 4 << 10, 31, from)
+            g.leave_if(HS)
+            let len = g.take()
+            g.r3(0x2a00_0000, len, 31, from)
+            let words = g.take()
+            // (len << s) + 15 >> 3
+            if s == 0 { g.r2(0x9100_0000 | 15 << 10, words, len) } else {
+                g.r2(0xd340_0000 | (64 - s) << 16 | (63 - s) << 10, words, len)
+                g.r2(0x9100_0000 | 15 << 10, words, words)
+            }
+            g.r2(0xd343_fc00, words, words)
+            let d = g.fresh(n, words, len, 0)
+            // d24 or v24 is what goes to 8 or 16 bytes.
+            if sub == GC_ARRAY { g.r2(0x4e00_0c00 | 1 << (16 + s), 24, v) } else { g.put(0x6f00_e418) }
+            g.r2(0x9100_0000 | 8 << 10, 30, 16)
+            g.r2(0xd100_0000 | 1 << 10, 17, words)
+            // An odd word first, then pairs.
+            g.put(0x3600_0000 | 2 << 5 | 17)
+            g.put(0xfc00_8400 | 30 << 5 | 24)
+            g.r2(0xd341_fc00, 17, 17)
+            g.put(0xb400_0000 | 4 << 5 | 17)
+            g.put(0x3c81_0400 | 30 << 5 | 24)
+            g.r2(0xf100_0000 | 1 << 10, 17, 17)
+            g.put(0x5400_0000 | 0x7_fffe << 5 | NE)
+            g.made(a, d)
+        }
+    }
+}
+/// Leaves the instruction to the interpreter if the reference is null.
+priv fn Gen.not_null(mut g: Gen, r: u32, sure: bool) {
+    if sure || g.sure >> r & 1 != 0 { return }
+    g.leave_with(0xb400_0000 | r)
+    g.sure |= 1 << r
+}
+/// x16 = the address of the object that r refers to.
+priv fn Gen.place(mut g: Gen, r: u32) {
+    if g.placed == r { return }
+    g.r3(0x8b20_4c00, 16, 6, r)
+    g.placed = r
+}
+/// The register with a value to store, or a float's and 32 more.
+priv fn Gen.part(mut g: Gen, how: u8, a: u32) -> u32 {
+    match how {
+        DOUBLE => g.stored(0x37, a)
+        WORD => g.stored(0x36, a)
+        _ => g.low(a)
+    }
+}
+/// Stores it at the address in register `at`, plus `n` times its size.
+priv fn Gen.store_part(mut g: Gen, how: u8, v: u32, at: u32, n: u32) {
+    let op: u32 = match how {
+        SMALL_S | SMALL_U => 0x3900_0000
+        SHORT_S | SHORT_U => 0x7900_0000
+        WORD => if v >= 32 { 0xbd00_0000 } else { 0xb900_0000 }
+        _ => if v >= 32 { 0xfd00_0000 } else { 0xf900_0000 }
+    }
+    // Not `put`, which would take a value in register 16 for a result.
+    let (based, placed) = (g.based, g.placed)
+    g.r2(op | n << 10, v & 31, at)
+    g.based = based
+    g.placed = placed
+}
+/// Slot a = the value there.
+priv fn Gen.load_part(mut g: Gen, m: Module, end: u64, how: u8, a: u32, at: u32, n: u32) {
+    if how >= WORD && g.for_float(m.code, end, a) {
+        let d = g.dest_float(a)
+        g.r2((if how == WORD { 0xbd40_0000 } else { 0xfd40_0000 }) | n << 10, d, at)
+        return g.set_float(a, d)
+    }
+    let d = g.dest(a)
+    let op: u32 = match how {
+        SMALL_S => 0x39c0_0000
+        SMALL_U => 0x3940_0000
+        SHORT_S => 0x79c0_0000
+        SHORT_U => 0x7940_0000
+        WORD => 0xb940_0000
+        _ => 0xf940_0000
+    }
+    g.r2(op | n << 10, d, at)
+    g.set(a, d, if how >= DOUBLE { FULL } else { CLEAN })
+}
+
+/// The flags say EQ if the object in r is of the type. Uses x17 and x30.
+priv fn Gen.matches(mut g: Gen, m: Module, r: u32, want: u32) {
+    g.r2(0xd340_0000 | 32 << 16 | 62 << 10, 17, r)
+    let t = type_index(want)
+    if !is_defined(want) || m.defs[t].open {
+        g.context(0xf940_0000, 30, CTX_LINES)
+        g.r3(0x8b00_0000 | 5 << 10, 30, 30, 17)
+        g.r2(0xb940_0000 | (if is_defined(want) { m.defs[t].depth + 1 } else { 0 }) << 10, 17, 30)
+    }
+    if !is_defined(want) { return g.r2(0x7100_0000 | (if want == STRUCTREF { STRUCT } else { ARRAY }).to_u32() << 10, 31, 17) }
+    g.context(0xf940_0000, 30, CTX_IDS)
+    g.r2(0xb940_0000 | t << 10, 30, 30)
+    g.r3(0x6b00_0000, 31, 17, 30)
+}
+/// Whether `matches` can look for the type.
+priv fn easy(m: Module, want: u32) -> bool {
+    if is_defined(want) { return type_index(want) < 4096 && m.defs[type_index(want)].depth.to_u64() + 1 < ROW }
+    want == STRUCTREF || want == ARRAYREF
+}
+priv fn Gen.cast(mut g: Gen, m: Module, a: u32, b: u32, want: u32, null: bool) {
+    if !easy(m, want) { return g.step() }
+    let r = g.full(b)
+    let sure = g.sure >> r & 1 != 0
+    let at = g.here()
+    if null && !sure { g.put(0xb400_0000 | r) }
+    // An object is negative.
+    g.r2(0xf100_0000, 31, r)
+    g.leave_if(GE)
+    g.matches(m, r, want)
+    g.leave_if(NE)
+    if null && !sure {
+        let to = g.here()
+        g.code[at - g.base] |= near_by(at, to)
+    } else { g.sure |= 1 << r }
+    if a != b { g.set(a, r, FULL) }
+}
+priv fn Gen.test(mut g: Gen, m: Module, a: u32, b: u32, want: u32, null: bool) {
+    if !easy(m, want) { return g.step() }
+    let r = g.full(b)
+    // For what isn't an object the flags say EQ only if it is null and that passes.
+    g.r2(if null { 0xf100_0000 } else { 0xb100_0400 }, 31, r)
+    let at = g.here()
+    g.put(0x5400_0000 | (if null { GE } else { PL }))
+    g.matches(m, r, want)
+    let to = g.here()
+    g.code[at - g.base] |= near_by(at, to)
+    g.flag(a, EQ)
+}
+priv const PL: u32 = 5
+
+/// A new object of type `typ`, with `words` words, or as many as that register says if `len` is one with an array's length.
+/// If not, `n` is the length. The result has the reference, and x16 the object's address.
+priv fn Gen.fresh(mut g: Gen, typ: u32, words: u32, len: u32, n: u32) -> u32 {
+    let d = g.take()
+    let t = g.take()
+    g.put(0xa940_0000 | lo(CTX_AT) << 15 | 30 << 10 | 16)
+    if len == 32 { g.r2(0x9100_0000 | words << 10, 17, 16) } else { g.r3(0x8b00_0000, 17, 16, words) }
+    g.r3(0xeb00_0000, 31, 17, 30)
+    g.leave_if(HI)
+    g.context(0xf900_0000, 17, CTX_AT)
+    g.context(0xf940_0000, 17, CTX_IDS)
+    g.r2(0xb940_0000 | typ << 10, 17, 17)
+    g.r3(0xaa00_0000 | 32 << 10, d, 16, 17)
+    g.r2(0xb241_0000, d, d)
+    if len != 32 { g.r3(0xaa00_0000 | 32 << 10, 17, 17, len) } else if n != 0 { g.put(0xf2c0_0000 | n << 5 | 17) }
+    g.r3(0xf820_7800, 17, 6, 16)
+    // Its bit in `starts`.
+    g.context(0xf940_0000, 30, CTX_STARTS)
+    g.r2(0xd346_fc00, 17, 16)
+    g.r3(0x8b00_0000 | 3 << 10, 30, 30, 17)
+    g.put(0xd280_0031)
+    g.r3(0x9ac0_2000, 17, 17, 16)
+    g.r2(0xf940_0000, t, 30)
+    g.r3(0xaa00_0000, t, t, 17)
+    g.r2(0xf900_0000, t, 30)
+    g.r3(0x8b00_0000 | 3 << 10, 16, 6, 16)
+    d
+}
+/// The object that `fresh` made is the slot's.
+priv fn Gen.made(mut g: Gen, a: u32, d: u32) {
+    g.busy = 1 << d
+    g.sure |= 1 << d
+    g.placed = d
+    g.set(a, d, FULL)
+}
+/// `n` words after the first one are 0.
+priv fn Gen.zeros(mut g: Gen, n: u32) {
+    let i: u32 = 1
+    while i < n { // a pair at i
+        g.put(0xa900_7e1f | i << 15)
+        i += 2
+    }
+    if i == n { g.put(0xf900_021f | i << 10) }
+}

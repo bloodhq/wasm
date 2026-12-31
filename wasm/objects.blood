@@ -2,7 +2,8 @@ namespace wasm
 
 // The instructions for structures, arrays, i31 and typed references: their validation, and what they do. The objects are in
 // heap.blood. OP_GC's next word: which of the operations below in bits 0-7, how a field is stored in 8-15 (`SMALL_S` to
-// `VECTOR`), whether null passes in bit 16, and a type or a place in the object in 32-63.
+// `VECTOR`), whether null passes in bit 16, whether the reference is known not to be null in 17, and a type or a place
+// in the object in 32-63.
 
 /// a: the first field's value and the result; the number: the type.
 const GC_STRUCT: u8 = 0
@@ -31,6 +32,9 @@ const GC_I31_U: u8 = 15
 const GC_NARROW: u8 = 16
 const GC_WIDEN: u8 = 17
 
+/// Bit 17.
+const SURE: u64 = 0x2_0000
+
 const SMALL_S: u8 = 0
 const SMALL_U: u8 = 1
 const SHORT_S: u8 = 2
@@ -57,6 +61,7 @@ fn how_stored(t: u32, signed: bool) -> u8 {
 }
 priv fn detail(sub: u8, how: u8, n: u32) -> u64 { sub.to_u64() | how.to_u64() << 8 | n.to_u64() << 32 }
 
+priv fn sure(e: Entry) -> u64 { if e.typ & NON_NULL != 0 { SURE } else { 0 } }
 /// An operation that has no place for its result but that of its operands.
 priv fn Translator.object_out(mut t: Translator, a: u32, b: u32, more: u64) {
     t.emit(word(OP_GC, a, b, 0))
@@ -99,7 +104,7 @@ fn Translator.object(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails
             let e = t.pop_as(m, defined(typ))?
             let from = t.use_of(e)
             let to = t.push(unpacked(f.typ))?
-            t.object_to(to, from, 0, detail(GC_GET, how, f.offset))
+            t.object_to(to, from, 0, detail(GC_GET, how, f.offset) | sure(e))
         }
         5 => {
             let typ = m.has_kind(r.u32(b)?, STRUCT)?
@@ -107,7 +112,7 @@ fn Translator.object(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails
             let v = t.pop_as(m, unpacked(f.typ))?
             let e = t.pop_as(m, defined(typ))?
             let from = t.use_of(v)
-            t.object_out(from, t.use_of(e), detail(GC_SET, how, f.offset))
+            t.object_out(from, t.use_of(e), detail(GC_SET, how, f.offset) | sure(e))
         }
         6 | 7 => {
             let typ = m.has_kind(r.u32(b)?, ARRAY)?
@@ -142,7 +147,7 @@ fn Translator.object(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails
             let at = t.low_of(i)
             let from = t.use_of(e)
             let to = t.push(unpacked(f.typ))?
-            t.object_to(to, from, at, detail(GC_ELEMENT, how, 0))
+            t.object_to(to, from, at, detail(GC_ELEMENT, how, 0) | sure(e))
         }
         14 => {
             let typ = m.has_kind(r.u32(b)?, ARRAY)?
@@ -153,13 +158,13 @@ fn Translator.object(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails
             let from = t.use_of(v)
             let at = t.use_of(i)
             t.emit(word(OP_GC, from, t.use_of(e), at))
-            t.emit(detail(GC_SET_ELEMENT, how, 0))
+            t.emit(detail(GC_SET_ELEMENT, how, 0) | sure(e))
         }
         15 => {
             let e = t.pop_as(m, ARRAYREF)?
             let from = t.use_of(e)
             let to = t.push(I32)?
-            t.object_to(to, from, 0, detail(GC_LENGTH, 0, 0))
+            t.object_to(to, from, 0, detail(GC_LENGTH, 0, 0) | sure(e))
         }
         16 => {
             let typ = m.has_kind(r.u32(b)?, ARRAY)?
@@ -205,7 +210,7 @@ fn Translator.object(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails
             let e = t.pop_as(m, I31REF)?
             let from = t.use_of(e)
             let to = t.push(I32)?
-            t.object_to(to, from, 0, detail(if op == 29 { GC_I31_S } else { GC_I31_U }, 0, 0))
+            t.object_to(to, from, 0, detail(if op == 29 { GC_I31_S } else { GC_I31_U }, 0, 0) | sure(e))
         }
         _ => fail Bad { msg: "invalid opcode 0xfb $op" }
     }

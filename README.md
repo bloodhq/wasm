@@ -161,7 +161,7 @@ Dep {
 let codes = native.Codes {}
 if native.compile(s.module(m), { => true }) is .Some(code) { codes.set(m, move code) }
 // Then, instead of s.run(mut t):
-s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) })
+s.run_with(mut t, { k, c, st, mem, g, e, h, ids => codes.run(k, mut c, mut st, mut mem, mut g, mut e, mut h, ids) })
 ```
 
 `native.compile` gives none where it can't work, and a module without machine code is interpreted. `codes.drop()` gives the memory

@@ -17,7 +17,7 @@ fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u6
     let .Some(t) = h.s.begin(f) else { return .Err("the instance is closed") }
     for i in 0..args.len() { t.stack[i] = args[i] }
     let out: Result<u64, str> = loop {
-        match h.s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) }) {
+        match h.s.run_with(mut t, { k, c, st, mem, g, e, h, ids => codes.run(k, mut c, mut st, mut mem, mut g, mut e, mut h, ids) }) {
             .Done => break .Ok(t.stack[0])
             .Trap(why) => break .Err(wasm.trap_text(why).clone())
             .Tick => {}

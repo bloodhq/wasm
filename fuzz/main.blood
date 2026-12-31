@@ -64,7 +64,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<R
     for i in 0..args.len { t.stack[i] = args[i] }
     let ticks: u64 = 0
     let out: Option<Result<Vec<u64>, str>> = loop {
-        match s.run_with(mut t, { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }) {
+        match s.run_with(mut t, { k, c, st, m, g, t, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut t, mut h, ids) }) {
             .Done => break .Some(.Ok(t.stack.clone()))
             .Trap(why) => break .Some(.Err(letter(why)))
             .Tick => {

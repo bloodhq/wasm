@@ -15,6 +15,7 @@ pub shareable extern service Machine {
     priv fn handle(signal: i32, @ptr new: [u64], old: u64) -> i32 = "sigaction";
     priv fn symbol(of: i64, @ptr name: [u8]) -> u64 = "dlsym";
     priv fn flush(at: u64, len: u64) = "blood_wasm_flush";
+    priv fn objects(@ptr mut context: [u64], @ptr mut heap: [u8], @ptr mut starts: [u64], @ptr lines: [u32], @ptr ids: [u32]) = "blood_wasm_objects";
     priv fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]) = "blood_wasm_call";
 }
 
@@ -127,14 +128,15 @@ pub fn Codes.drop(mut c: Codes) needs { Machine } {
     for i in 0..c.list.len() { c.list[i].drop() }
     c.list.clear()
 }
-/// Runs module `k`, for `wasm.Store.run_with`: `{ k, c, s, m, g, t => codes.run(k, mut c, mut s, mut m, mut g, mut t) }`.
+/// Runs module `k`, for `wasm.Store.run_with`: `{ k, c, s, m, g, t, h, ids => codes.run(k, mut c, mut s, mut m, mut g, mut t, mut h, ids) }`.
 @inline(always)
-pub fn Codes.run(c: Codes, k: u32, mut context: [u64], mut stack: [u64], mut memory: [u8], mut globals: [u64], mut table: [u64]) -> bool needs { Machine } {
+pub fn Codes.run(c: Codes, k: u32, mut context: [u64], mut stack: [u64], mut memory: [u8], mut globals: [u64], mut table: [u64], mut heap: wasm.Heap, ids: [u32]) -> bool needs { Machine } {
     if k.to_u64() >= c.list.len() || c.list[k].size == 0 { return false }
     if c.list[k].unchecked && (context[wasm.CTX_OPEN] != context[wasm.CTX_MEMORY] || context[wasm.CTX_WHY] != 0) {
         if !protect(mut context, mut memory) { return false }
         if context[wasm.CTX_WHY] != 0 { return true }
     }
+    if c.list[k].made.objects { Machine.objects(mut context, mut heap.bytes[0..heap.bytes.len()], mut heap.starts[0..heap.starts.len()], heap.lines.view_of(), ids) }
     loop {
         let to = c.list[k].made.place(context[wasm.CTX_PC])
         if to == 0 {
