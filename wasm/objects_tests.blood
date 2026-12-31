@@ -1,0 +1,173 @@
+namespace wasm
+
+// `wasm-tools parse` gives OBJECTS for:
+//
+//   (module
+//     (rec
+//       (type $node (sub (struct (field $next (mut (ref null $node))) (field $v i32))))
+//       (type $big (sub $node (struct (field $next (mut (ref null $node))) (field $v i32) (field $more i64)))))
+//     (type $refs (array (mut (ref null $node))))
+//     (type $bytes (array (mut i8)))
+//     (type $f (func (param i32) (result i32)))
+//     (import "host" "f" (func $host (type $f)))
+//     (global $kept (mut (ref null $refs)) (ref.null $refs))
+//     (table $t 4 (ref null $node))
+//     (elem declare func $id)
+//     (func $id (type $f) (local.get 0))
+//     ;; Garbage: n nodes that nothing keeps.
+//     (func $junk (export "junk") (param $n i32) (result i32) (local $x (ref null $node))
+//       (loop $l
+//         (local.set $x (struct.new $node (ref.null $node) (local.get $n)))
+//         (drop (array.new_default $bytes (i32.and (local.get $n) (i32.const 63))))
+//         (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//       (struct.get $node $v (local.get $x)))
+//     (func $list (param $n i32) (result (ref null $node)) (local $x (ref null $node))
+//       (loop $l
+//         (local.set $x (struct.new $node (local.get $x) (local.get $n)))
+//         (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//       (local.get $x))
+//     (func $sum (param $x (ref null $node)) (result i32) (local $s i32)
+//       (block $end
+//         (loop $l
+//           (br_if $end (ref.is_null (local.get $x)))
+//           (local.set $s (i32.add (local.get $s) (struct.get $node $v (local.get $x))))
+//           (local.set $x (struct.get $node $next (local.get $x)))
+//           (br $l)))
+//       (local.get $s))
+//     ;; A list of n that a local keeps, while m others come and go.
+//     (func (export "local") (param $n i32) (param $m i32) (result i32) (local $x (ref null $node))
+//       (local.set $x (call $list (local.get $n)))
+//       (drop (call $junk (local.get $m)))
+//       (call $sum (local.get $x)))
+//     ;; The same on the operand stack.
+//     (func (export "stack") (param $n i32) (param $m i32) (result i32)
+//       (call $sum (call $list (local.get $n)) (drop (call $junk (local.get $m)))))
+//     (func (export "table") (param $n i32) (param $m i32) (result i32)
+//       (table.set $t (i32.const 2) (call $list (local.get $n)))
+//       (drop (call $junk (local.get $m)))
+//       (call $sum (table.get $t (i32.const 2))))
+//     (func (export "global") (param $n i32) (param $m i32) (result i32) (local $i i32) (local $s i32)
+//       (global.set $kept (array.new_default $refs (local.get $n)))
+//       (loop $l
+//         (array.set $refs (global.get $kept) (local.get $i) (struct.new $big (ref.null $node) (local.get $i) (i64.const 7)))
+//         (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+//       (drop (call $junk (local.get $m)))
+//       (local.set $i (i32.const 0))
+//       (loop $l
+//         (local.set $s (i32.add (local.get $s) (struct.get $node $v (ref.cast (ref $big) (array.get $refs (global.get $kept) (local.get $i))))))
+//         (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+//       (local.get $s))
+//     (func (export "forget") (global.set $kept (ref.null $refs)) (table.set $t (i32.const 2) (ref.null $node)))
+//     ;; A host's function in between, which may begin calls.
+//     (func (export "host") (param $n i32) (param $m i32) (result i32) (local $x (ref null $node))
+//       (local.set $x (call $list (local.get $n)))
+//       (drop (call $host (local.get $m)))
+//       (call $sum (local.get $x)))
+//     (func (export "make") (param $n i32) (result anyref) (call $list (local.get $n)))
+//     (func (export "read") (param anyref) (result i32) (call $sum (ref.cast (ref null $node) (local.get 0))))
+//     (func (export "call") (param i32) (result i32) (call_ref $f (local.get 0) (ref.func $id)))
+//   )
+
+const OBJECTS: [str; 11] = [
+    "0061736d0100000001430a4e0250005f026300017f005001005f036300017f007e005e6300015e780160017f017f60017f01630060016300017f60027f7f017f60000060017f016e60016e",
+    "017f020a0104686f737401660004030e0d04040506070707070807090a0404050163000004060701630201d0020b074e0a046a756e6b0002056c6f63616c000505737461636b0006057461",
+    "626c65000706676c6f62616c000806666f72676574000904686f7374000a046d616b65000b0472656164000c0463616c6c000d090501030001010ac1020d040020000b29010163000340d0",
+    "002000fb000021012000413f71fb07031a200041016b22000d000b2001fb0200010b1c01016300034020012000fb00002101200041016b22000d000b20010b2601017f024003402000d10d",
+    "0120012000fb0200016a21012000fb02000021000c000b0b20010b1401016300200010032102200110021a200210040b0d0020001003200110021a10040b15004102200010032600200110",
+    "021a4102250010040b5701027f2000fb07022400034023002002d00020024207fb0001fb0e02200241016a22022000490d000b200110021a410021020340200323002002fb0b02fb1601fb",
+    "0200016a2103200241016a22022000490d000b20030b0c00d00224004102d00026000b1401016300200010032102200110001a200210040b0600200010030b09002000fb170010040b0800",
+    "2000d20114040b00e201046e616d65011c050004686f73740102696402046a756e6b03046c697374040373756d025209020200016e010178030200016e0101780402000178010173050300",
+    "016e01016d020178060200016e01016d070200016e01016d080400016e01016d0201690301730a0300016e01016d0201780b0100016e031d04020100016c030100016c04020003656e6401",
+    "016c080200016c01016c041c0500046e6f646501036269670204726566730305627974657304016605040100017407070100046b6570740a1d02000200046e657874010176010300046e65",
+    "787401017602046d6f7265",
+]
+
+/// The heap may have 2 MB. "host" gets an instance whose host function begins calls of its own.
+fn objects() -> (Store, u32) fails { Bad, std.Malformed } {
+    let b: Vec<u8> = []
+    for part in OBJECTS { let _ = b.push_hex_decoded(part)? }
+    let s = Store {}
+    s.heap_most = 2_097_152
+    let m = s.add_module(compile(b, 1000)?)
+    let (inst, trap) = s.instantiate(m, [.Host])
+    assert trap == 0
+    (move s, inst)
+}
+fn ask(mut s: Store, inst: u32, name: str, args: [u64], depth: u64) -> Result<u64, str> {
+    let .Some(.Function(f)) = s.exported(inst, name) else { return .Err("no $name") }
+    let .Some(t) = s.begin(f) else { return .Err("closed") }
+    for i in 0..args.len { t.stack[i] = args[i] }
+    let r: Result<u64, str> = loop {
+        match s.run(mut t) {
+            .Done => break .Ok(t.stack[0])
+            .Trap(why) => break .Err(trap_text(why))
+            .Tick => {}
+            .Host { base, .. } => {
+                // The one that waits has a list, and those inside make much garbage.
+                let n = t.stack[base]
+                s.park(mut t)
+                let inner = if depth > 0 { ask(mut s, inst, "host", [100, n], depth - 1) } else { ask(mut s, inst, "junk", [n], 0) }
+                s.unpark(mut t)
+                match inner {
+                    .Ok(v) => t.stack[base] = v
+                    .Err(e) => break .Err(e)
+                }
+            }
+            _ => break .Err("other")
+        }
+    }
+    s.finish(mut t)
+    r
+}
+
+test "wasm: objects that something refers to stay, and others make room" {
+    let (s, inst) = objects()?
+    // 200,000 nodes and arrays take more than 10 MB.
+    for name in ["local", "stack", "table", "global"] {
+        let want: u64 = if name == "global" { 999 * 1000 / 2 } else { 1000 * 1001 / 2 }
+        assert ask(mut s, inst, name, [1000, 200_000], 0) == .Ok(want)
+    }
+    assert s.heap_bytes() <= 2_097_152
+    assert ask(mut s, inst, "host", [1000, 100_000], 3) == .Ok(1000 * 1001 / 2)
+    assert s.parked.is_empty()
+    // What stays: the list in the table and the array with its nodes.
+    s.collect_objects()
+    let had = s.heap.live
+    assert had == 1000 * 3 + 1001 + 1000 * 4
+    let _ = ask(mut s, inst, "forget", [], 0)
+    s.collect_objects()
+    assert s.heap.live == 0
+}
+test "wasm: a heap that is full is a trap" {
+    let (s, inst) = objects()?
+    assert ask(mut s, inst, "local", [1_000_000, 1], 0) == .Err("too many objects")
+    assert ask(mut s, inst, "local", [1000, 200_000], 0) == .Ok(1000 * 1001 / 2)
+}
+test "wasm: objects that the caller holds" {
+    let (s, inst) = objects()?
+    let .Ok(r) = ask(mut s, inst, "make", [10], 0) else { fail Bad { msg: "make" } }
+    s.keep_object(r)
+    s.keep_object(r)
+    s.let_go(r)
+    assert ask(mut s, inst, "junk", [200_000], 0) == .Ok(1)
+    assert ask(mut s, inst, "read", [r], 0) == .Ok(55)
+    s.let_go(r)
+    s.collect_objects()
+    assert s.heap.live == 0
+    // Numbers that aren't references.
+    s.keep_object(r)
+    assert s.object_at(r) is .None && s.object_at(std.u64.MAX) is .None && s.kept.len() == 0
+}
+test "wasm: types go with the modules that have them" {
+    let (s, inst) = objects()?
+    let had = s.kinds.len()
+    assert ask(mut s, inst, "call", [5], 0) == .Ok(5)
+    for _ in 0..5 {
+        let b: Vec<u8> = []
+        for part in OBJECTS { let _ = b.push_hex_decoded(part)? }
+        let m = s.add_module(compile(b, 1000)?)
+        assert s.kinds.len() == had
+        s.drop_module(m)
+    }
+    assert ask(mut s, inst, "table", [10, 10], 0) == .Ok(55)
+}
