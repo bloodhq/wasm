@@ -9,6 +9,7 @@ pub enum Item {
     Table(u32)
     Memory(u32)
     Global { place: u32, typ: u8, mutable: bool }
+    Tag(u64)
 }
 
 pub fn Store.exported(s: Store, inst: u32, name: str) -> Option<Item> {
@@ -19,6 +20,7 @@ pub fn Store.exported(s: Store, inst: u32, name: str) -> Option<Item> {
             FUNCTION => Item.Function(s.reference(inst, e.index))
             TABLE => Item.Table(s.instances[inst].tables[e.index])
             MEMORY => Item.Memory(s.instances[inst].memory)
+            TAG => Item.Tag(s.instances[inst].tags[e.index])
             _ => s.global_item(inst, e.index)
         })
     }
@@ -42,6 +44,7 @@ pub fn Store.give(s: Store, m: u32, i: u64, item: Item) -> Given fails { Bad } {
         .Function(f) => (FUNCTION, Given.Function(f))
         .Table(t) => (TABLE, Given.Table(t))
         .Memory(d) => (MEMORY, Given.Memory(d))
+        .Tag(t) => (TAG, Given.Tag(t))
         .Global { place, typ: t, mutable: x } => {
             typ = t
             mutable = x

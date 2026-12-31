@@ -93,6 +93,7 @@ fn Bench.call(mut x: Bench, name: str, args: [u64]) -> Result<u64, str> {
             }
             .Host { base, .. } => t.stack[base] += 100
             .Memory(_) => break .Err("memory")
+            .Thrown(_) => break .Err("exception")
             .Grow { memory, pages, to } => t.stack[to] = x.s.grow_memory(memory, pages) ?? 0xffff_ffff
         }
     }
@@ -307,6 +308,104 @@ test "wasm: closed instances and what they leave" {
     assert x.s.table_bytes == 0
     let again = x.s.global_alone(I64)
     assert again == x.inst && x.s.resolve(r) is .None
+}
+
+/// (module
+///   (import "" "e" (tag $e (param i32)))
+///   (import "" "h" (func $h (param i32)))
+///   (tag $own (param exnref))
+///   (global $kept (mut exnref) (ref.null exn))
+///   (func (export "throw") (param i32) (throw $e (local.get 0)))
+///   ;; What `h` throws with $e, or -1.
+///   (func (export "catch") (param i32) (result i32)
+///     (block $l (result i32) (try_table (catch $e $l) (call $h (local.get 0))) (i32.const -1)))
+///   ;; Keeps what `h` throws.
+///   (func (export "keep") (param i32)
+///     (block $l (result exnref) (try_table (catch_all_ref $l) (call $h (local.get 0))) (return)) (global.set $kept))
+///   (func (export "again") (param i32) (throw_ref (global.get $kept)))
+///   ;; Throws and catches n times. The sum of what it catches.
+///   (func (export "many") (param i32) (result i32) (local i32)
+///     (loop $n
+///       (block $l (result i32) (try_table (catch $e $l) (throw $e (local.get 0))) (unreachable))
+///       (local.set 1 (i32.add (local.get 1)))
+///       (br_if $n (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+///     (local.get 1))
+///   ;; Each exception carries the one before it.
+///   (func (export "chain") (param i32) (local exnref)
+///     (loop $n
+///       (block $l (result exnref exnref) (try_table (catch_ref $own $l) (throw $own (local.get 1))) (unreachable))
+///       (local.set 1) (drop)
+///       (br_if $n (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))))
+const THROWS: str = "0061736d0100000001130460017f006001690060017f017f6000026969020c0200016504000000016800000307060002000002000d030100010606016901d0690b072f06057468726f7700010563617463680002046b656570000305616761696e0004046d616e79000505636861696e00060a7e060600200008000b1200027f1f4001000000200010000b417f0b0b120002691f40010300200010000b0f0b24000b050023000a0b2601017f0340027f1f4001000000200008000b000b20016a2101200041016b22000d000b20010b22010169034002031f4001010100200108010b000b21011a200041016b22000d000b0b"
+
+/// Calls an exported function. `h` throws x with the tag as the host's function, or returns if it is 0.
+fn throwing(mut s: Store, inst: u32, name: str, arg: u64, x: u64) -> Result<u64, str> {
+    let .Some(.Function(f)) = s.exported(inst, name) else { return .Err("not there") }
+    let .Some(t) = s.begin(f) else { return .Err("closed") }
+    t.stack[0] = arg
+    let r: Result<u64, str> = loop {
+        match s.run(mut t) {
+            .Done => break .Ok(t.stack[0])
+            .Trap(why) => break .Err(trap_text(why))
+            .Tick => {}
+            .Host { .. } => if x != 0 && !s.throw(mut t, x) { break .Err("not caught") }
+            .Thrown(e) => break .Err("thrown ${s.exceptions[s.exception(e) ?? 0].values[0]}")
+            _ => break .Err("other")
+        }
+    }
+    s.finish(mut t)
+    r
+}
+test "wasm: exceptions of the host, of another instance and of other calls" {
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(THROWS)?
+    let s = Store {}
+    let k = s.add_module(compile(b, 0)?)
+    let alone = s.tag_alone([I32])
+    let tag = s.instances[alone].tags[0]
+    assert (s.tag_params(tag) ?? []) == [I32]
+    let (first, _) = s.instantiate(k, [.Tag(tag), .Host])
+    let .Some(.Function(throws)) = s.exported(first, "throw") else { assert false }
+    let (second, _) = s.instantiate(k, [.Tag(tag), .Function(throws)])
+
+    // Nothing catches it, and then nothing keeps it.
+    assert throwing(mut s, first, "throw", 5, 0) == .Err("thrown 5")
+    assert s.thrown() == 0
+    // The other instance's function throws.
+    assert throwing(mut s, second, "catch", 6, 0) == .Ok(6)
+    // The host's function returns, or throws with this tag or another.
+    assert throwing(mut s, first, "catch", 7, 0) == .Ok(0xffff_ffff)
+    let x = s.new_exception(tag, [8])
+    assert throwing(mut s, first, "catch", 7, x) == .Ok(8)
+    let other = s.tag_alone([I32])
+    let y = s.new_exception(s.instances[other].tags[0], [9])
+    assert throwing(mut s, first, "catch", 7, y) == .Err("not caught")
+    s.release(y)
+    assert s.exception(y) is .None && s.exception(x) is .Some(_)
+    s.release(x)
+    assert s.thrown() == 0
+
+    // A global keeps one after the call, and after the holder has released it.
+    let z = s.new_exception(tag, [10])
+    assert throwing(mut s, first, "keep", 0, z) is .Ok(_)
+    s.release(z)
+    s.sweep_exceptions()
+    assert s.thrown() == 1
+    assert throwing(mut s, first, "again", 0, 0) == .Err("thrown 10")
+    assert throwing(mut s, second, "again", 0, 0) == .Err("null exception reference")
+    assert throwing(mut s, second, "keep", 11, 0) is .Ok(_)
+    assert throwing(mut s, second, "again", 0, 0) == .Err("thrown 11")
+    assert s.thrown() == 2
+
+    // Many that nothing needs, and more than there may be.
+    assert throwing(mut s, first, "many", 100_000, 0) == .Ok(5_000_050_000 & 0xffff_ffff)
+    assert s.exceptions.len() < 5000
+    assert throwing(mut s, first, "chain", 50_000, 0) is .Ok(_)
+    assert throwing(mut s, first, "chain", 1_000_000, 0) == .Err("too many exceptions")
+    assert s.thrown() == 2
+    // An exception keeps its tag, and an instance its exceptions no longer.
+    s.close(alone)
+    assert s.tag_params(tag) is .Some(_)
 }
 
 test "arm64: numbers for and, or and xor" {

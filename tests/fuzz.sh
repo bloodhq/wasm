@@ -8,7 +8,7 @@ seed=${1:-0} out=build/fuzz.d spec=${BLOOD_WASM_SPEC:-build/spec} failed=0
 [ -d "$spec/v2" ] || { echo "run tests/spec.sh first"; exit 2; }
 rm -rf "$out"; mkdir -p "$out"/{made,bent}
 "$blood" build fuzz.main -o build/fuzz
-find "$spec"/{v2,tail-call,extended-const,page-sizes} -name '*.wasm' | sort >"$out/seeds"
+find "$spec"/{v2,tail-call,extended-const,page-sizes,exceptions} -name '*.wasm' | sort >"$out/seeds"
 
 # macOS's seq writes 1e+06 for a million without -f.
 echo "1,500 generated modules, here and in V8"
@@ -67,6 +67,17 @@ node tests/fuzz/run.mjs "$out/numbers.list" >"$out/numbers.v8"
 wait $ours; wait $compiled; wait $unchecked
 if cmp "$out/numbers.ours" "$out/numbers.compiled" && cmp "$out/numbers.ours" "$out/numbers.unchecked" && cmp "$out/numbers.ours" "$out/numbers.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/numbers.ours") calls do the same"; else echo "FAILED: see $out/numbers.*"; failed=1; fi
 
+echo "3,000 modules that throw and catch, half of them with the older instructions, here and in V8"
+mkdir -p "$out/throws"/{old,new}
+seq -f %.0f $((seed * 1500 + 1)) $((seed * 1500 + 1500)) | xargs -P 4 -n 50 sh -c 'for i; do for f in old new; do python3 tests/fuzz/throws.py "$i" "$f" | wasm-tools parse - -o "$0/$f/$i.wasm"; done; done' "$out/throws"
+find "$out/throws" -name '*.wasm' | sort >"$out/throws.list"
+build/fuzz run "$out/throws.list" >"$out/throws.ours" & ours=$!
+build/fuzz --compile run "$out/throws.list" >"$out/throws.compiled" & compiled=$!
+build/fuzz --unchecked run "$out/throws.list" >"$out/throws.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/throws.list" >"$out/throws.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/throws.ours" "$out/throws.compiled" && cmp "$out/throws.ours" "$out/throws.unchecked" && cmp "$out/throws.ours" "$out/throws.v8"; then echo "ok: $(grep -c '^  [0-9]' "$out/throws.ours") calls do the same"; else echo "FAILED: see $out/throws.*"; failed=1; fi
+
 echo "300,000 damaged modules, in both modes"
 jobs=()
 for mode in "" --compile; do for k in 0 1 2; do
@@ -79,6 +90,6 @@ echo "2,000 damaged modules, here and in wasm-tools"
 build/fuzz damage "$out/seeds" $((seed * 300000)) $((seed * 300000 + 2000)) "$out/bent" >"$out/log"
 find "$out/bent" -name '*.wasm' | sort >"$out/bent.list"
 build/fuzz check "$out/bent.list" | cut -d' ' -f1,2 >"$out/bent.ours"
-xargs -P 4 -n 1 sh -c 'if wasm-tools validate -f wasm2,tail-call,extended-const,custom-page-sizes "$0" 2>/dev/null; then echo "$0 ok"; else echo "$0 bad"; fi' <"$out/bent.list" | sort >"$out/bent.tools"
+xargs -P 4 -n 1 sh -c 'if wasm-tools validate -f wasm2,tail-call,extended-const,custom-page-sizes,exceptions,legacy-exceptions "$0" 2>/dev/null; then echo "$0 ok"; else echo "$0 bad"; fi' <"$out/bent.list" | sort >"$out/bent.tools"
 if diff "$out/bent.ours" "$out/bent.tools" >"$out/bent.diff"; then echo "ok: both accept the same $(grep -c ' ok$' "$out/bent.ours")"; else echo "FAILED: see $out/bent.diff"; failed=1; fi
 exit $failed

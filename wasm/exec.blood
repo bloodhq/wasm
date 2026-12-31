@@ -20,6 +20,10 @@ const WHY_SLOW: u8 = 6
 pub const WHY_STEP: u8 = 7
 /// Only of machine code: it has to be entered at the pc.
 pub const WHY_AGAIN: u8 = 8
+/// Throws a new exception with tag b and the values from a on.
+const WHY_THROW: u8 = 9
+/// Throws the exception that reference b is to.
+const WHY_THROW_REF: u8 = 10
 /// Traps: what the message is, see `trap_text`.
 pub const TRAP_UNREACHABLE: u8 = 20
 pub const TRAP_MEMORY: u8 = 21
@@ -31,6 +35,8 @@ pub const TRAP_ELEMENT: u8 = 25
 pub const TRAP_SIGNATURE: u8 = 26
 pub const TRAP_TABLE: u8 = 27
 pub const TRAP_STACK: u8 = 28
+pub const TRAP_NULL: u8 = 29
+pub const TRAP_EXCEPTIONS: u8 = 30
 
 pub fn trap_text(why: u8) -> str {
     match why {
@@ -41,6 +47,8 @@ pub fn trap_text(why: u8) -> str {
         24 => "float unrepresentable in integer range"
         25 | 27 => "null function or table index is out of bounds"
         26 => "null function or function signature mismatch"
+        29 => "null exception reference"
+        30 => "too many exceptions"
         _ => "Maximum call stack size exceeded"
     }
 }
@@ -1293,6 +1301,17 @@ fn exec(single: bool, m: Module, inst: Instance, mut tables: [TableData], mut re
                     }
                     fuel -= 1
                 }
+            }
+            197 => {
+                p.a = a
+                p.b = w >> 32
+                why = WHY_THROW
+                break
+            }
+            198 => {
+                p.b = regs[a]
+                why = WHY_THROW_REF
+                break
             }
             _ => {
                 why = TRAP_UNREACHABLE

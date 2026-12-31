@@ -392,3 +392,40 @@ priv fn a_memory_with_pages_of_1_byte(compile: bool, reserve: bool) needs { Mach
 test "native: a memory with pages of 1 byte" {
     provide { Machine } { for reserve in [false, true] { for compile in [false, true] { a_memory_with_pages_of_1_byte(compile, reserve)? } } }
 }
+
+/// `THROWS` of the package wasm's tests: "catch" and "again" call an imported function that throws, and "many" throws and
+/// catches as often as its argument says.
+const THROWS: str = "0061736d0100000001130460017f006001690060017f017f6000026969020c0200016504000000016800000307060002000002000d030100010606016901d0690b072f06057468726f7700010563617463680002046b656570000305616761696e0004046d616e79000505636861696e00060a7e060600200008000b1200027f1f4001000000200010000b417f0b0b120002691f40010300200010000b0f0b24000b050023000a0b2601017f0340027f1f4001000000200008000b000b20016a2101200041016b22000d000b20010b22010169034002031f4001010100200108010b000b21011a200041016b22000d000b0b"
+
+priv fn exceptions(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(THROWS)?
+    let m = wasm.compile(b, 0)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    let alone = s.tag_alone([wasm.I32])
+    let tag = s.instances[alone].tags[0]
+    let (first, _) = s.instantiate(k, [.Tag(tag), .Host])
+    let .Some(.Function(throws)) = s.exported(first, "throw") else { assert false }
+    let (second, _) = s.instantiate(k, [.Tag(tag), .Function(throws)])
+    let .Some(.Function(catches)) = s.exported(second, "catch") else { assert false }
+    let .Some(.Function(many)) = s.exported(second, "many") else { assert false }
+    for between in 1..40 {
+        s.between = between
+        for (f, x, want) in [(catches, 6u64, 6u64), (many, 100, 5050)] {
+            let .Some(t) = s.begin(f) else { assert false }
+            t.stack[0] = x
+            assert go_on(mut s, codes, mut t) is .Ok(y) && y == want
+            s.finish(mut t)
+        }
+    }
+    assert s.thrown() == 0
+}
+test "native: exceptions" {
+    provide { Machine } { for unchecked in [false, true] { exceptions(unchecked)? } }
+}

@@ -24,6 +24,10 @@ const LOOP: u8 = 1
 const IF: u8 = 2
 const ELSE: u8 = 3
 const BODY: u8 = 4
+const TRY_TABLE: u8 = 5
+/// The older `try`, and its parts after a catch.
+const TRY: u8 = 6
+const CATCH: u8 = 7
 const NO_TYPE: u32 = 0xffff_ffff
 const NO_PATCH: u64 = std.u64.MAX
 
@@ -49,6 +53,27 @@ struct Block {
     reached: bool = false
 }
 
+/// A block that catches exceptions and is open. Its body's code is from `from` to `to`, which is known when `body` is false.
+struct Try {
+    block: u32
+    from: u32
+    to: u32 = 0
+    body: bool = true
+    clauses: Vec<Clause> = []
+}
+@derive(Copy)
+struct Clause {
+    /// The tag's index or `ANY_TAG`.
+    tag: u32
+    /// The code after it needs a reference to the exception.
+    keeps: bool = false
+    /// Of a try_table: the block it goes to.
+    block: u32 = 0
+    /// Of the older form: where its code is, or NO_TARGET if it never runs.
+    target: u32 = NO_TARGET
+}
+const NO_TARGET: u32 = 0xffff_ffff
+
 /// What a conditional branch tests.
 @derive(Copy)
 struct Test {
@@ -64,6 +89,7 @@ struct Test {
 struct Translator {
     code: Vec<u64> = []
     entries: Vec<u32> = []
+    handlers: Vec<Handler> = []
     /// Where the code has a function's index instead of its start.
     calls: Vec<u64> = []
 
@@ -71,6 +97,7 @@ struct Translator {
     typ: u32 = 0
     stack: Vec<Entry> = []
     blocks: Vec<Block> = []
+    tries: Vec<Try> = []
     local_types: Vec<u8> = []
     local_slots: Vec<u32> = []
     /// Entries that are still locals.
@@ -134,6 +161,7 @@ fn Module.read_code(mut m: Module, mut r: Reader, b: [u8], go_on: () -> bool fro
     }
     m.code = std.mem.take(mut t.code)
     m.entries = std.mem.take(mut t.entries)
+    m.handlers = std.mem.take(mut t.handlers)
     n
 }
 
@@ -148,6 +176,7 @@ priv fn Translator.function(mut t: Translator, m: Module, f: u32, mut r: Reader,
     t.stack.clear()
     t.settled = 0
     t.blocks.clear()
+    t.tries.clear()
     t.lazy.clear()
     t.local_types.clear()
     t.local_slots.clear()
@@ -483,14 +512,18 @@ fn Translator.moves(t: Translator, block: u64, n: u64) -> bool {
 fn Translator.go(mut t: Translator, block: u64, n: u64) {
     if t.dead { return }
     if t.blocks[block].kind == BODY { return t.give_back(n) }
+    t.bring(block, n)
+    let p = t.jump()
+    t.aim(p, block)
+}
+/// Puts the values of the last `n` entries where the block wants them.
+priv fn Translator.bring(mut t: Translator, block: u64, n: u64) {
     let to = t.blocks[block].slot
     for i in t.stack.len() - n..t.stack.len() {
         let e = t.stack[i]
         t.move_to(e, to)
         to += width(e.typ)
     }
-    let p = t.jump()
-    t.aim(p, block)
 }
 /// Returns the values of the last `n` entries.
 priv fn Translator.give_back(mut t: Translator, n: u64) {
@@ -585,16 +618,146 @@ priv fn Translator.end(mut t: Translator, m: Module) fails { Bad } {
         return
     }
     if t.blocks[last].kind == IF && !same_bytes(t.start_types(m, last), types) { fail bad("type error in fallthru: an if without else must give what it takes") }
-    t.settle(t.blocks[last].height.to_u64())
+    // After an older catch the values are a slot higher.
+    if t.blocks[last].kind == CATCH { if !t.dead { t.bring(last, types.len()) } } else { t.settle(t.blocks[last].height.to_u64()) }
     let .Some(block) = t.blocks.try_pop() else { return }
+    let over = if block.kind >= TRY_TABLE { t.end_try(m, block)? } else { NO_PATCH }
     if block.kind == IF { t.dead = block.dead }
     if block.reached { t.dead = false }
     if !t.dead {
+        if over != NO_PATCH { t.land(over) }
         if block.otherwise != NO_PATCH { t.land(block.otherwise) }
         for p in block.patches { t.land(p) }
     }
     t.cut(block.height, block.slot)
     t.push_all(types)?
+}
+
+// ---- exceptions ----
+
+/// Begins the body of the block that was just opened.
+priv fn Translator.begin_try(mut t: Translator, clauses: Vec<Clause>) {
+    t.label = t.code.len()
+    t.tries.push(Try { block: (t.blocks.len() - 1).to_u32(), from: t.code.len().to_u32(), clauses: clauses.clone() })
+}
+priv fn Translator.end_body(mut t: Translator) {
+    let last = t.tries.len() - 1
+    if !t.tries[last].body { return }
+    t.tries[last].body = false
+    t.tries[last].to = t.code.len().to_u32()
+    t.label = t.code.len()
+}
+priv fn Translator.tag_types(t: Translator, m: Module, tag: u32) -> Vec<u8> fails { Bad } {
+    let _ = t.typ
+    if tag == ANY_TAG { return [] }
+    if tag.to_u64() >= m.tags.len() { fail Bad { msg: "unknown tag $tag" } }
+    m.types[m.tags[tag]].params.clone()
+}
+/// Where a handler's code starts. Until then nothing runs. The exception's values are in the slots from t.top on.
+priv fn Translator.caught(mut t: Translator, words: u32) -> u32 {
+    t.most = std.num.max(t.most, t.top + words)
+    t.code.push(word(OP_CATCH, t.top, words, 0))
+    t.label = t.code.len()
+    t.code.len().to_u32()
+}
+
+priv fn Translator.try_table(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails { Bad } {
+    let typ = t.block_type(m, mut r, b)?
+    let n = r.count(b)?
+    let clauses: Vec<Clause> = []
+    for _ in 0..n {
+        let kind = r.byte(b)?
+        if kind > 3 { fail bad("invalid catch clause") }
+        let tag = if kind < 2 { r.u32(b)? } else { ANY_TAG }
+        let block = t.depth(r.u32(b)?)?
+        let types = t.tag_types(m, tag)?
+        if kind & 1 != 0 { types.push(EXNREF) }
+        if !same_bytes(types, t.label_types(m, block)) { fail bad("catch: type mismatch between the exception and the label") }
+        clauses.push(Clause { tag, keeps: kind & 1 != 0, block: block.to_u32() })
+    }
+    t.open_block(m, TRY_TABLE, typ, .None)?
+    t.begin_try(clauses)
+}
+/// A catch or catch_all of the older form.
+priv fn Translator.catch_part(mut t: Translator, m: Module, tag: u32) fails { Bad } {
+    let last = t.blocks.len() - 1
+    let kind = t.blocks[last].kind
+    if kind != TRY && kind != CATCH { fail bad("catch does not match a try") }
+    let k = t.tries.len() - 1
+    let n = t.tries[k].clauses.len()
+    if n > 0 && t.tries[k].clauses[n - 1].tag == ANY_TAG { fail bad("catch after catch_all") }
+    let types = t.tag_types(m, tag)?
+    let results = t.end_types(m, last)
+    t.close(results)?
+    t.go(last, results.len())
+    t.end_body()
+    t.cut(t.blocks[last].height, t.blocks[last].slot)
+    t.dead = t.blocks[last].dead
+    t.blocks[last].kind = CATCH
+    t.blocks[last].open = false
+    // The first slot is for the reference that a rethrow needs.
+    let c = Clause { tag }
+    if !t.dead { c.target = t.caught(widths(types) + 1) }
+    t.top += 1
+    t.tries[k].clauses.push(c)
+    t.push_all(types)?
+}
+/// The end of a try: its handlers. Returns the jump over their code, if there is any.
+priv fn Translator.end_try(mut t: Translator, m: Module, block: Block) -> u64 fails { Bad } {
+    t.end_body()
+    let .Some(x) = t.tries.try_pop() else { return NO_PATCH }
+    // What comes next isn't in the body: no instruction of that may change.
+    t.label = t.code.len()
+    if block.dead || x.clauses.is_empty() { return NO_PATCH }
+    let h = Handler { from: x.from, to: x.to, tag: 0, slot: block.slot, level: x.block }
+    if block.kind != TRY_TABLE {
+        for c in x.clauses { t.handlers.push(Handler { tag: c.tag, target: c.target, slot: h.slot + 1, keep: if c.keeps { h.slot } else { NO_SLOT }, ..h }) }
+        return NO_PATCH
+    }
+    let dead = t.dead
+    let over = t.jump()
+    for c in x.clauses {
+        t.dead = false
+        t.cut(block.height, block.slot)
+        let types = t.tag_types(m, c.tag)?
+        let words = widths(types)
+        if c.keeps { types.push(EXNREF) }
+        t.handlers.push(Handler { tag: c.tag, target: t.caught(widths(types)), keep: if c.keeps { h.slot + words } else { NO_SLOT }, ..h })
+        t.push_all(types)?
+        t.go(c.block.to_u64(), types.len())
+    }
+    t.dead = dead
+    over
+}
+/// The body's exceptions are for the blocks from another one on.
+priv fn Translator.delegate(mut t: Translator, m: Module, d: u32) fails { Bad } {
+    let last = t.blocks.len() - 1
+    if t.blocks[last].kind != TRY { fail bad("delegate does not match a try") }
+    if d.to_u64() >= last { fail Bad { msg: "invalid branch depth: $d" } }
+    t.tries[t.tries.len() - 1].clauses.push(Clause { tag: DELEGATED, target: (last - 1 - d.to_u64()).to_u32() })
+    t.end(m)?
+}
+priv fn Translator.throw(mut t: Translator, m: Module, tag: u32) fails { Bad } {
+    let types = t.tag_types(m, tag)?
+    let base = t.pop_args(types)?
+    t.emit(word_n(OP_THROW, base, tag))
+    t.stop()
+}
+priv fn Translator.rethrow(mut t: Translator, d: u32) fails { Bad } {
+    let block = t.depth(d)?
+    if t.blocks[block].kind != CATCH { fail bad("rethrow outside of a catch") }
+    let k = t.tries.len() - 1
+    while t.tries[k].block.to_u64() != block { k -= 1 }
+    let n = t.tries[k].clauses.len() - 1
+    if !t.dead { t.tries[k].clauses[n].keeps = true }
+    t.emit(word(OP_THROW_REF, t.blocks[block].slot, 0, 0))
+    t.stop()
+}
+/// The call that comes next is the last thing the function does: no block of its catches what that throws.
+priv fn Translator.not_caught(mut t: Translator, words: u32) {
+    if t.dead || t.tries.is_empty() { return }
+    let from = t.code.len().to_u32()
+    t.handlers.push(Handler { from, to: from + words, tag: DELEGATED })
 }
 
 priv fn Translator.br_table(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails { Bad } {
@@ -688,6 +851,7 @@ priv fn Translator.call_indirect(mut t: Translator, m: Module, mut r: Reader, b:
     let same = m.same[typ].to_u64()
     if tail {
         t.same_results(m, typ)?
+        t.not_caught(2)
         t.emit(word(OP_TAIL_INDIRECT, base, at, table))
         t.emit(same | widths(m.types[typ].params).to_u64() << 32 | t.saved.to_u64() << 48)
         return t.after_tail(m, typ)?
@@ -701,6 +865,9 @@ priv fn Translator.tail_call(mut t: Translator, m: Module, f: u32) fails { Bad }
     let typ = m.funcs[f]
     t.same_results(m, typ)?
     if f < m.imported_funcs {
+        let _ = t.pop_args(m.types[typ].params)?
+        t.push_all(m.types[typ].params)?
+        t.not_caught(1)
         t.call(m, f)?
         if !t.dead { t.give_back(m.types[typ].results.len()) }
         return t.stop()
@@ -1149,7 +1316,7 @@ priv fn Translator.select(mut t: Translator, typ: u8) fails { Bad } {
     t.define(word(if out == V128 { OP_SELECT2 } else { OP_SELECT }, slot, cond, a))
     t.more(other.to_u64())
 }
-priv fn is_ref(t: u8) -> bool { t == FUNCREF || t == EXTERNREF }
+fn is_ref(t: u8) -> bool { t == FUNCREF || t == EXTERNREF || t == EXNREF }
 
 // ---- one instruction ----
 
@@ -1174,6 +1341,24 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
             t.open_block(m, IF, typ, .Some(x))?
         }
         0x05 => t.otherwise(m)?
+        0x06 => {
+            let typ = t.block_type(m, mut r, b)?
+            t.open_block(m, TRY, typ, .None)?
+            t.begin_try([])
+        }
+        0x07 => {
+            let tag = r.u32(b)?
+            if tag.to_u64() >= m.tags.len() { fail Bad { msg: "unknown tag $tag" } }
+            t.catch_part(m, tag)?
+        }
+        0x08 => t.throw(m, r.u32(b)?)?
+        0x09 => t.rethrow(r.u32(b)?)?
+        0x0a => {
+            let e = t.pop(EXNREF)?
+            let from = t.use_of(e)
+            t.emit(word(OP_THROW_REF, from, 0, 0))
+            t.stop()
+        }
         0x0b => t.end(m)?
         0x0c => {
             let block = t.depth(r.u32(b)?)?
@@ -1200,7 +1385,10 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
         0x11 => t.call_indirect(m, mut r, b, false)?
         0x12 => t.tail_call(m, r.u32(b)?)?
         0x13 => t.call_indirect(m, mut r, b, true)?
+        0x18 => t.delegate(m, r.u32(b)?)?
+        0x19 => t.catch_part(m, ANY_TAG)?
         0x1a => { let _ = t.pop_any()? }
+        0x1f => t.try_table(m, mut r, b)?
         0x1b => t.select(ANY)?
         0x1c => {
             if r.u32(b)? != 1 { fail bad("invalid number of types: select accepts exactly one type") }

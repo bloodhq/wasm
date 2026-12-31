@@ -46,6 +46,7 @@ fn letter(why: u8) -> str {
         23 => "overflow"
         24 => "conversion"
         28 => "stack"
+        29 => "null"
         _ => "table"
     }
 }
@@ -66,6 +67,7 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<R
                 if ticks * s.between >= LONG { break .None }
             }
             .Memory(_) => break .Some(.Err("away"))
+            .Thrown(_) => break .Some(.Err("exception"))
             .Host { base, .. } => t.stack[base] = 0
             .Grow { memory, pages, to } => {
                 t.stack[to] = if s.memories[memory].data.len() + pages * s.memories[memory].limits.page > MOST { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }

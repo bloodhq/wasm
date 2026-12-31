@@ -19,6 +19,10 @@ struct Live {
     /// Where the instructions start, and the state in progress.
     pcs: Vec<u32> = []
     now: Vec<u64> = []
+    /// What the function's handlers of exceptions need, all together. Every call may go on in one. `more`: there is more
+    /// since the instructions behind them were looked at.
+    caught: Vec<u64> = []
+    more: bool = false
     /// Only the instructions themselves count, and not where they may go: for `look`.
     alone: bool = false
 }
@@ -54,6 +58,8 @@ fn Live.find(mut l: Live, m: Module, start: u64, end: u64) {
     for _ in 0..(end - start) * l.width { l.bits.push(0) }
     l.now.clear()
     for _ in 0..l.width { l.now.push(0) }
+    l.caught.clear()
+    for _ in 0..l.width { l.caught.push(0) }
     l.pcs.clear()
     let pc = start
     while pc < end {
@@ -63,6 +69,7 @@ fn Live.find(mut l: Live, m: Module, start: u64, end: u64) {
     for _ in 0..ROUNDS {
         let again = false
         let back = false
+        l.more = false
         l.nothing()
         let k = l.pcs.len()
         while k > 0 {
@@ -78,7 +85,7 @@ fn Live.find(mut l: Live, m: Module, start: u64, end: u64) {
             }
         }
         // Only a jump back has used what was found later.
-        if !again || !back { return }
+        if !l.more && (!again || !back) { return }
     }
     l.width = 0
 }
@@ -164,6 +171,26 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             for i in 0..c { l.reads(a + i) }
         }
         OP_UNREACHABLE => l.nothing()
+        OP_THROW => {
+            l.nothing()
+            for i in 0..widths(m.types[m.tags[w >> 32]].params) { l.reads(a + i) }
+            l.may_throw()
+        }
+        OP_THROW_REF => {
+            l.nothing()
+            l.reads(a)
+            l.may_throw()
+        }
+        OP_CATCH => {
+            for i in 0..b { l.writes(a + i) }
+            if !l.alone {
+                for i in 0..l.width {
+                    if l.now[i] & ~l.caught[i] != 0 { l.more = true }
+                    l.caught[i] |= l.now[i]
+                }
+            }
+            l.nothing()
+        }
         OP_SELECT => {
             l.writes(a)
             l.reads(b)
@@ -216,5 +243,7 @@ priv fn Live.calls(mut l: Live, t: Sig, a: u32) {
     for i in 0..l.width {
         if first <= i * 64 { l.now[i] = 0 } else if first < i * 64 + 64 { l.now[i] &= (1u64 << (first & 63)) - 1 }
     }
+    l.may_throw()
     for i in 0..widths(t.params) { l.reads(a + i) }
 }
+priv fn Live.may_throw(mut l: Live) { if !l.alone { for i in 0..l.width { l.now[i] |= l.caught[i] } } }

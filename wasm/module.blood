@@ -11,6 +11,8 @@ pub const F64: u8 = 0x7c
 pub const V128: u8 = 0x7b
 pub const FUNCREF: u8 = 0x70
 pub const EXTERNREF: u8 = 0x6f
+/// A reference to an exception: see `Store.exception`.
+pub const EXNREF: u8 = 0x69
 /// A value of code that never runs: it passes for any type.
 const ANY: u8 = 0
 
@@ -47,7 +49,7 @@ pub fn Limits.most(l: Limits) -> u64 { if l.page == PAGE { MAX_PAGES } else { st
 @derive(Copy)
 pub struct Extern {
     pub kind: u8
-    /// A function's type.
+    /// A function's or a tag's type.
     pub sig: u32 = 0
     pub limits: Limits = Limits {}
     /// A table's elements, or a global's value.
@@ -112,6 +114,8 @@ pub struct Module {
     pub tables: Vec<Extern> = []
     pub memories: Vec<Extern> = []
     pub globals: Vec<Extern> = []
+    /// The exception tags' types: their parameters are what an exception carries.
+    pub tags: Vec<u32> = []
     pub custom: Vec<Custom> = []
     pub start: Option<u32> = .None
 
@@ -120,6 +124,7 @@ pub struct Module {
     pub imported_tables: u32 = 0
     pub imported_memories: u32 = 0
     pub imported_globals: u32 = 0
+    pub imported_tags: u32 = 0
 
     inits: Vec<Vec<ConstOp>> = []
     elements: Vec<Elements> = []
@@ -134,13 +139,33 @@ pub struct Module {
     /// The translated code of all functions, and where each starts. See compile.blood.
     code: Vec<u64> = []
     entries: Vec<u32> = []
+    /// What catches exceptions, by function, and in each those of an inner block before those of the blocks around it.
+    handlers: Vec<Handler> = []
 }
+
+/// Something that catches the exceptions of a stretch of the translated code: a clause of a block.
+@derive(Copy)
+struct Handler {
+    from: u32
+    to: u32
+    /// The tag's index, or one of the two below.
+    tag: u32
+    /// Where the code goes on. For `DELEGATED`: only handlers of at most this level come next.
+    target: u32 = 0
+    /// Where the exception's values go, and the reference to it unless that is NO_SLOT.
+    slot: u32 = 0
+    keep: u32 = NO_SLOT
+    /// How many blocks its block is in.
+    level: u32 = 0
+}
+const ANY_TAG: u32 = 0xffff_ffff
+const DELEGATED: u32 = 0xffff_fffe
 
 pub fn Module.sig(m: Module, f: u32) -> Sig { Sig { params: m.types[m.funcs[f]].params.clone(), results: m.types[m.funcs[f]].results.clone() } }
 
 /// About how many bytes it takes.
 pub fn Module.size(m: Module) -> u64 {
-    let n = 4096 + m.source.len() + m.code.len() * 8 + m.funcs.len() * 8 + m.imports.len() * 80 + m.exports.len() * 48
+    let n = 4096 + m.source.len() + m.code.len() * 8 + m.funcs.len() * 8 + m.imports.len() * 80 + m.exports.len() * 48 + m.handlers.len() * 28
     for e in m.elements { n += 64 + e.items.len() * 8 }
     for d in m.data { n += 64 + d.bytes.len() }
     for c in m.custom { n += 64 + c.data.len() }
@@ -163,6 +188,7 @@ pub fn type_name(t: u8) -> str {
         0x7b => "v128"
         0x70 => "funcref"
         0x6f => "externref"
+        0x69 => "exnref"
         _ => "any"
     }
 }

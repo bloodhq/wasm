@@ -2,7 +2,7 @@
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls, extended constant
+The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls, exceptions, extended constant
 expressions and [custom page sizes](https://github.com/WebAssembly/custom-page-sizes). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
@@ -98,6 +98,7 @@ fn add(file: [u8], a: u32, b: u32) -> Result<u32, str> fails { wasm.Bad } {
             .Trap(why) => break .Err(wasm.trap_text(why))
             .Tick => {} // Look at the time here to stop a call that takes too long.
             .Memory(_) => break .Err("the memory is in use")
+            .Thrown(_) => break .Err("an exception that nothing caught")
             .Host { .. } | .Grow { .. } => break .Err("it has no imports and no memory")
         }
     }
@@ -112,6 +113,12 @@ function does, writes its result to the task's stack, and calls `run` again. [wa
 `s.take_memory(d)` gives the caller a memory's bytes without copying them, for example so that a script can use them as an
 `ArrayBuffer`. `s.put_memory(d, move bytes)` puts them back. Code that needs them in between stops with `Event.Memory`, and
 `grow_memory` refuses. [tests/other/main.blood](tests/other/main.blood) takes them whenever the module isn't running.
+
+The runtime has both forms of exceptions: `try_table` with `throw_ref`, and the older `try`, `catch`, `delegate` and `rethrow`.
+`Event.Thrown` has the number of an exception that nothing caught. `s.exception(x)` gives its place in `s.exceptions`, with its
+tag and its values, until `finish`. `s.hold(x)` keeps it longer, until `s.release(x)`. A host's function throws with
+`s.throw(mut t, x)` instead of writing a result, where `x` comes from `s.new_exception(tag, values)`. That returns false if
+nothing catches it. A tag for an import comes from an instance that exports it, or from `s.tag_alone(params)`.
 
 `wasm.compile_while` takes a function as its last argument and gives up when that returns false, for example when a time limit
 has passed. It is asked every few thousand instructions.
@@ -224,7 +231,7 @@ tests/wasi.sh
 ```
 
 `tests/spec.sh` fetches WebAssembly's own tests at fixed commits and runs them. It needs `wast2json` from wabt. Results on
-2026-12-28, and on 2026-12-29 for the last row:
+2026-12-28, on 2026-12-29 for custom page sizes and on 2026-12-30 for exceptions:
 
 | Tests | Files | Passed | Failed | Skipped |
 |---|---|---|---|---|
@@ -233,12 +240,13 @@ tests/wasi.sh
 | Tail calls | 2 | 108 | 0 | 11 |
 | Extended constant expressions | 3 | 287 | 0 | 3 |
 | Custom page sizes | 2 | 61 | 0 | 3 |
+| Exceptions | 4 | 90 | 0 | 2 |
 
 The skipped ones test the text format, which the runtime doesn't read, except for 12 of version 1 that version 2 changed;
 `CHANGED` in [spec/main.blood](spec/main.blood) lists those.
 
-The tests of custom page sizes are changed where a module has two memories, which the runtime doesn't support: `tests/spec.sh`
-says how.
+The tests of custom page sizes are changed where a module has two memories, and those of exceptions are cut where a module has
+recursive types or typed references. The runtime supports none of these. `tests/spec.sh` says how.
 
 `tests/wasi.sh` needs zig, Go, Rust with the target `wasm32-wasip1`, wat2wasm and wasmtime. It compares a C program, a Go program,
 a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out of the granted folders.
@@ -246,7 +254,7 @@ a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out o
 `tests/wasi-suite.sh` fetches the [WASI test suite](https://github.com/WebAssembly/wasi-testsuite) at a fixed commit and runs its
 72 programs for preview 1. All pass, as they do in wasmtime with the same script.
 
-`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 1,500 generated
+`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 13,500 generated
 modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
 modules are valid with `wasm-tools`.
 

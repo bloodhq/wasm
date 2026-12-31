@@ -44,6 +44,9 @@ pub struct Instance {
     global_words: u32 = 0
     own_memory: bool = false
     own_tables: Vec<u32> = []
+    /// See exceptions.blood.
+    pub tags: Vec<u64> = []
+    own_tags: Vec<u64> = []
     dropped_data: Vec<bool> = []
     dropped_elements: Vec<bool> = []
 }
@@ -64,12 +67,33 @@ pub struct Store {
     pub memories: Vec<MemoryData> = []
     pub tables: Vec<TableData> = []
     pub globals: Vec<u64> = []
+    pub tags: Vec<TagData> = []
+    pub exceptions: Vec<ExceptionData> = []
     /// Free places of the lists above; those of globals with their lengths.
     free_modules: Vec<u32> = []
     free_instances: Vec<u32> = []
     free_memories: Vec<u32> = []
     free_tables: Vec<u32> = []
     free_globals: Vec<(u32, u32)> = []
+    free_tags: Vec<u32> = []
+    free_exceptions: Vec<u32> = []
+    /// The number of the last tag or exception, and of the last call.
+    count: u32 = 0
+    calls: u64 = 0
+    /// Calls between `begin` and `finish`.
+    begun: u64 = 0
+    /// With this many exceptions, those that aren't needed are looked for.
+    sweep_at: u64 = FEW
+    /// What all exceptions take, in slots of 8 bytes.
+    pub exception_slots: u64 = 0
+    /// How many exceptions the caller holds.
+    held_exceptions: u64 = 0
+    /// The same when a call ends and there is no other.
+    sweep_end_at: u64 = FEW
+    /// Exceptions of calls in progress, the last one's at the end. Some may be gone.
+    fresh: Vec<u64> = []
+    /// There may be references to exceptions in tables, in globals and in other exceptions.
+    exceptions_stored: bool = false
     generation: u64 = 0
     /// How many elements all tables may grow by, and how many bytes they take.
     pub table_room: u64 = std.u64.MAX
@@ -92,6 +116,7 @@ pub enum Given {
     Global(u32)
     /// A global's value.
     Value(u64, u64)
+    Tag(u64)
 }
 
 priv const STACK_FIRST: u64 = 1024
@@ -122,7 +147,7 @@ pub fn Store.drop_module(mut s: Store, i: u32) {
     s.free_modules.push(i)
 }
 
-priv fn Store.new_instance(mut s: Store) -> u32 {
+fn Store.new_instance(mut s: Store) -> u32 {
     s.generation = if s.generation >= 0xffff { 1 } else { s.generation + 1 }
     let i = if s.free_instances.try_pop() is .Some(i) { i } else {
         s.instances.push(Instance {})
@@ -163,6 +188,7 @@ priv fn Store.free_global(mut s: Store, at: u32, words: u32) {
     s.free_globals.push((from, n))
 }
 priv fn Store.new_table(mut s: Store, typ: u8, limits: Limits) -> u32 {
+    if typ == EXNREF { s.exceptions_stored = true }
     let t = TableData { elems: Vec.filled<u64>(limits.min, 0), typ, limits }
     s.table_bytes += limits.min * 8
     if s.free_tables.try_pop() is .Some(i) {
@@ -206,6 +232,7 @@ pub fn Store.table_alone(mut s: Store, typ: u8, limits: Limits) -> u32 {
 }
 pub fn Store.global_alone(mut s: Store, typ: u8) -> u32 {
     let i = s.new_instance()
+    if typ == EXNREF { s.exceptions_stored = true }
     let words = width(typ)
     s.instances[i].globals = s.new_globals(words)
     s.instances[i].global_words = words
@@ -225,6 +252,7 @@ pub fn Store.close(mut s: Store, i: u32) {
         s.free_tables.push(t)
     }
     s.free_global(inst.globals, inst.global_words)
+    for t in inst.own_tags { s.drop_tag(t) }
     if inst.module != NONE { s.drop_module(inst.module) }
     s.free_instances.push(i)
 }
@@ -259,7 +287,15 @@ pub fn Store.instantiate(mut s: Store, module: u32, given: [Given]) -> (u32, u8)
                 if s.modules[module].m.globals[globals].typ == V128 { s.globals[at + 1] = hi }
                 globals += 1
             }
+            .Tag(t) => s.instances[i].tags.push(t)
         }
+    }
+    for g in s.modules[module].m.globals { if g.typ == EXNREF { s.exceptions_stored = true } }
+    for k in s.instances[i].tags.len()..s.modules[module].m.tags.len() {
+        let params = s.modules[module].m.types[s.modules[module].m.tags[k]].params.clone()
+        let t = s.new_tag(params)
+        s.instances[i].tags.push(t)
+        s.instances[i].own_tags.push(t)
     }
     for k in s.instances[i].tables.len()..s.modules[module].m.tables.len() {
         let e = s.modules[module].m.tables[k]
@@ -429,9 +465,11 @@ pub struct Task {
     waiting: Vec<Waiting> = []
     /// The function is the host's: it is to be called, or was.
     host: u8 = 0
+    /// Its number: exceptions have it.
+    id: u64 = 0
 }
 
-/// Why `run` returned. All but `Done` and `Trap` go on with the next `run`.
+/// Why `run` returned. All but `Done`, `Trap` and `Thrown` go on with the next `run`.
 @derive(Copy)
 pub enum Event {
     Done
@@ -445,6 +483,9 @@ pub enum Event {
     Memory(u32)
     /// `grow_memory` is asked for; slot `to` gets what it returns, or 0xffffffff.
     Grow { memory: u32, pages: u64, to: u64 }
+    /// The call is over: nothing caught this exception. It is in `exceptions` until `finish` or `restart`, and longer
+    /// with `hold`.
+    Thrown(u64)
 }
 
 /// Prepares a call of the function that a reference is to, or none if its instance is closed.
@@ -455,7 +496,9 @@ pub fn Store.begin(mut s: Store, r: u64) -> Option<Task> {
     let typ = m.funcs[f]
     let need = std.num.max(widths(m.types[typ].params), widths(m.types[typ].results)).to_u64() + 2
     for _ in stack.len()..need { stack.push(0) }
-    let t = Task { stack: move stack, inst }
+    s.calls += 1
+    s.begun += 1
+    let t = Task { stack: move stack, inst, id: s.calls }
     if f < m.imported_funcs {
         t.host = 1
         t.place.b = f.to_u64()
@@ -477,6 +520,9 @@ pub fn Store.restart(mut s: Store, mut t: Task, r: u64) -> bool {
         t.stack.push(0)
         s.stack_slots += 1
     }
+    s.sweep_task(t.id)
+    s.calls += 1
+    t.id = s.calls
     t.inst = inst
     t.waiting.clear()
     t.place = Place { fuel: s.between }
@@ -491,6 +537,8 @@ pub fn Store.restart(mut s: Store, mut t: Task, r: u64) -> bool {
 }
 /// The call is over, one way or another.
 pub fn Store.finish(mut s: Store, mut t: Task) {
+    s.sweep_task(t.id)
+    s.begun -= 1
     s.stack_slots -= t.stack.len()
     let stack = std.mem.take(mut t.stack)
     if stack.len() <= STACK_KEPT && s.spare.len() < 8 { s.spare.push(move stack) }
@@ -541,6 +589,11 @@ pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u
             6 => {
                 let trap = s.slow(mut t, i, d)
                 if trap != 0 { return .Trap(trap) }
+            }
+            9 | 10 => {
+                let x = if why == WHY_THROW { s.throw_new(t) } else { t.place.b }
+                if x == 0 { return .Trap(if why == WHY_THROW { TRAP_EXCEPTIONS } else { TRAP_NULL }) }
+                if !s.unwind(mut t, x) { return .Thrown(x) }
             }
             _ => return .Trap(why)
         }
@@ -785,6 +838,7 @@ pub fn Store.import_fault(s: Store, m: Module, im: Extern, g: Given, typ: u8, mu
         }
         .Global(_) => global_fault(im, typ, mutable)
         .Value(_, _) => global_fault(im, typ, mutable)
+        .Tag(t) => if same_bytes(s.tags[t & 0xffff_ffff].sig.params, m.types[im.sig].params) { "" } else { "imported tag does not match the expected type" }
         .Host => ""
     }
 }

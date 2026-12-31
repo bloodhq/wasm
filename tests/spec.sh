@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs WebAssembly's own tests. The first run fetches them (five commits, named below) and turns them into JSON and
+# Runs WebAssembly's own tests. The first run fetches them (the commits named below) and turns them into JSON and
 # .wasm files with wast2json, from the package wabt. They are kept in $BLOOD_WASM_SPEC, or build/spec.
 #
 #   tests/spec.sh             the counts for each set and file with a failure or skip
@@ -15,11 +15,17 @@ sets="v1 spec 977f97014c962f7bd1291fcc6d28b41a924882bf * --disable-bulk-memory -
 v2 spec fffc6e12fa454e475455a7b58d3b5dc343980c10 *
 tail-call tail-call a6003d06aefef41e20a3e36fe2e500062555c895 return_call* --enable-tail-call
 extended-const extended-const 8d4f6aa2b00a8e7c0174410028625c6a176db8a1 {global,data,elem} --enable-extended-const
-page-sizes custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b custom-page-sizes/custom-page-sizes* --enable-custom-page-sizes"
+page-sizes custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b custom-page-sizes/custom-page-sizes* --enable-custom-page-sizes
+exceptions custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b exceptions/* --enable-exceptions"
 
+known=$(wast2json --help)
 fetch() {
     set=$1 repo=$2 commit=$3 files=$4 options=$5
     echo "fetching $set: WebAssembly/$repo $commit"
+    # Newer versions of wabt have no option for what they always allow.
+    for o in $options; do
+        case $o in --enable-*) grep -q -- "$o" <<<"$known" || options=${options/$o/} ;; esac
+    done
     rm -rf "$dir/$set" "$dir/$set.src"
     git init -q "$dir/$set.src"
     git -C "$dir/$set.src" remote add origin "https://github.com/WebAssembly/$repo"
@@ -37,6 +43,10 @@ fetch() {
         if [ "$set" = page-sizes ]; then
             # Modules with two memories, which the runtime doesn't have: one is taken out, the other becomes two modules.
             perl -0pi -e 's/;; Can copy between.*?(?=;; Can link together)//s; s/^\(module \$m\n(.*?)\n(.*?)\n\)\n\(register "m" \$m\)/(module\n$1)\n(register "m")\n(module\n$2)\n(register "large")/msg; s/"m" "large-pages/"large" "large-pages/g' "$f"
+        fi
+        if [ "$set" = exceptions ]; then
+            # Modules with recursive types and with typed references, which the runtime doesn't have.
+            perl -0pi -e 's/;; Link-time typing.*//s; s/\(module\n  \(type \$t \(func\)\)\n  \(func \$dummy\).*?(?=;; try_table acts)//s' "$f"
         fi
         # shellcheck disable=SC2086
         if ! wast2json $options "$f" -o "$dir/$set/$name.json" >"$dir/$set/$name.log" 2>&1; then

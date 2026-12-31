@@ -79,12 +79,12 @@ fn Reader.name(mut r: Reader, b: [u8]) -> str fails { Bad } {
 }
 fn Reader.value_type(mut r: Reader, b: [u8]) -> u8 fails { Bad } {
     let t = r.byte(b)?
-    if (t < V128 || t > I32) && t != FUNCREF && t != EXTERNREF { fail Bad { msg: "invalid value type 0x${hex(t)}" } }
+    if (t < V128 || t > I32) && !is_ref(t) { fail Bad { msg: "invalid value type 0x${hex(t)}" } }
     t
 }
 fn Reader.ref_type(mut r: Reader, b: [u8]) -> u8 fails { Bad } {
     let t = r.value_type(b)?
-    if t != FUNCREF && t != EXTERNREF { fail bad("invalid reference type") }
+    if !is_ref(t) { fail bad("invalid reference type") }
     t
 }
 priv fn Reader.value_types(mut r: Reader, b: [u8]) -> Vec<u8> fails { Bad } {
@@ -250,6 +250,7 @@ pub fn compile_while(b: [u8], max_table: u64, go_on: () -> bool from { go_on }) 
 priv fn section_place(id: u8) -> u32 {
     match id {
         1 | 2 | 3 | 4 | 5 => id.to_u32()
+        13 => 6
         6 | 7 | 8 | 9 => id.to_u32() + 1
         12 => 11
         10 => 12
@@ -295,6 +296,7 @@ priv fn Module.section(mut m: Module, id: u8, mut r: Reader, b: [u8], max_table:
             }
             7 => m.read_export(mut r, b)?
             9 => m.read_elements(mut r, b)?
+            13 => { let _ = m.read_tag(mut r, b)? }
             _ => m.read_data(mut r, b)?
         }
         let _ = i
@@ -334,6 +336,14 @@ priv fn Module.add_func(mut m: Module, t: u32) fails { Bad } {
     m.funcs.push(t)
     m.declared.push(false)
 }
+priv fn Module.read_tag(mut m: Module, mut r: Reader, b: [u8]) -> u32 fails { Bad } {
+    if r.byte(b)? != 0 { fail bad("invalid tag attribute") }
+    let t = r.u32(b)?
+    if t.to_u64() >= m.types.len() { fail Bad { msg: "unknown type $t" } }
+    if !m.types[t].results.is_empty() { fail bad("non-empty tag result type") }
+    m.tags.push(t)
+    t
+}
 priv fn Module.add_memory(mut m: Module, e: Extern) fails { Bad } {
     if !m.memories.is_empty() { fail bad("multiple memories are not allowed") }
     m.memories.push(e)
@@ -370,7 +380,10 @@ priv fn Module.read_import(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } 
             m.add_global(ext)
             m.imported_globals += 1
         }
-        4 => fail bad("importing an exception tag isn't supported")
+        4 => {
+            ext.sig = m.read_tag(mut r, b)?
+            m.imported_tags += 1
+        }
         _ => fail Bad { msg: "invalid import kind 0x${hex(kind)}" }
     }
     m.imports.push(Import { module, name, ext })
@@ -385,6 +398,7 @@ priv fn Module.read_export(mut m: Module, mut r: Reader, b: [u8]) fails { Bad } 
         1 => m.tables.len()
         2 => m.memories.len()
         3 => m.globals.len()
+        4 => m.tags.len()
         _ => 0
     }
     if index.to_u64() >= n { fail Bad { msg: "unknown ${kind_name(kind)} $index" } }

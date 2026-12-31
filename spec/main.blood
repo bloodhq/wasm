@@ -72,6 +72,8 @@ fn letter(t: u8) -> str {
     }
 }
 
+const THROWN: str = "nothing catches an exception"
+
 /// How a module ended up.
 enum Made {
     Instance(u32)
@@ -149,6 +151,7 @@ fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> needs { na
             }
             .Host { .. } => {}
             .Memory(_) => break .Err("no memory")
+            .Thrown(_) => break .Err(THROWN)
             .Grow { memory, pages, to } => t.stack[to] = r.s.grow_memory(memory, pages) ?? 0xffff_ffff
         }
     }
@@ -167,7 +170,7 @@ fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 fn slots(v: std.json.Value, mut out: Vec<u64>) {
     let typ = text(v, "type")
     let value = text(v, "value")
-    if typ == "externref" || typ == "funcref" {
+    if typ == "externref" || typ == "funcref" || typ == "exnref" {
         out.push(if value == "null" { 0 } else { number(value) + 1 })
         return
     }
@@ -334,6 +337,13 @@ fn Run.command(mut r: Run, c: std.json.Value) -> str needs { native.Machine, std
                 }
             }
         }
+        "assert_exception" => {
+            let .Some(a) = c.get_view("action") else { return "no action" }
+            match r.act(a) {
+                .Err(why) => if why == THROWN { "" } else { "trap: $why, wanted an exception" }
+                .Ok(_) => "no exception"
+            }
+        }
         "assert_invalid" | "assert_malformed" => match r.make(text(c, "filename"))? {
             .Refused(_) => ""
             _ => "accepted, wanted: ${text(c, "text")}"
@@ -392,7 +402,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
         if compile { let _ = args.try_remove(0) }
         let root = args[0]
         let failed = false
-        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes"] {
+        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes", "exceptions"] {
             if args.len() > 1 && args[1] != set { continue }
             let dir = std.path.join(root, set)
             let names: Vec<str> = []

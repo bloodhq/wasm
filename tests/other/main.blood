@@ -32,6 +32,7 @@ fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u6
                     match h.call(codes, sum, [x, x]) { .Ok(y) => { t.stack[base] = y }, .Err(e) => break .Err(move e) }
                 }
             }
+            .Thrown(_) => break .Err("an exception")
             .Grow { memory, pages, to } => { t.stack[to] = h.s.grow_memory(memory, pages) ?? 0xffff_ffff }
         }
     }

@@ -2105,6 +2105,11 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             }
             g.branch_if(CONDITIONS[cc], to)
         }
+        // Control comes from outside, where the exception was.
+        OP_CATCH => {
+            g.forget()
+            g.outside = true
+        }
         _ => g.step()
     }
 }
@@ -2242,7 +2247,13 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         if g.labels[pc - g.start] == BACK {
             let start = r < g.regions.len() && g.regions[r].from == pc
             if falls && !start && !g.outside && !g.landed && !g.scan && g.waiting[pc - g.start] == 0 { g.settle(m, pc) } else { g.forget() }
-        } else if label { g.meet(pc, falls) }
+        } else if label {
+            // Nothing comes here from outside if the instruction before doesn't go on to this one, a tail call for example.
+            if !falls { g.outside = false }
+            // From outside no register has a value yet: what `meet` loads is on that way too.
+            if g.outside && !g.landed { g.at[pc - g.start] = lo(g.here() * 4) }
+            g.meet(pc, falls)
+        }
         if r < g.regions.len() && g.regions[r].from == pc {
             g.forget()
             if !g.landed && !direct { g.at[pc - g.start] = lo(g.here() * 4) }
@@ -2257,7 +2268,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         } else if g.zone != 0 {
             while l < g.loops.len() && g.loops[l].from < pc { l += 1 }
             if g.outside {
-                if !g.landed { g.at[pc - g.start] = lo(g.here() * 4) }
+                if !g.landed && g.at[pc - g.start] == 0 { g.at[pc - g.start] = lo(g.here() * 4) }
                 g.load_pins(g.zone, pc)
             } else if l < g.loops.len() && g.loops[l].from == pc {
                 again.push(Fix { at: 0, pc, how: 0, zone: g.zone })

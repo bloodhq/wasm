@@ -1,0 +1,310 @@
+namespace wasm
+
+// Exceptions. A module's translated code has a table of what catches them (`Module.handlers`), so code that nothing is
+// thrown in takes no longer for it. Machine code leaves a throw to the interpreter, and goes on at the handler.
+//
+// A tag is a number with its place in the store's list and a count that differs for each tag. A reference to an
+// exception is such a number too; 0 is null. The store keeps an exception as long as something may refer to it. When there
+// are many, a throw looks for references in the call's frames, in tables and in globals, and frees the exceptions without
+// any. The end of a call frees what only its frames could refer to. The caller holds the exceptions that it keeps itself,
+// see `Store.hold`.
+
+pub struct TagData {
+    /// What an exception with it carries: the parameters.
+    pub sig: Sig = Sig { params: [], results: [] }
+    count: u32 = 0
+    /// The instance that made it and the exceptions that have it.
+    users: u32 = 0
+}
+pub struct ExceptionData {
+    pub tag: u64 = 0
+    /// What it carries, in slots as on a stack.
+    pub values: Vec<u64> = []
+    /// 0 if there is none in this place.
+    count: u32 = 0
+    /// The call that threw it, or 0.
+    task: u64 = 0
+    held: u32 = 0
+    /// Code may have a reference to it.
+    known: bool = false
+    marked: bool = false
+}
+
+/// With fewer exceptions than this, nothing looks for those that aren't needed any more.
+priv const FEW: u64 = 1024
+/// How many slots all exceptions may take before a throw is a trap: 32 MB. Each counts as some more than its values.
+pub const MOST_THROWN: u64 = 4_194_304
+priv const EACH: u64 = 12
+
+// ---- tags ----
+
+fn Store.new_tag(mut s: Store, params: [u8]) -> u64 {
+    for t in params { if t == EXNREF { s.exceptions_stored = true } }
+    s.count = if s.count == std.u32.MAX { 1 } else { s.count + 1 }
+    let d = TagData { sig: Sig { params: params.to_vec(), results: [] }, count: s.count, users: 1 }
+    let i = if s.free_tags.try_pop() is .Some(i) {
+        s.tags[i] = move d
+        i
+    } else {
+        s.tags.push(move d)
+        (s.tags.len() - 1).to_u32()
+    }
+    s.count.to_u64() << 32 | i.to_u64()
+}
+fn Store.drop_tag(mut s: Store, tag: u64) {
+    let i = tag & 0xffff_ffff
+    s.tags[i].users -= 1
+    if s.tags[i].users > 0 { return }
+    s.tags[i] = TagData {}
+    s.free_tags.push(lo(i))
+}
+/// An instance of nothing but a tag: `instances[i].tags[0]`.
+pub fn Store.tag_alone(mut s: Store, params: [u8]) -> u32 {
+    let i = s.new_instance()
+    let tag = s.new_tag(params)
+    s.instances[i].tags.push(tag)
+    s.instances[i].own_tags.push(tag)
+    i
+}
+/// What an exception with the tag carries. None if the tag is gone.
+pub fn Store.tag_params(s: Store, tag: u64) -> Option<Vec<u8>> {
+    let i = tag & 0xffff_ffff
+    if i >= s.tags.len() || s.tags[i].count.to_u64() != tag >> 32 { return .None }
+    .Some(s.tags[i].sig.params.clone())
+}
+
+// ---- exceptions ----
+
+/// The exception's place in `exceptions`, if the number is a reference to one.
+pub fn Store.exception(s: Store, x: u64) -> Option<u64> {
+    let i = (x & 0xffff_ffff)
+    if x >> 32 == 0 || i >= s.exceptions.len() || s.exceptions[i].count.to_u64() != x >> 32 { return .None }
+    .Some(i)
+}
+priv fn Store.place_exception(mut s: Store, tag: u64, task: u64) -> u64 {
+    s.count = if s.count == std.u32.MAX { 1 } else { s.count + 1 }
+    let i = if s.free_exceptions.try_pop() is .Some(i) { i } else {
+        s.exceptions.push(ExceptionData {})
+        (s.exceptions.len() - 1).to_u32()
+    }
+    s.exceptions[i].tag = tag
+    s.exceptions[i].count = s.count
+    s.exceptions[i].task = task
+    s.tags[tag & 0xffff_ffff].users += 1
+    let x = s.count.to_u64() << 32 | i.to_u64()
+    if task != 0 { s.fresh.push(x) }
+    x
+}
+/// An exception that the caller makes, and holds once. The tag must exist, and `values` have the slots that it takes.
+pub fn Store.new_exception(mut s: Store, tag: u64, values: [u64]) -> u64 {
+    let x = s.place_exception(tag, 0)
+    let i = x & 0xffff_ffff
+    for v in values { s.exceptions[i].values.push(v) }
+    s.exceptions[i].held = 1
+    s.held_exceptions += 1
+    s.exception_slots += values.len + EACH
+    x
+}
+priv fn Store.free_exception(mut s: Store, i: u64) {
+    if !s.fresh.is_empty() && s.fresh[s.fresh.len() - 1] == (s.exceptions[i].count.to_u64() << 32 | i) { let _ = s.fresh.try_pop() }
+    let e = s.exceptions[i]
+    s.exception_slots -= e.values.len() + EACH
+    let tag = e.tag
+    // A short list is kept for the next one.
+    if e.values.len() > 16 { s.exceptions[i] = ExceptionData {} } else {
+        s.exceptions[i].values.clear()
+        s.exceptions[i].count = 0
+        s.exceptions[i].held = 0
+        s.exceptions[i].known = false
+        s.exceptions[i].marked = false
+    }
+    s.drop_tag(tag)
+    s.free_exceptions.push(lo(i))
+}
+/// Keeps the exception until `release`, also after the call that threw it.
+pub fn Store.hold(mut s: Store, x: u64) {
+    let i = s.exception(x) ?? return
+    if s.exceptions[i].held == 0 { s.held_exceptions += 1 }
+    s.exceptions[i].held += 1
+}
+pub fn Store.release(mut s: Store, x: u64) {
+    let .Some(i) = s.exception(x) else { return }
+    if s.exceptions[i].held > 0 {
+        s.exceptions[i].held -= 1
+        if s.exceptions[i].held == 0 { s.held_exceptions -= 1 }
+    }
+    // Without a reference to it nothing else has it, unless the call that threw it isn't over.
+    if s.exceptions[i].held == 0 && !s.exceptions[i].known && s.exceptions[i].task == 0 { s.free_exception(i) }
+}
+
+priv fn Store.mark(mut s: Store, x: u64, mut found: Vec<u64>) {
+    let .Some(i) = s.exception(x) else { return }
+    if s.exceptions[i].marked { return }
+    s.exceptions[i].marked = true
+    found.push(i)
+}
+/// Frees the exceptions of call `task` that nothing refers to, or of every call for 0. `frames` is where references may be.
+priv fn Store.sweep(mut s: Store, task: u64, frames: [u64]) {
+    let found: Vec<u64> = []
+    for i in 0..s.exceptions.len() {
+        if s.exceptions[i].count == 0 { continue }
+        if s.exceptions[i].held > 0 || (task != 0 && s.exceptions[i].task != task) {
+            s.exceptions[i].marked = true
+            found.push(i)
+        }
+    }
+    for x in frames { s.mark(x, mut found) }
+    if s.exceptions_stored {
+        for i in 0..s.globals.len() { s.mark(s.globals[i], mut found) }
+        for t in 0..s.tables.len() {
+            if s.tables[t].typ != EXNREF { continue }
+            for i in 0..s.tables[t].elems.len() { s.mark(s.tables[t].elems[i], mut found) }
+        }
+    }
+    // Those that a found one carries.
+    while found.try_pop() is .Some(i) {
+        for k in 0..s.exceptions[i].values.len() { s.mark(s.exceptions[i].values[k], mut found) }
+    }
+    for i in 0..s.exceptions.len() {
+        if s.exceptions[i].count == 0 { continue }
+        if s.exceptions[i].marked { s.exceptions[i].marked = false } else { s.free_exception(i) }
+    }
+    let left: u64 = 0
+    for k in 0..s.fresh.len() {
+        if s.exception(s.fresh[k]) is .None { continue }
+        s.fresh[left] = s.fresh[k]
+        left += 1
+    }
+    s.fresh.truncate(left)
+}
+/// How many exceptions there are.
+pub fn Store.thrown(s: Store) -> u64 { s.exceptions.len() - s.free_exceptions.len() }
+/// Frees all exceptions that nothing refers to. Only while no call is in progress.
+pub fn Store.sweep_exceptions(mut s: Store) { if s.thrown() > 0 { s.sweep(0, []) } }
+/// The call is over: so are its exceptions, but for those that are held. Those that a global, a table or another exception
+/// may have stay until there are many and no other call is in progress.
+fn Store.sweep_task(mut s: Store, task: u64) {
+    while !s.fresh.is_empty() {
+        let x = s.fresh[s.fresh.len() - 1]
+        if s.exception(x) is .Some(i) {
+            if s.exceptions[i].task != task { break }
+            s.exceptions[i].task = 0
+            if s.exceptions[i].held == 0 && (!s.exceptions[i].known || !s.exceptions_stored) { s.free_exception(i) }
+        }
+        if !s.fresh.is_empty() && s.fresh[s.fresh.len() - 1] == x { let _ = s.fresh.try_pop() }
+    }
+    if s.begun <= 1 && s.thrown() >= s.sweep_end_at {
+        s.sweep(0, [])
+        s.sweep_end_at = std.num.max(FEW, s.thrown() * 2)
+    }
+}
+
+// ---- throwing ----
+
+/// OP_THROW. Returns the exception, or 0 if there are too many.
+fn Store.throw_new(mut s: Store, t: Task) -> u64 {
+    let tag = s.instances[t.inst].tags[t.place.b]
+    let n = widths(s.tags[tag & 0xffff_ffff].sig.params).to_u64()
+    let over = s.exception_slots + n + EACH > MOST_THROWN
+    // When the caller holds nearly all of them, looking at each throw takes long and frees next to nothing.
+    if over && (s.thrown() - s.held_exceptions) * 16 < s.thrown() { return 0 }
+    if over || s.thrown() >= s.sweep_at {
+        let m = s.modules[s.instances[t.inst].module].m
+        let size = m.code[m.entries[function_at(m, t.place.pc - 1)]] >> 48
+        s.sweep(t.id, t.stack[0..std.num.min(t.stack.len(), t.place.fp + size)])
+        s.sweep_at = std.num.max(FEW, s.thrown() * 2)
+        if s.exception_slots + n + EACH > MOST_THROWN { return 0 }
+    }
+    let x = s.place_exception(tag, t.id)
+    let i = x & 0xffff_ffff
+    for k in t.place.a..t.place.a + n { s.exceptions[i].values.push(t.stack[k]) }
+    s.exception_slots += n + EACH
+    x
+}
+
+/// What catches the exception with this tag that comes out of the instruction before pc.
+priv fn Store.handler(s: Store, inst: u32, pc: u64, tag: u64, mut fuel: u64) -> Option<Handler> {
+    let m = s.modules[s.instances[inst].module].m
+    if m.handlers.is_empty() { return .None }
+    let at = pc - 1
+    let f = function_at(m, at).to_u64()
+    let start = m.entries[f].to_u64()
+    let end = if f + 1 < m.entries.len() { m.entries[f + 1].to_u64() } else { m.code.len() }
+    let low: u64 = 0
+    let high = m.handlers.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.handlers[mid].from.to_u64() < start { low = mid + 1 } else { high = mid }
+    }
+    let level = std.u32.MAX
+    let first = low
+    let found: Option<Handler> = .None
+    while low < m.handlers.len() {
+        let h = m.handlers[low]
+        low += 1
+        if h.from.to_u64() >= end { break }
+        if at < h.from.to_u64() || at >= h.to.to_u64() || h.level > level { continue }
+        if h.tag == DELEGATED {
+            level = h.target
+            continue
+        }
+        if h.tag == ANY_TAG || s.instances[inst].tags[h.tag] == tag {
+            found = .Some(h)
+            break
+        }
+    }
+    fuel -= std.num.min(fuel, (low - first) >> 3)
+    found
+}
+/// Goes on where exception x, which came out of the instruction before the call's pc, is caught. False if nothing
+/// catches it: the call is over, and `trace` still says where it was.
+fn Store.unwind(mut s: Store, mut t: Task, x: u64) -> bool {
+    let .Some(e) = s.exception(x) else { return false }
+    let tag = s.exceptions[e].tag
+    let inst = t.inst
+    let pc = t.place.pc
+    let fp = t.place.fp
+    let w = t.waiting.len()
+    loop {
+        if s.handler(inst, pc, tag, mut t.place.fuel) is .Some(h) {
+            let to = fp + h.slot.to_u64()
+            // The reference may go before the values or after them.
+            for k in 0..s.exceptions[e].values.len() { if h.tag != ANY_TAG { t.stack[to + k] = s.exceptions[e].values[k] } }
+            if h.keep != NO_SLOT {
+                t.stack[fp + h.keep.to_u64()] = x
+                s.exceptions[e].known = true
+            }
+            t.waiting.truncate(w)
+            t.inst = inst
+            t.place.pc = h.target.to_u64()
+            t.place.fp = fp
+            t.place.link = 0
+            if !s.exceptions[e].known && s.exceptions[e].held == 0 { s.free_exception(e) }
+            return true
+        }
+        t.place.fuel -= std.num.min(t.place.fuel, 1)
+        let m = s.modules[s.instances[inst].module].m
+        let saved = t.stack[fp + widths(m.types[m.funcs[function_at(m, pc - 1)]].params).to_u64()]
+        pc = saved & pc_mask(m)
+        fp -= saved >> 48
+        if pc != 0 { continue }
+        if w == 0 { return false }
+        w -= 1
+        inst = t.waiting[w].inst
+        pc = t.waiting[w].pc
+        fp = t.waiting[w].fp
+    }
+}
+/// Instead of the results of the host's function that `Event.Host` asked for: it threw this exception, which the caller
+/// holds. True if the call goes on with the next `run`, false if nothing catches the exception and the call is over.
+pub fn Store.throw(mut s: Store, mut t: Task, x: u64) -> bool {
+    if t.host != 0 { return false }
+    let .Some(i) = s.exception(x) else { return false }
+    let was_known = s.exceptions[i].known
+    let goes_on = s.unwind(mut t, x)
+    if !was_known && s.exceptions[i].known && s.exceptions[i].task == 0 {
+        s.exceptions[i].task = t.id
+        s.fresh.push(x)
+    }
+    goes_on
+}

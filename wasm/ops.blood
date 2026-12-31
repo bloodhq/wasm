@@ -103,6 +103,13 @@ const OP_ROTL64_N: u8 = 0x84
 /// a = b + the next word, 32 bits.
 const OP_ADD32_WIDE: u8 = 0x85
 
+/// a: the first of the exception's values; the number: the tag's index.
+const OP_THROW: u8 = 0xc5
+/// a: a reference to the exception.
+const OP_THROW_REF: u8 = 0xc6
+/// Before a handler's code, and never run: the exception's values are in b slots from a on.
+const OP_CATCH: u8 = 0xc7
+
 /// With a small number for the right side: add, mul, and, or, xor, shl, shr_s, shr_u.
 const OP_IMM32: u8 = 200
 const OP_IMM64: u8 = 208

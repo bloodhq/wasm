@@ -84,6 +84,7 @@ priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u6
         match s.run_with(mut t, native) {
             .Done => break .Exit(0)
             .Trap(why) => break .Trap { why: wasm.trap_text(why), trace: s.trace(t) }
+            .Thrown(_) => break .Trap { why: "nothing catches an exception", trace: s.trace(t) }
             .Tick => if sys.until != std.u64.MAX && std.sys.Clock.now() >= sys.until { break .Trap { why: "the time is up", trace: s.trace(t) } }
             .Host { inst, func, base } => {
                 let a: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
