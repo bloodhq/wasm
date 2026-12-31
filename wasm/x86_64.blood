@@ -1,0 +1,2010 @@
+namespace wasm
+
+// Turns the interpreter's instructions into machine code for 64-bit x86 processors, for systems whose C functions are
+// called as on Linux. It needs what compilers call x86-64-v3: AVX2, BMI1, BMI2 and LZCNT.
+//
+// What arm64.blood says about the interpreter's state, the frame, loops and what is left to the interpreter is true here
+// too, and what doesn't depend on the processor is there. This is what differs:
+//
+// Every load and store is checked, as Blood's memories don't start at a page's start on Linux: what follows them can't be
+// protected.
+//
+// Calls push their return address on the processor's stack as others do, so the processor knows where a return goes. The
+// first address there is that of `back` in FRAME, which goes where the link in the frame says. After 511 calls in each
+// other `deep` forgets the addresses. A call has the first arguments in rsi, rdi, r8 and r9, if they are integers, and its
+// result in rsi or xmm0.
+//
+// Registers:
+//   rsp      the return addresses             rsi, rdi, r8-r13   values
+//   rbp      the block, `B_*`                 rax, rcx, rdx      for one instruction; rax the link at calls and returns
+//   rbx      the frame                        xmm0-xmm13         values
+//   r14      fuel                             xmm14, xmm15       for one instruction
+//   r15      the memory's start
+
+// The block has the context, the stack and its end, how many bytes the memory has, the instance's globals and all, table 0,
+// how many elements that has, `funcs`, the reference to function 0, the start of this code and that of the return addresses.
+priv const B_END: i64 = 16
+priv const B_MEMORY: i64 = 24
+priv const B_GLOBALS: i64 = 32
+priv const B_ALL: i64 = 40
+priv const B_TABLE: i64 = 48
+priv const B_ELEMENTS: i64 = 56
+priv const B_FUNCS: i64 = 64
+priv const B_FIRST: i64 = 72
+priv const B_CODE: i64 = 80
+
+priv const RAX: u32 = 0
+priv const RCX: u32 = 1
+priv const RDX: u32 = 2
+priv const RBX: u32 = 3
+priv const RSP: u32 = 4
+priv const RBP: u32 = 5
+priv const RSI: u32 = 6
+priv const RDI: u32 = 7
+priv const FUEL_LEFT: u32 = 14
+priv const MEMORY_START: u32 = 15
+priv const X_INTS: [u32; 8] = [6, 7, 8, 9, 10, 11, 12, 13]
+priv const X_FLOATS: u32 = 14
+/// The first of the registers for arguments. The others follow it.
+priv const X_ARGUMENT: u32 = 6
+
+// Conditions.
+priv const X_B: u32 = 2
+priv const X_AE: u32 = 3
+priv const X_E: u32 = 4
+priv const X_NE: u32 = 5
+priv const X_A: u32 = 7
+priv const X_O: u32 = 0
+priv const X_S: u32 = 8
+priv const X_P: u32 = 10
+priv const X_L: u32 = 12
+priv const X_GE: u32 = 13
+priv const X_NONE: u32 = 99
+/// WebAssembly's ten comparisons, in its order.
+priv const X_CONDITIONS: [u32; 10] = [4, 5, 12, 2, 15, 7, 14, 6, 13, 3]
+
+/// `how` of an exit at a function's start, where rax has the link, and of the jump to `deep`.
+priv const AT_START: u8 = 1
+priv const DEEP: u8 = 3
+
+/// What an instruction works on besides a register: another register, or memory at base + index * scale + disp.
+@derive(Copy)
+priv struct Loc {
+    base: u32
+    /// NO_REG for none.
+    index: u32 = 255
+    scale: u32 = 0
+    disp: i64 = 0
+    memory: bool = true
+}
+priv const NO_REG: u32 = 255
+@inline(always)
+priv fn reg(r: u32) -> Loc { Loc { base: r, memory: false } }
+@inline(always)
+priv fn at(base: u32, disp: i64) -> Loc { Loc { base, disp } }
+/// `scale`: the index counts 1 << scale bytes.
+@inline(always)
+priv fn sum(base: u32, index: u32, scale: u32, disp: i64) -> Loc { Loc { base, index, scale, disp } }
+@inline(always)
+priv fn slot_at(slot: u32) -> Loc { at(RBX, slot.to_i64() * 8) }
+
+struct X {
+    /// All that doesn't depend on the processor. Its places in the code count bytes, and its `code` and `ways` are empty.
+    g: Gen
+    /// The code since the last function was handed over.
+    code: Vec<u8> = []
+    ways: Vec<u8> = []
+    /// Where the instructions are that made a number from the last condition, and which one that is.
+    flag_from: u64 = 0
+    flag_to: u64 = 0
+    flag_cond: u32 = 0
+    flag_reg: u32 = 0
+    /// Something can't be done, and the module has to be interpreted.
+    failed: bool = false
+}
+
+// ---- bytes out ----
+
+@inline(always)
+priv fn X.here(x: X) -> u64 { x.g.base + x.code.len() }
+@inline(always)
+priv fn X.byte(mut x: X, b: u32) { x.code.push((b & 0xff).to_u8()) }
+priv fn X.word32(mut x: X, v: u32) { for k in 0..4 { x.byte(v >> (8 * lo(k))) } }
+/// Replaces the four bytes at `at`.
+priv fn X.patch(mut x: X, at: u64, v: u32) { for k in 0..4 { x.code[at - x.g.base + k] = ((v >> (8 * lo(k))) & 0xff).to_u8() } }
+/// The four bytes at `at` are the distance to `to`.
+priv fn X.reach(mut x: X, at: u64, to: u64) { x.patch(at, x_far(at, to)) }
+@overflow(wrap)
+priv fn x_far(at: u64, to: u64) -> u32 { lo(to - at - 4) }
+
+/// The end of an instruction: what it works on. `reg` has only its lower three bits here.
+priv fn X.modrm(mut x: X, reg: u32, l: Loc) {
+    let r = (reg & 7) << 3
+    let b = l.base & 7
+    if !l.memory { return x.byte(0xc0 | r | b) }
+    let short = l.disp >= -128 && l.disp <= 127
+    let mode: u32 = if l.disp == 0 && b != 5 { 0 } else if short { 0x40 } else { 0x80 }
+    if l.index != NO_REG {
+        x.byte(mode | r | 4)
+        x.byte(l.scale << 6 | (l.index & 7) << 3 | b)
+    } else {
+        x.byte(mode | r | b)
+        if b == 4 { x.byte(0x24) }
+    }
+    if mode == 0x40 { x.byte(lo(ul(l.disp))) }
+    if mode == 0x80 { x.word32(lo(ul(l.disp))) }
+}
+/// An instruction: a prefix or 0, the operation of one to three bytes, a register or a part of the operation, and the rest.
+/// `bytes`: the registers are those of 8 bits.
+priv fn X.any(mut x: X, prefix: u32, wide: bool, op: u32, r: u32, l: Loc, bytes: bool) {
+    if prefix != 0 { x.byte(prefix) }
+    let high = if l.index != NO_REG { l.index >> 3 } else { 0 }
+    let rex = (if wide { 8u32 } else { 0 }) | (r >> 3) << 2 | high << 1 | l.base >> 3
+    if rex != 0 || (bytes && (r >= 4 || (!l.memory && l.base >= 4))) { x.byte(0x40 | rex) }
+    if op > 0xffff { x.byte(op >> 16) }
+    if op > 0xff { x.byte(op >> 8) }
+    x.byte(op)
+    x.modrm(r, l)
+}
+@inline(always)
+priv fn X.op(mut x: X, wide: bool, op: u32, r: u32, l: Loc) { x.any(0, wide, op, r, l, false) }
+/// An instruction of AVX or BMI with three operands. `prefix`: 0, 1, 2 or 3 for none, 66, f3 or f2; `map`: 1, 2 or 3 for
+/// 0f, 0f38 or 0f3a.
+priv fn X.vex(mut x: X, prefix: u32, map: u32, wide: bool, op: u32, d: u32, n: u32, l: Loc) {
+    let high = if l.index != NO_REG { l.index >> 3 } else { 0 }
+    let last = (n ^ 15) << 3 | prefix
+    if map == 1 && !wide && high == 0 && l.base < 8 {
+        x.byte(0xc5)
+        x.byte((d >> 3 ^ 1) << 7 | last)
+    } else {
+        x.byte(0xc4)
+        x.byte((d >> 3 ^ 1) << 7 | (high ^ 1) << 6 | (l.base >> 3 ^ 1) << 5 | map)
+        x.byte((if wide { 0x80 } else { 0 }) | last)
+    }
+    x.byte(op)
+    x.modrm(d, l)
+}
+/// d = n. Leaves the flags alone, as all moves do.
+priv fn X.move_int(mut x: X, d: u32, n: u32) { x.op(true, 0x8b, d, reg(n)) }
+/// The same for the lower half, with 0 above it.
+priv fn X.copy_low(mut x: X, d: u32, n: u32) { x.op(false, 0x8b, d, reg(n)) }
+priv fn X.copy_float(mut x: X, d: u32, n: u32) { if n < 8 { x.vex(0, 1, false, 0x28, d, 0, reg(n)) } else { x.vex(0, 1, false, 0x29, n, 0, reg(d)) } }
+/// From a floating-point register to a general one, and back.
+priv fn X.to_int(mut x: X, d: u32, n: u32) { x.vex(1, 1, true, 0x7e, n, 0, reg(d)) }
+priv fn X.to_float(mut x: X, d: u32, n: u32) { x.vex(1, 1, true, 0x6e, d, 0, reg(n)) }
+priv fn X.constant(mut x: X, d: u32, v: u64) {
+    if v >> 32 == 0 {
+        if d >= 8 { x.byte(0x41) }
+        x.byte(0xb8 | d & 7)
+        return x.word32(lo(v))
+    }
+    if sl(v) < 0 && sl(v) >= -0x8000_0000 {
+        x.op(true, 0xc7, 0, reg(d))
+        return x.word32(lo(v))
+    }
+    x.byte(0x48 | d >> 3)
+    x.byte(0xb8 | d & 7)
+    x.word32(lo(v))
+    x.word32(lo(v >> 32))
+}
+priv fn fits(v: i64) -> bool { v >= -0x8000_0000 && v <= 0x7fff_ffff }
+/// d = d op v: `k` is 0 for add, 1 or, 4 and, 5 sub, 6 xor, 7 compare.
+priv fn X.with(mut x: X, k: u32, d: u32, v: i64, wide: bool) {
+    if v >= -128 && v <= 127 {
+        x.op(wide, 0x83, k, reg(d))
+        return x.byte(lo(ul(v)))
+    }
+    x.op(wide, 0x81, k, reg(d))
+    x.word32(lo(ul(v)))
+}
+/// d = n + v.
+priv fn X.add(mut x: X, d: u32, n: u32, v: i64, wide: bool) {
+    if d == n { x.with(0, d, v, wide) } else { x.op(wide, 0x8d, d, at(n, v)) }
+}
+/// Compares n with v. Uses rax for a large v.
+priv fn X.compare(mut x: X, n: u32, v: i64, wide: bool) {
+    if v == 0 { return x.op(wide, 0x85, n, reg(n)) }
+    if fits(v) { return x.with(7, n, v, wide) }
+    x.constant(RAX, ul(v))
+    x.op(wide, 0x3b, n, reg(RAX))
+}
+/// d = a op b, with the form of `op` that has its first operand in the register. `turns`: b op a is the same. Uses rax.
+priv fn X.both(mut x: X, op: u32, d: u32, a: u32, b: u32, wide: bool, turns: bool) {
+    if d == a { return x.op(wide, op, d, reg(b)) }
+    if d == b {
+        if turns { return x.op(wide, op, d, reg(a)) }
+        x.move_int(RAX, a)
+        x.op(wide, op, RAX, reg(b))
+        return x.move_int(d, RAX)
+    }
+    if wide { x.move_int(d, a) } else { x.copy_low(d, a) }
+    x.op(wide, op, d, reg(b))
+}
+/// Shifts d by n bits: `k` is 4 to the left, 5 to the right, 7 with the sign.
+priv fn X.shift(mut x: X, k: u32, d: u32, n: u32, wide: bool) {
+    x.op(wide, 0xc1, k, reg(d))
+    x.byte(n)
+}
+/// A jump in the instruction in progress, to be ended with `ends` soon after it.
+priv fn X.skip(mut x: X, cond: u32) -> u64 {
+    x.byte(if cond == X_NONE { 0xeb } else { 0x70 | cond })
+    x.byte(0)
+    x.code.len()
+}
+priv fn X.ends(mut x: X, from: u64) { x.code[from - 1] = (x.code.len() - from).to_u8() }
+/// `n` bytes that do nothing.
+priv fn X.nothing(mut x: X, n: u64) {
+    let left = n
+    while left > 0 {
+        let k = std.num.min(left, 8)
+        match k {
+            1 => x.byte(0x90)
+            2 => {
+                x.byte(0x66)
+                x.byte(0x90)
+            }
+            3 => {
+                x.byte(0x0f)
+                x.byte(0x1f)
+                x.byte(0)
+            }
+            4 => {
+                x.byte(0x0f)
+                x.byte(0x1f)
+                x.byte(0x40)
+                x.byte(0)
+            }
+            5 => {
+                x.nothing(2)
+                x.nothing(3)
+            }
+            6 => {
+                x.nothing(2)
+                x.nothing(4)
+            }
+            7 => {
+                x.byte(0x0f)
+                x.byte(0x1f)
+                x.byte(0x80)
+                x.word32(0)
+            }
+            _ => {
+                x.byte(0x0f)
+                x.byte(0x1f)
+                x.byte(0x84)
+                x.byte(0)
+                x.word32(0)
+            }
+        }
+        left -= k
+    }
+}
+
+// ---- slots and registers ----
+
+priv fn X.read(mut x: X, r: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot)
+    x.op(true, 0x8b, r, slot_at(slot))
+}
+priv fn X.read_low(mut x: X, r: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot)
+    x.op(false, 0x8b, r, slot_at(slot))
+}
+priv fn X.write(mut x: X, r: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot)
+    x.op(true, 0x89, r, slot_at(slot))
+}
+priv fn X.read_float(mut x: X, r: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot)
+    x.vex(2, 1, false, 0x7e, r, 0, slot_at(slot))
+}
+priv fn X.write_float(mut x: X, r: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot)
+    x.vex(1, 1, false, 0xd6, r, 0, slot_at(slot))
+}
+priv fn X.forget(mut x: X) {
+    x.g.held.clear()
+    x.g.floats.clear()
+    x.g.safe = [0; 32]
+}
+/// See `Gen.flush`.
+priv fn X.flush(mut x: X, pc: u64) {
+    for i in 0..x.g.held.len() { if x.g.held[i].owed && x.g.live.at(pc, x.g.held[i].slot) { x.pay(i) } }
+    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && x.g.live.at(pc, x.g.floats[i].slot) { x.pay_float(i) } }
+}
+priv fn X.pay(mut x: X, i: u64) {
+    let h = x.g.held[i]
+    x.write(h.reg, h.slot)
+    x.g.held[i].owed = false
+}
+priv fn X.pay_float(mut x: X, i: u64) {
+    let h = x.g.floats[i]
+    x.write_float(h.reg, h.slot)
+    x.g.floats[i].owed = false
+}
+/// See `Gen.enter`.
+priv fn X.enter(mut x: X, zone: u32, pc: u64) {
+    let e = x.g.regions[zone - 1]
+    let ints: Vec<Move> = []
+    let floats: Vec<Move> = []
+    let loads: Vec<Pin> = []
+    for i in e.first..e.first + e.count {
+        let p = x.g.pins[i]
+        if !x.g.live.at(pc, p.slot) { continue }
+        let found = false
+        if p.reg >= 32 {
+            for k in 0..x.g.floats.len() {
+                let h = x.g.floats[k]
+                if h.slot != p.slot || found { continue }
+                found = true
+                floats.push(Move { from: h.reg, to: p.reg - 32 })
+                if p.written { x.g.floats[k].owed = false }
+            }
+        } else {
+            for k in 0..x.g.held.len() {
+                let h = x.g.held[k]
+                if h.slot != p.slot || h.kind == LOW || found { continue }
+                found = true
+                ints.push(Move { from: h.reg, to: p.reg })
+                if p.written { x.g.held[k].owed = false }
+            }
+        }
+        if !found { loads.push(p) }
+    }
+    x.flush(pc)
+    x.move_all(mut ints, false)
+    x.move_all(mut floats, true)
+    for p in loads { if p.reg >= 32 { x.read_float(p.reg - 32, p.slot) } else { x.read(p.reg, p.slot) } }
+    x.forget()
+}
+/// Moves values between registers as if all at once. Uses rax or xmm14.
+priv fn X.move_all(mut x: X, mut list: Vec<Move>, float: bool) {
+    while !list.is_empty() {
+        let moved = false
+        let i: u64 = 0
+        while i < list.len() {
+            let m = list[i]
+            let needed = false
+            for k in 0..list.len() { if k != i && list[k].from == m.to { needed = true } }
+            if needed && m.from != m.to {
+                i += 1
+                continue
+            }
+            if m.from != m.to { if float { x.copy_float(m.to, m.from) } else { x.move_int(m.to, m.from) } }
+            list[i] = list[list.len() - 1]
+            let _ = list.try_pop()
+            moved = true
+        }
+        if !moved {
+            // They go around in circles. All that need this one take the spare.
+            let r = list[0].from
+            let spare: u32 = if float { 14 } else { RAX }
+            if float { x.copy_float(spare, r) } else { x.move_int(spare, r) }
+            for k in 0..list.len() { if list[k].from == r { list[k].from = spare } }
+        }
+    }
+}
+/// See `Gen.write_back`. Leaves the flags and rax to rdx alone.
+priv fn X.write_back(mut x: X, zone: u32, pc: u64) {
+    if zone == 0 { return }
+    let e = x.g.regions[zone - 1]
+    for i in e.first..e.first + e.count {
+        let p = x.g.pins[i]
+        if !p.written || !x.g.live.at(pc, p.slot) { continue }
+        if p.reg >= 32 { x.write_float(p.reg - 32, p.slot) } else { x.write(p.reg, p.slot) }
+    }
+}
+/// Loads the pins that are live at pc.
+priv fn X.load_pins(mut x: X, zone: u32, pc: u64) {
+    let e = x.g.regions[zone - 1]
+    for i in e.first..e.first + e.count {
+        let p = x.g.pins[i]
+        if !x.g.live.at(pc, p.slot) { continue }
+        if p.reg >= 32 { x.read_float(p.reg - 32, p.slot) } else {
+            x.read(p.reg, p.slot)
+            x.g.safe[p.reg] = 0
+        }
+    }
+}
+/// See `Gen.dest`.
+priv fn X.dest(mut x: X, slot: u32) -> u32 {
+    let p = x.g.pin(slot)
+    if p >= 32 { return x.take() }
+    x.g.safe[p] = 0
+    p
+}
+priv fn X.dest_float(mut x: X, slot: u32) -> u32 {
+    let p = x.g.pin(slot)
+    if p >= 32 && p != NO_PIN { p - 32 } else { x.take_float() }
+}
+/// A register for a new value. An instruction can have three at a time: a region leaves that many.
+priv fn X.take(mut x: X) -> u32 {
+    let used = x.g.busy | x.g.pinned
+    for h in x.g.held { if x.g.live.at(x.g.pc, h.slot) { used |= 1 << h.reg } }
+    for i in 0..X_INTS.len() {
+        let k = (x.g.next + i) % X_INTS.len()
+        let r = X_INTS[k]
+        if used >> r & 1 != 0 { continue }
+        x.g.next = (k + 1) % X_INTS.len()
+        return x.taken(r)
+    }
+    // All have something that is needed. The one that got it first loses it.
+    for _ in 0..X_INTS.len() {
+        let r = X_INTS[x.g.next]
+        x.g.next = (x.g.next + 1) % X_INTS.len()
+        if (x.g.busy | x.g.pinned) >> r & 1 != 0 { continue }
+        for i in 0..x.g.held.len() { if x.g.held[i].reg == r && x.g.held[i].owed && x.g.live.at(x.g.pc, x.g.held[i].slot) { x.pay(i) } }
+        return x.taken(r)
+    }
+    x.failed = true
+    RAX
+}
+priv fn X.taken(mut x: X, r: u32) -> u32 {
+    x.g.busy |= 1 << r
+    drop_reg(mut x.g.held, r)
+    x.g.safe[r] = 0
+    r
+}
+/// See `Gen.get`.
+priv fn X.get(mut x: X, slot: u32, kind: u8) -> u32 {
+    x.g.top = std.num.max(x.g.top, slot)
+    let p = x.g.pin(slot)
+    if p < 32 { return p }
+    if p != NO_PIN {
+        let r = x.take()
+        x.to_int(r, p - 32)
+        return r
+    }
+    for h in x.g.held {
+        if h.slot == slot && (kind == LOW || h.kind != LOW) {
+            x.g.busy |= 1 << h.reg
+            return h.reg
+        }
+    }
+    x.g.saw(slot, false, AS_INT)
+    let r = x.take()
+    drop_slot(mut x.g.held, slot)
+    for h in x.g.floats {
+        if h.slot != slot || !h.owed { continue }
+        x.to_int(r, h.reg)
+        x.g.held.push(Held { slot, reg: r })
+        return r
+    }
+    if kind == LOW { x.read_low(r, slot) } else { x.read(r, slot) }
+    x.g.held.push(Held { slot, reg: r, kind })
+    r
+}
+/// r = the slot's lower half with 0 above it, for a routine.
+priv fn X.operand(mut x: X, r: u32, slot: u32) {
+    let p = x.g.pin(slot)
+    if p < 32 { return x.copy_low(r, p) }
+    if p != NO_PIN { return x.vex(1, 1, false, 0x7e, p - 32, 0, reg(r)) }
+    x.g.saw(slot, false, AS_INT)
+    x.read_low(r, slot)
+}
+@inline(always)
+priv fn X.full(mut x: X, slot: u32) -> u32 { x.get(slot, FULL) }
+@inline(always)
+priv fn X.low(mut x: X, slot: u32) -> u32 { x.get(slot, LOW) }
+@inline(always)
+priv fn X.of(mut x: X, slot: u32, wide: bool) -> u32 { x.get(slot, if wide { FULL } else { LOW }) }
+/// Whether register r, which has the slot, has 0 in its upper half.
+priv fn X.is_short(x: X, slot: u32, r: u32) -> bool {
+    for h in x.g.held { if h.slot == slot && h.reg == r { return h.kind != FULL } }
+    false
+}
+/// See `Gen.set`.
+priv fn X.set(mut x: X, slot: u32, r: u32, kind: u8) {
+    let p = x.g.pin(slot)
+    if p < 32 {
+        if p != r {
+            x.move_int(p, r)
+            x.g.safe[p] = x.g.safe[r]
+        }
+        return
+    }
+    if p != NO_PIN { return x.to_float(p - 32, r) }
+    x.g.saw(slot, true, AS_INT)
+    let own = r
+    if x.g.pinned >> r & 1 != 0 {
+        // The pin gets other values, so this one needs a register of its own.
+        own = x.take()
+        x.move_int(own, r)
+    }
+    x.g.top = std.num.max(x.g.top, slot)
+    drop_slot(mut x.g.held, slot)
+    drop_slot(mut x.g.floats, slot)
+    x.g.held.push(Held { slot, reg: own, kind, owed: true })
+}
+priv fn X.take_float(mut x: X) -> u32 {
+    for _ in 0..X_FLOATS {
+        let r = lo(x.g.next_float)
+        x.g.next_float = (x.g.next_float + 1) % X_FLOATS.to_u64()
+        if (x.g.busy_floats | x.g.pinned_floats) >> r & 1 != 0 { continue }
+        x.g.busy_floats |= 1 << r
+        for i in 0..x.g.floats.len() { if x.g.floats[i].reg == r && x.g.floats[i].owed && x.g.live.at(x.g.pc, x.g.floats[i].slot) { x.pay_float(i) } }
+        drop_reg(mut x.g.floats, r)
+        return r
+    }
+    x.failed = true
+    14
+}
+priv fn X.float(mut x: X, slot: u32) -> u32 {
+    x.g.top = std.num.max(x.g.top, slot)
+    let p = x.g.pin(slot)
+    if p < 32 {
+        let r = x.take_float()
+        x.to_float(r, p)
+        return r
+    }
+    if p != NO_PIN { return p - 32 }
+    for h in x.g.floats {
+        if h.slot == slot {
+            x.g.busy_floats |= 1 << h.reg
+            return h.reg
+        }
+    }
+    x.g.saw(slot, false, AS_FLOAT)
+    let r = x.take_float()
+    for h in x.g.held {
+        if h.slot != slot || !h.owed { continue }
+        x.to_float(r, h.reg)
+        x.g.floats.push(Held { slot, reg: r })
+        return r
+    }
+    x.read_float(r, slot)
+    x.g.floats.push(Held { slot, reg: r })
+    r
+}
+priv fn X.set_float(mut x: X, slot: u32, r: u32) {
+    let p = x.g.pin(slot)
+    if p < 32 {
+        x.g.safe[p] = 0
+        return x.to_int(p, r)
+    }
+    if p != NO_PIN {
+        if p - 32 != r { x.copy_float(p - 32, r) }
+        return
+    }
+    x.g.saw(slot, true, AS_FLOAT)
+    let own = r
+    if x.g.pinned_floats >> r & 1 != 0 {
+        own = x.take_float()
+        x.copy_float(own, r)
+    }
+    x.g.top = std.num.max(x.g.top, slot)
+    drop_slot(mut x.g.held, slot)
+    drop_slot(mut x.g.floats, slot)
+    x.g.floats.push(Held { slot, reg: own, owed: true })
+}
+
+// ---- branches and exits ----
+
+/// Ends a jump with the distance to the code of pc.
+priv fn X.fix(mut x: X, how: u8, pc: u64) {
+    let r = x.g.region_at(pc)
+    let into = r != 0 && r != x.g.zone && x.g.regions[r - 1].from == pc
+    x.g.fixes.push(Fix { at: x.here(), pc, how: if into { how + INTO } else { how } })
+    x.word32(0)
+}
+/// A jump, with a condition unless that is X_NONE, up to its distance.
+priv fn X.jumps(mut x: X, cond: u32) {
+    if cond == X_NONE { return x.byte(0xe9) }
+    x.byte(0x0f)
+    x.byte(0x80 | cond)
+}
+/// See `Gen.conform`. Leaves the flags and rcx and rdx alone.
+priv fn X.conform(mut x: X, pc: u64) {
+    if !x.g.leaves(pc) { return x.conform_held(pc) }
+    let ints = x.g.held.len()
+    let floats = x.g.floats.len()
+    x.g.hold_pins(x.g.zone, pc)
+    x.conform_held(pc)
+    x.g.held.truncate(ints)
+    x.g.floats.truncate(floats)
+}
+priv fn X.conform_held(mut x: X, pc: u64) {
+    if pc <= x.g.pc || x.g.labels[pc - x.g.start] == BACK || x.g.starts_region(pc) {
+        for h in x.g.held { if h.owed && x.g.live.at(pc, h.slot) { x.write(h.reg, h.slot) } }
+        for h in x.g.floats { if h.owed && x.g.live.at(pc, h.slot) { x.write_float(h.reg, h.slot) } }
+        return
+    }
+    let k = x.g.waiting[pc - x.g.start]
+    if k == 0 {
+        // One slot for each register, as others may have to load it. What is owed comes first.
+        let first = x.g.kept.len()
+        for owed in [true, false] {
+            for h in x.g.held {
+                if h.owed != owed || !x.g.live.at(pc, h.slot) { continue }
+                if !in_use(x.g.kept, first, h.reg) { x.g.kept.push(h) } else if owed { x.write(h.reg, h.slot) }
+            }
+        }
+        let middle = x.g.kept.len()
+        for owed in [true, false] {
+            for h in x.g.floats {
+                if h.owed != owed || !x.g.live.at(pc, h.slot) { continue }
+                if !in_use(x.g.kept, middle, h.reg) { x.g.kept.push(h) } else if owed { x.write_float(h.reg, h.slot) }
+            }
+        }
+        x.g.states.push(State { first, ints: middle - first, middle, floats: x.g.kept.len() - middle })
+        x.g.waiting[pc - x.g.start] = lo(x.g.states.len())
+        return
+    }
+    let t = x.g.states[k.to_u64() - 1]
+    // First all that goes to the frame, then what comes from it. See `Gen.conform_held`.
+    for h in x.g.held {
+        if !h.owed || !x.g.live.at(pc, h.slot) { continue }
+        let taken = takes(mut x.g.kept, t.first, t.ints, h)
+        if !taken || x.g.lacks(t, h) { x.write(h.reg, h.slot) }
+    }
+    for h in x.g.floats {
+        if !h.owed || !x.g.live.at(pc, h.slot) { continue }
+        let taken = takes(mut x.g.kept, t.middle, t.floats, h)
+        if !taken || x.g.lacks(t, h) { x.write_float(h.reg, h.slot) }
+    }
+    t.ints = common(mut x.g.kept, t.first, t.ints, x.g.held)
+    t.floats = common(mut x.g.kept, t.middle, t.floats, x.g.floats)
+    x.g.states[k.to_u64() - 1] = t
+    let ints: Vec<Held> = []
+    let floats: Vec<Held> = []
+    for i in t.first..t.first + t.ints {
+        let h = x.g.kept[i]
+        if !h.owed || has(x.g.held, h) { continue }
+        ints.push(h)
+        // What a load or another register gives may have more than 32 bits.
+        x.g.kept[i].kind = FULL
+    }
+    for i in t.middle..t.middle + t.floats { if x.g.kept[i].owed && !has(x.g.floats, x.g.kept[i]) { floats.push(x.g.kept[i]) } }
+    x.bring(ints, floats)
+}
+/// See `Gen.bring`.
+priv fn X.bring(mut x: X, ints: [Held], floats: [Held]) {
+    let moves: Vec<Move> = []
+    let halves: Vec<u32> = []
+    let loads: Vec<Held> = []
+    for h in ints {
+        let found = false
+        for o in x.g.held {
+            if found || o.slot != h.slot || (o.kind == LOW && h.kind != LOW) { continue }
+            found = true
+            moves.push(Move { from: o.reg, to: h.reg })
+            if h.kind == LOW && o.kind == FULL { halves.push(h.reg) }
+        }
+        if !found { loads.push(h) }
+    }
+    x.move_all(mut moves, false)
+    for r in halves { x.copy_low(r, r) }
+    for h in loads { if h.kind == LOW { x.read_low(h.reg, h.slot) } else { x.read(h.reg, h.slot) } }
+    loads.clear()
+    for h in floats {
+        let found = false
+        for o in x.g.floats {
+            if found || o.slot != h.slot { continue }
+            found = true
+            moves.push(Move { from: o.reg, to: h.reg })
+        }
+        if !found { loads.push(h) }
+    }
+    x.move_all(mut moves, true)
+    for h in loads { x.read_float(h.reg, h.slot) }
+}
+/// See `Gen.bring_back`.
+priv fn X.bring_back(mut x: X, pc: u64) -> bool {
+    let k = x.g.waiting[pc - x.g.start]
+    if k == 0 || k == NO_STATE { return false }
+    let before = x.here()
+    let had = x.g.held.len()
+    let had_floats = x.g.floats.len()
+    if x.g.leaves(pc) { x.g.hold_pins(x.g.zone, pc) }
+    let t = x.g.states[k.to_u64() - 1]
+    let ints: Vec<Held> = []
+    let floats: Vec<Held> = []
+    for i in t.first..t.first + t.ints { ints.push(x.g.kept[i]) }
+    for i in t.middle..t.middle + t.floats { floats.push(x.g.kept[i]) }
+    x.bring(ints, floats)
+    x.g.held.truncate(had)
+    x.g.floats.truncate(had_floats)
+    x.here() != before
+}
+/// See `Gen.meet`.
+priv fn X.meet(mut x: X, pc: u64, falls: bool) {
+    if falls { x.conform(pc) }
+    x.forget()
+    let k = x.g.waiting[pc - x.g.start]
+    if k == 0 { return }
+    let t = x.g.states[k.to_u64() - 1]
+    for i in t.first..t.first + t.ints { x.g.held.push(x.g.kept[i]) }
+    for i in t.middle..t.middle + t.floats { x.g.floats.push(x.g.kept[i]) }
+}
+/// See `Gen.away`.
+priv fn X.away(mut x: X) {
+    x.write_back(x.g.zone, x.g.pc)
+    x.g.saw(NO_SLOT, false, AS_EITHER)
+    x.g.outside = true
+}
+/// Leaves the instruction to the interpreter if the condition holds.
+priv fn X.leave_if(mut x: X, cond: u32) {
+    x.jumps(cond)
+    let first = lo(x.g.owing.len())
+    for h in x.g.held { if h.owed && x.g.live.at(x.g.pc, h.slot) { x.g.owing.push(h) } }
+    for h in x.g.floats { if h.owed && x.g.live.at(x.g.pc, h.slot) { x.g.owing.push(Held { slot: h.slot, reg: h.reg + 32 }) } }
+    x.g.exits.push(Fix { at: x.here(), pc: x.g.pc, how: 0, zone: x.g.zone, first, owes: lo(x.g.owing.len()) - first })
+    x.word32(0)
+}
+/// Leaves the instruction to the interpreter. The next one can be entered.
+priv fn X.step(mut x: X) {
+    x.flush(x.g.pc)
+    x.away()
+    x.constant(RCX, x.g.pc)
+    x.goes_to(AT_LEAVE)
+    x.forget()
+}
+/// A jump to a place that is known.
+priv fn X.goes_to(mut x: X, to: u64) {
+    x.byte(0xe9)
+    x.word32(x_far(x.here(), to))
+}
+/// Places what the branches of `exits` go to: for each instruction with exits, code that writes what the frame needs and
+/// gives its pc. Those of a region that follow each other share the code that writes the pins back.
+priv fn X.place_exits(mut x: X) {
+    let common: u64 = 0
+    let zone: u32 = 0
+    for k in 0..x.g.exits.len() {
+        let e = x.g.exits[k]
+        if e.how == DEEP {
+            let here = x.here()
+            x.reach(e.at, here)
+            // lea rcx, [rip + distance]
+            x.byte(0x48)
+            x.byte(0x8d)
+            x.byte(0x0d)
+            x.word32(x_far(x.here(), e.at + 4))
+            x.goes_to(AT_DEEP)
+            continue
+        }
+        if e.how == AT_START {
+            // The frame doesn't have the arguments.
+            let here = x.here()
+            x.reach(e.at, here)
+            for r in 0..lo(ARGUMENTS) { if e.owes >> r & 1 != 0 { x.write(X_ARGUMENT + r, r) } }
+            x.constant(RCX, e.pc)
+            x.goes_to(AT_LEAVE_START)
+            continue
+        }
+        if e.zone != 0 && e.zone != zone {
+            zone = e.zone
+            common = x.here()
+            x.write_back(zone, ALL)
+            x.goes_to(AT_LEAVE)
+        }
+        // What the frame doesn't have only gets less in an instruction.
+        let same = k > 0 && x.g.exits[k - 1].how == 0 && x.g.exits[k - 1].pc == e.pc && x.g.exits[k - 1].owes == e.owes
+        if same {
+            x.patch(e.at, x_far(e.at, x.g.exits[k - 1].at))
+            x.g.exits[k].at = x.g.exits[k - 1].at
+            continue
+        }
+        let here = x.here()
+        x.reach(e.at, here)
+        for i in e.first..e.first + e.owes {
+            let h = x.g.owing[i]
+            if h.reg >= 32 { x.write_float(h.reg - 32, h.slot) } else { x.write(h.reg, h.slot) }
+        }
+        x.constant(RCX, e.pc)
+        x.goes_to(if e.zone == 0 { AT_LEAVE } else { common })
+        // From here on it is the place of the code, for `same`.
+        x.g.exits[k].at = here
+    }
+    x.g.exits.clear()
+    x.g.owing.clear()
+    for i in 0..x.g.edges.len() {
+        let e = x.g.edges[i]
+        let here = x.here()
+        for k in e.first..e.first + e.owes { x.code.push(x.ways[k]) }
+        if e.how == ADDRESS { x.patch(e.at, lo(here)) } else { x.reach(e.at, here) }
+        // These go forward, so never to the start of the region that they are in.
+        x.jumps(X_NONE)
+        x.g.fixes.push(Fix { at: x.here(), pc: e.pc, how: if x.g.starts_region(e.pc) { FAR_JUMP + INTO } else { FAR_JUMP } })
+        x.word32(0)
+    }
+    x.g.edges.clear()
+    x.ways.clear()
+}
+/// See `Gen.aside`.
+priv fn X.aside(mut x: X, start: u64) -> bool {
+    let from = start - x.g.base
+    let n = x.code.len() - from
+    for i in 0..n { x.ways.push(x.code[from + i]) }
+    x.code.truncate(from)
+    n != 0
+}
+/// Uses up fuel for a branch or a call.
+priv fn X.burn(mut x: X, n: u32) { x.with(5, FUEL_LEFT, n.to_i64(), true) }
+
+/// See `Gen.jump`.
+priv fn X.jump(mut x: X, to: u64) {
+    if to <= x.g.pc {
+        x.conform(to)
+        x.burn(1)
+        let k = x.g.waiting[to - x.g.start]
+        if k != 0 && k != NO_STATE {
+            x.leave_if(X_L)
+            let _ = x.bring_back(to)
+            x.jumps(X_NONE)
+            return x.fix(FAR_JUMP, to)
+        }
+        x.jumps(X_GE)
+        x.fix(FAR_JUMP, to)
+        return x.leave_if(X_NONE)
+    }
+    if x.g.costs(to) {
+        x.burn(1)
+        x.leave_if(X_L)
+    }
+    x.conform(to)
+    x.jumps(X_NONE)
+    x.fix(FAR_JUMP, to)
+}
+/// A jump if the condition holds.
+priv fn X.branch(mut x: X, cond: u32, to: u64) {
+    let from = x.here()
+    if !x.g.costs(to) {
+        let first = lo(x.ways.len())
+        x.conform(to)
+        let way = x.aside(from)
+        x.jumps(cond)
+        if !way { return x.fix(FAR_JUMP, to) }
+        x.g.edges.push(Fix { at: x.here(), pc: to, how: FAR_JUMP, first, owes: lo(x.ways.len()) - first })
+        return x.word32(0)
+    }
+    x.jumps(cond ^ 1)
+    let over = x.here()
+    x.word32(0)
+    x.jump(to)
+    let end = x.here()
+    x.reach(over, end)
+}
+
+// ---- calls ----
+
+/// rax = the link, see `pc_mask`. A call of `size` bytes has to follow, and then `land`. The frame goes up to slot a.
+priv fn X.link(mut x: X, pc: u64, a: u32, size: u64) {
+    x.with(0, RBX, a.to_i64() * 8, true)
+    // The link has the place after the call in words, so that has to be a multiple of 4.
+    let after = x.here() + 10 + size
+    x.nothing((4 - after % 4) % 4)
+    let v = pc | (x.here() + 10 + size) / 4 << 24 | a.to_u64() << 48
+    x.byte(0x48)
+    x.byte(0xb8)
+    x.word32(lo(v))
+    x.word32(lo(v >> 32))
+}
+/// See `Gen.land`. The code from outside in recognizes this by its first three bytes, which no other code there has.
+priv fn X.land(mut x: X, pc: u64, a: u32, result: u8) {
+    x.forget()
+    x.g.at[pc - x.g.start] = lo(x.here())
+    x.g.landed = true
+    x.op(true, 0x81, 5, reg(RBX))
+    x.word32(a * 8)
+    if x.g.pin(a) != NO_PIN { return }
+    if result == IN_INT { x.g.held.push(Held { slot: a, reg: X_ARGUMENT }) }
+    if result == IN_FLOAT { x.g.floats.push(Held { slot: a, reg: 0 }) }
+}
+priv const LANDS: u64 = 7
+/// Where the code at `at` goes on after a landing.
+priv fn X.landed_at(x: X, at: u32) -> u64 {
+    let i = at.to_u64() - x.g.base
+    if x.code[i] == 0x48 && x.code[i + 1] == 0x81 && x.code[i + 2] == 0xeb { at.to_u64() + LANDS } else { at.to_u64() }
+}
+/// See `Gen.flush_call`.
+priv fn X.flush_call(mut x: X, t: Sig, a: u32) {
+    let which = in_registers(t)
+    for i in 0..x.g.held.len() {
+        let h = x.g.held[i]
+        if !h.owed || !x.g.live.at(x.g.pc, h.slot) { continue }
+        if h.slot >= a && h.slot < a + lo(ARGUMENTS) && which >> (h.slot - a) & 1 != 0 { continue }
+        x.pay(i)
+    }
+    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && x.g.live.at(x.g.pc, x.g.floats[i].slot) { x.pay_float(i) } }
+}
+/// See `Gen.arguments`. Uses rax.
+priv fn X.arguments(mut x: X, t: Sig, a: u32) {
+    let which = in_registers(t)
+    // For each: the register that has it, or one of these.
+    let done: u32 = 100
+    let frame: u32 = 101
+    let from: [u32; 4] = [done, done, done, done]
+    for i in 0..ARGUMENTS {
+        if which >> lo(i) & 1 == 0 { continue }
+        let slot = a + lo(i)
+        from[i] = frame
+        let p = x.g.pin(slot)
+        if p < 32 { from[i] = p }
+        for h in x.g.held { if h.slot == slot && (h.kind != LOW || t.params[i] == I32) { from[i] = h.reg } }
+    }
+    loop {
+        let left = false
+        let moved = false
+        for i in 0..ARGUMENTS {
+            let r = X_ARGUMENT + lo(i)
+            if from[i] == r { from[i] = done }
+            if from[i] == done { continue }
+            let needed = false
+            for k in 0..ARGUMENTS { if k != i && from[k] == r { needed = true } }
+            if needed {
+                left = true
+                continue
+            }
+            if from[i] == frame {
+                x.g.saw(a + lo(i), false, AS_INT)
+                x.read(r, a + lo(i))
+            } else { x.move_int(r, from[i]) }
+            from[i] = done
+            moved = true
+        }
+        if !left { return }
+        // They go around in a circle.
+        if !moved {
+            for i in 0..ARGUMENTS {
+                if from[i] != done {
+                    x.move_int(RAX, from[i])
+                    from[i] = RAX
+                    break
+                }
+            }
+        }
+    }
+}
+
+// ---- memory ----
+
+/// The register that has the address in the lower half of r and 0 above it: r if it is `short`, or rax.
+priv fn X.address(mut x: X, r: u32, short: bool) -> u32 {
+    if short { return r }
+    x.copy_low(RAX, r)
+    RAX
+}
+/// `value` of a store: the number that `access` has. For a load: whether it is to a floating-point register.
+priv const NUMBER: u32 = 100
+/// The load or store `op`, one of those that `plain` gives, of slot a. The address without the offset is in the lower half
+/// of r, and the upper half is 0 if `short`. The accesses after this one may go up to `far` from there. For a store,
+/// `value` is the register, or a float's and 32 more, or NUMBER for the number n.
+priv fn X.access(mut x: X, op: u8, r: u32, short: bool, offset: u64, far: u64, a: u32, value: u32, n: u64) {
+    let size = size_of(op)
+    // rax has a sum that is only for this instruction.
+    let known = r != RAX && offset + size <= x.g.safe[r]
+    let i = x.address(r, short)
+    if !known {
+        if far < 0x8000_0000 { x.op(true, 0x8d, RCX, at(i, far.to_i64())) } else {
+            x.constant(RCX, far)
+            x.op(true, 0x03, RCX, reg(i))
+        }
+        x.op(true, 0x3b, RCX, at(RBP, B_MEMORY))
+        x.leave_if(X_A)
+        if r != RAX { x.g.safe[r] = std.num.max(x.g.safe[r], far) }
+    }
+    let l = sum(MEMORY_START, i, 0, offset.to_i64())
+    if offset >= 0x8000_0000 {
+        x.constant(RCX, offset)
+        x.op(true, 0x03, RCX, reg(i))
+        l = sum(MEMORY_START, RCX, 0, 0)
+    }
+    if op >= 0x36 {
+        if value == NUMBER {
+            match op {
+                0x36 => x.op(false, 0xc7, 0, l)
+                0x37 => x.op(true, 0xc7, 0, l)
+                _ => {
+                    x.op(false, 0xc6, 0, l)
+                    return x.byte(lo(n))
+                }
+            }
+            return x.word32(lo(n))
+        }
+        if value >= 32 { return if size == 8 { x.vex(1, 1, false, 0xd6, value - 32, 0, l) } else { x.vex(2, 1, false, 0x11, value - 32, 0, l) } }
+        return match op {
+            0x36 => x.op(false, 0x89, value, l)
+            0x37 => x.op(true, 0x89, value, l)
+            0x3a => x.any(0, false, 0x88, value, l, true)
+            _ => x.any(0x66, false, 0x89, value, l, false)
+        }
+    }
+    if value == 1 {
+        let d = x.dest_float(a)
+        if size == 8 { x.vex(2, 1, false, 0x7e, d, 0, l) } else { x.vex(2, 1, false, 0x10, d, 0, l) }
+        return x.set_float(a, d)
+    }
+    let d = x.dest(a)
+    match op {
+        0x28 => x.op(false, 0x8b, d, l)
+        0x29 => x.op(true, 0x8b, d, l)
+        0x2c => x.op(false, 0x0fbe, d, l)
+        0x2d => x.op(false, 0x0fb6, d, l)
+        0x2e => x.op(false, 0x0fbf, d, l)
+        0x2f => x.op(false, 0x0fb7, d, l)
+        0x30 => x.op(true, 0x0fbe, d, l)
+        0x32 => x.op(true, 0x0fbf, d, l)
+        _ => x.op(true, 0x63, d, l)
+    }
+    x.set(a, d, if op == 0x29 || op == 0x30 || op == 0x32 || op == 0x34 { FULL } else { CLEAN })
+}
+/// The same with the address in slot b.
+priv fn X.access_at(mut x: X, code: [u64], end: u64, op: u8, b: u32, offset: u64, a: u32, value: u32, n: u64) {
+    let r = x.low(b)
+    let more = offset + size_of(op)
+    let far = more
+    if more > x.g.safe[r] {
+        let (f, _) = x.g.farthest(code, end, b, more, 0)
+        far = f
+    }
+    x.access(op, r, x.is_short(b, r), offset, far, a, value, n)
+}
+/// See `Gen.close`.
+priv fn X.close(mut x: X, code: [u64], end: u64, b: u32, more: u64, n: u64) -> bool {
+    if more <= x.g.safe[x.low(b)] { return true }
+    let (_, low) = x.g.farthest(code, end, b, more, n)
+    low < CLOSE
+}
+/// The register with a value to store.
+priv fn X.stored(mut x: X, op: u8, a: u32) -> u32 {
+    if op == 0x36 || op == 0x37 {
+        let p = x.g.pin(a)
+        if p >= 32 && p != NO_PIN { return p }
+        for h in x.g.floats {
+            if h.slot == a {
+                x.g.busy_floats |= 1 << h.reg
+                return h.reg + 32
+            }
+        }
+    }
+    x.of(a, op == 0x37)
+}
+
+// ---- arithmetic ----
+
+/// a = b op c, for the operations 0x46 to 0x5a and 0x6a to 0x8a.
+priv fn X.integer(mut x: X, op: u8, a: u32, b: u32, c: u32) {
+    let compares = op <= 0x5a
+    let wide = (op >= 0x51 && op <= 0x5a) || (op >= 0x71 && op <= 0x73) || op >= 0x79
+    let p = x.of(b, wide)
+    let right = x.g.right
+    x.g.right = .None
+    if compares {
+        if right is .Some(v) { x.compare(p, if wide { sl(v) } else { si(v).to_i64() }, wide) } else {
+            let q = x.of(c, wide)
+            x.op(wide, 0x3b, p, reg(q))
+        }
+        return x.flag(a, X_CONDITIONS[if wide { op - 0x51 } else { op - 0x46 }])
+    }
+    // The number of the operation for 32 bits.
+    let k = if op >= 0x7c { op - 0x12 } else { op }
+    if right is .Some(v) {
+        if x.with_right(k, wide, a, b, p, v) { return }
+        x.constant(RCX, if wide { v } else { v & 0xffff_ffff })
+    }
+    let q = if right is .Some(_) { RCX } else { x.of(c, wide) }
+    let clean = !wide || (op >= 0x71 && op <= 0x73 && x.g.is_clean(b, p) && (if right is .Some(v) { v >> 32 == 0 } else { x.g.is_clean(c, q) }))
+    let kind = if clean { CLEAN } else { FULL }
+    if k >= 0x6d && k <= 0x70 {
+        if right is .None {
+            x.op(wide, 0x85, q, reg(q))
+            x.leave_if(X_E)
+            if k == 0x6d {
+                // The one that overflows: the smallest number by -1. -1 is rare, so the interpreter gets all of them.
+                x.with(7, q, -1, wide)
+                x.leave_if(X_E)
+            }
+        }
+        let d = x.dest(a)
+        let signed = k == 0x6d || k == 0x6f
+        let over: u64 = 0
+        if k == 0x6f && right is .None {
+            // The processor has a fault for the smallest number by -1. The rest of everything by -1 is 0.
+            x.with(7, q, -1, wide)
+            let divides = x.skip(X_NE)
+            x.op(false, 0x31, RDX, reg(RDX))
+            over = x.skip(X_NONE)
+            x.ends(divides)
+        }
+        if wide { x.move_int(RAX, p) } else { x.copy_low(RAX, p) }
+        if signed {
+            if wide { x.byte(0x48) }
+            x.byte(0x99)
+        } else { x.op(false, 0x31, RDX, reg(RDX)) }
+        x.op(wide, 0xf7, if signed { 7 } else { 6 }, reg(q))
+        if over != 0 { x.ends(over) }
+        x.move_int(d, if k <= 0x6e { RAX } else { RDX })
+        return x.set(a, d, kind)
+    }
+    let d = x.dest(a)
+    match k {
+        0x6a => if d != p && d != q { x.op(wide, 0x8d, d, sum(p, q, 0, 0)) } else { x.both(0x03, d, p, q, wide, true) }
+        0x6b => x.both(0x2b, d, p, q, wide, false)
+        0x6c => x.both(0x0faf, d, p, q, wide, true)
+        0x71 => x.both(0x23, d, p, q, true, true)
+        0x72 => x.both(0x0b, d, p, q, true, true)
+        0x73 => x.both(0x33, d, p, q, true, true)
+        // shlx, sarx, shrx: they take the count's lower bits as WebAssembly does.
+        0x74 => x.vex(1, 2, wide, 0xf7, d, q, reg(p))
+        0x75 => x.vex(2, 2, wide, 0xf7, d, q, reg(p))
+        0x76 => x.vex(3, 2, wide, 0xf7, d, q, reg(p))
+        _ => {
+            x.copy_low(RCX, q)
+            if d != p { x.move_int(d, p) }
+            x.op(wide, 0xd3, if k == 0x77 { 0 } else { 1 }, reg(d))
+        }
+    }
+    x.set(a, d, kind)
+}
+/// The operation `k` with the number v on its right, for those that have a form for it. False for the others.
+priv fn X.with_right(mut x: X, k: u8, wide: bool, a: u32, b: u32, p: u32, v: u64) -> bool {
+    let n = if wide { sl(v) } else { si(v).to_i64() }
+    match k {
+        0x6a | 0x6b => {
+            let by = if k == 0x6a { n } else if n == std.i64.MIN { return false } else { -n }
+            if !fits(by) { return false }
+            let d = x.dest(a)
+            x.add(d, p, by, wide)
+            x.set(a, d, if wide { FULL } else { CLEAN })
+        }
+        0x6c => {
+            if !fits(n) { return false }
+            let d = x.dest(a)
+            x.op(wide, 0x69, d, reg(p))
+            x.word32(lo(ul(n)))
+            x.set(a, d, if wide { FULL } else { CLEAN })
+        }
+        0x71 | 0x72 | 0x73 => {
+            // An and with 32 bits clears the upper half.
+            let half = k == 0x71 && v >> 32 == 0
+            if !half && !fits(n) { return false }
+            let clean = v >> 32 == 0 && (k == 0x71 || x.g.is_clean(b, p))
+            let d = x.dest(a)
+            if d != p { x.move_int(d, p) }
+            x.with(if k == 0x71 { 4 } else if k == 0x72 { 1 } else { 6 }, d, if half { si(v).to_i64() } else { n }, !half)
+            x.set(a, d, if clean { CLEAN } else { FULL })
+        }
+        0x6e | 0x70 => {
+            // Only powers of two.
+            let u = if wide { v } else { v & 0xffff_ffff }
+            if u & (u - 1) != 0 || !fits(sl(u)) { return false }
+            let d = x.dest(a)
+            if wide { if d != p { x.move_int(d, p) } } else { x.copy_low(d, p) }
+            if k == 0x6e { if u > 1 { x.shift(5, d, lo(std.u64.trailing_zeros(u)), wide) } } else { x.with(4, d, sl(u) - 1, wide) }
+            x.set(a, d, if wide { FULL } else { CLEAN })
+        }
+        _ => return false
+    }
+    true
+}
+priv fn X.flag(mut x: X, a: u32, cond: u32) {
+    let d = x.dest(a)
+    x.flag_from = x.here()
+    x.any(0, false, 0x0f90 | cond, 0, reg(d), true)
+    x.any(0, false, 0x0fb6, d, reg(d), true)
+    x.flag_to = x.here()
+    x.flag_cond = cond
+    x.flag_reg = d
+    x.set(a, d, CLEAN)
+}
+/// The condition that slot b has just been set to, or X_NONE. The flags have it still. If nothing needs the number, which
+/// `dead` says, it isn't made any more.
+priv fn X.flagged(mut x: X, b: u32, dead: bool) -> u32 {
+    if x.g.labels[x.g.pc - x.g.start] != 0 || x.g.landed || x.here() != x.flag_to { return X_NONE }
+    let has = x.g.pin(b) == x.flag_reg
+    for h in x.g.held { if h.slot == b && h.reg == x.flag_reg { has = true } }
+    if !has { return X_NONE }
+    if dead {
+        x.code.truncate(x.flag_from - x.g.base)
+        drop_slot(mut x.g.held, b)
+        x.flag_to = 0
+    }
+    x.flag_cond
+}
+/// a = b op the number n, for OP_IMM32 and OP_IMM64: `k` is which of the eight.
+priv fn X.with_number(mut x: X, k: u8, wide: bool, a: u32, b: u32, n: i64) {
+    let p = x.of(b, wide)
+    let d = x.dest(a)
+    let kind = if wide { FULL } else { CLEAN }
+    match k {
+        0 => x.add(d, p, n, wide)
+        1 => {
+            x.op(wide, 0x69, d, reg(p))
+            x.word32(lo(ul(n)))
+        }
+        _ => {
+            if wide { if d != p { x.move_int(d, p) } } else if d != p { x.copy_low(d, p) }
+            match k {
+                2 => x.with(4, d, n, wide)
+                3 => x.with(1, d, n, wide)
+                4 => x.with(6, d, n, wide)
+                _ => {
+                    let s = lo(ul(n)) & (if wide { 63 } else { 31 })
+                    // A shift by 0 doesn't change the register, not even its upper half.
+                    if s == 0 { if !wide { x.copy_low(d, d) } } else { x.shift(if k == 5 { 4 } else if k == 6 { 7 } else { 5 }, d, s, wide) }
+                }
+            }
+            if wide && k == 2 && n >= 0 { kind = CLEAN }
+        }
+    }
+    x.set(a, d, kind)
+}
+/// a = op b, for what has one operand that is an integer.
+priv fn X.unary(mut x: X, op: u8, a: u32, b: u32) {
+    let wide = op == 0x50 || (op >= 0x79 && op <= 0x7b) || op == 0x99 || op == 0x9a
+    if (op == 0x8b || op == 0x8c || op == 0x99 || op == 0x9a) && x.g.has_float(b) {
+        // The sign, with a number of ones.
+        let f = x.float(b)
+        let d = x.dest_float(a)
+        // The upper half of a number of 32 bits stays 0.
+        if op == 0x8b {
+            x.shift_floats(0x72, 6, d, f, 1)
+            x.shift_floats(0x72, 2, d, d, 1)
+            return x.set_float(a, d)
+        }
+        x.vex(1, 1, false, 0x76, 15, 15, reg(15))
+        if op == 0x99 { x.shift_floats(0x73, 2, 15, 15, 1) } else { x.shift_floats(0x73, 6, 15, 15, 63) }
+        if op == 0x8c { x.shift_floats(0x73, 2, 15, 15, 32) }
+        x.vex(0, 1, false, if op == 0x99 { 0x54 } else { 0x57 }, d, f, reg(15))
+        return x.set_float(a, d)
+    }
+    let p = x.of(b, wide)
+    if op == 0x45 || op == 0x50 {
+        x.compare(p, 0, wide)
+        return x.flag(a, X_E)
+    }
+    let d = x.dest(a)
+    let kind = CLEAN
+    match op {
+        0x67 | 0x79 => x.any(0xf3, wide, 0x0fbd, d, reg(p), false)
+        0x68 | 0x7a => x.any(0xf3, wide, 0x0fbc, d, reg(p), false)
+        0x69 | 0x7b => x.any(0xf3, wide, 0x0fb8, d, reg(p), false)
+        0x8b | 0x8c => {
+            x.copy_low(d, p)
+            x.op(false, 0x81, if op == 0x8b { 4 } else { 6 }, reg(d))
+            x.word32(if op == 0x8b { 0x7fff_ffff } else { 0x8000_0000 })
+        }
+        0x99 | 0x9a => {
+            // btr and btc
+            if d != p { x.move_int(d, p) }
+            x.op(true, 0x0fba, if op == 0x99 { 6 } else { 7 }, reg(d))
+            x.byte(63)
+            kind = FULL
+        }
+        0xa7 => x.copy_low(d, p)
+        0xc0 => x.any(0, false, 0x0fbe, d, reg(p), true)
+        0xc1 => x.op(false, 0x0fbf, d, reg(p))
+        _ => {
+            x.op(true, if op == 0xc2 { 0x0fbe } else if op == 0xc3 { 0x0fbf } else { 0x63 }, d, reg(p))
+            kind = FULL
+        }
+    }
+    x.set(a, d, kind)
+}
+/// d = the parts of f, of 64 bits for 0x73 and of 32 for 0x72, shifted by n bits: `k` is 2 to the right, 6 to the left.
+priv fn X.shift_floats(mut x: X, op: u32, k: u32, d: u32, f: u32, n: u32) {
+    x.vex(1, 1, false, op, k, d, reg(f))
+    x.byte(n)
+}
+/// a = b or c, whichever is less or greater. With a NaN, and for 0 and -0, the processor's own instructions differ.
+priv fn X.extreme(mut x: X, least: bool, double: bool, d: u32, p: u32, q: u32) {
+    let kind: u32 = if double { 3 } else { 2 }
+    let both: u32 = if double { 1 } else { 0 }
+    x.vex(both, 1, false, 0x2e, p, 0, reg(q))
+    let differ = x.skip(X_NE)
+    let nan = x.skip(X_P)
+    x.vex(both, 1, false, if least { 0x56 } else { 0x54 }, d, p, reg(q))
+    let done = x.skip(X_NONE)
+    x.ends(nan)
+    x.vex(kind, 1, false, 0x58, d, p, reg(q))
+    let summed = x.skip(X_NONE)
+    x.ends(differ)
+    x.vex(kind, 1, false, if least { 0x5d } else { 0x5f }, d, p, reg(q))
+    x.ends(done)
+    x.ends(summed)
+}
+/// The operations with floating-point operands or results.
+priv fn X.floating(mut x: X, op: u8, a: u32, b: u32, c: u32) {
+    if op <= 0x66 {
+        let double = op >= 0x61
+        let p = x.float(b)
+        let q = x.float(c)
+        let k = (op - 0x5b) % 6
+        if k < 2 {
+            // Two conditions with a NaN, so this makes the number without the flags.
+            x.vex(if double { 3 } else { 2 }, 1, false, 0xc2, 14, p, reg(q))
+            x.byte(if k == 0 { 0 } else { 4 })
+            let d = x.dest(a)
+            x.vex(1, 1, false, 0x7e, 14, 0, reg(d))
+            x.with(4, d, 1, false)
+            return x.set(a, d, CLEAN)
+        }
+        // With a NaN these conditions don't hold.
+        let turned = k == 2 || k == 4
+        x.vex(if double { 1 } else { 0 }, 1, false, 0x2e, if turned { q } else { p }, 0, reg(if turned { p } else { q }))
+        return x.flag(a, if k <= 3 { X_A } else { X_AE })
+    }
+    if op >= 0xb2 && op != 0xb6 && op != 0xbb {
+        let wide = op == 0xb4 || op == 0xb5 || op == 0xb9 || op == 0xba
+        let unsigned = op == 0xb3 || op == 0xb5 || op == 0xb8 || op == 0xba
+        let kind: u32 = if op >= 0xb7 { 3 } else { 2 }
+        let p = x.of(b, wide)
+        let d = x.dest_float(a)
+        x.vex(0, 1, false, 0x57, 15, 15, reg(15))
+        if unsigned && !wide {
+            x.copy_low(RAX, p)
+            x.vex(kind, 1, true, 0x2a, d, 15, reg(RAX))
+        } else if unsigned {
+            // From 1 << 63 on: half of it, which keeps whether a bit was lost, and then twice that.
+            x.op(true, 0x85, p, reg(p))
+            let large = x.skip(X_S)
+            x.vex(kind, 1, true, 0x2a, d, 15, reg(p))
+            let done = x.skip(X_NONE)
+            x.ends(large)
+            x.move_int(RAX, p)
+            x.copy_low(RCX, p)
+            x.shift(5, RAX, 1, true)
+            x.with(4, RCX, 1, false)
+            x.op(true, 0x0b, RAX, reg(RCX))
+            x.vex(kind, 1, true, 0x2a, d, 15, reg(RAX))
+            x.vex(kind, 1, false, 0x58, d, d, reg(d))
+            x.ends(done)
+        } else { x.vex(kind, 1, wide, 0x2a, d, 15, reg(p)) }
+        return x.set_float(a, d)
+    }
+    let p = x.float(b)
+    if op == 0xb6 || op == 0xbb {
+        let d = x.dest_float(a)
+        if op == 0xb6 {
+            // The rest of the register comes from xmm15.
+            x.vex(0, 1, false, 0x57, 15, 15, reg(15))
+            x.vex(3, 1, false, 0x5a, d, 15, reg(p))
+        } else { x.vex(2, 1, false, 0x5a, d, p, reg(p)) }
+        return x.set_float(a, d)
+    }
+    let double = op >= 0x99
+    let k = if double { op - 0x99 } else { op - 0x8b }
+    let kind: u32 = if double { 3 } else { 2 }
+    let q = if k >= 7 { x.float(c) } else { p }
+    let d = x.dest_float(a)
+    match k {
+        2 | 3 | 4 | 5 => {
+            x.vex(1, 3, false, if double { 0x0b } else { 0x0a }, d, p, reg(p))
+            // Up, down, to 0, to the nearest.
+            x.byte(if k == 2 { 10 } else if k == 3 { 9 } else if k == 4 { 11 } else { 8 })
+        }
+        6 => x.vex(kind, 1, false, 0x51, d, p, reg(p))
+        7 => x.vex(kind, 1, false, 0x58, d, p, reg(q))
+        8 => x.vex(kind, 1, false, 0x5c, d, p, reg(q))
+        9 => x.vex(kind, 1, false, 0x59, d, p, reg(q))
+        10 => x.vex(kind, 1, false, 0x5e, d, p, reg(q))
+        11 => x.extreme(true, double, d, p, q)
+        _ => x.extreme(false, double, d, p, q)
+    }
+    x.set_float(a, d)
+}
+/// The conversions to integers, those that trap and those that don't. What doesn't fit is rare and left to the
+/// interpreter: the processor gives the smallest number for it.
+priv fn X.convert(mut x: X, double: bool, long: bool, unsigned: bool, a: u32, b: u32) {
+    let p = x.float(b)
+    x.vex(if double { 3 } else { 2 }, 1, long || unsigned, 0x2c, RAX, 0, reg(p))
+    if unsigned && !long {
+        x.copy_low(RCX, RAX)
+        x.op(true, 0x3b, RCX, reg(RAX))
+        x.leave_if(X_NE)
+    } else if unsigned {
+        x.op(true, 0x85, RAX, reg(RAX))
+        x.leave_if(X_S)
+    } else {
+        x.with(7, RAX, 1, long)
+        x.leave_if(X_O)
+    }
+    let d = x.dest(a)
+    x.move_int(d, RAX)
+    x.set(a, d, if long { FULL } else { CLEAN })
+}
+
+// ---- functions ----
+
+/// Clears those of the n slots from `first` on that may be read before they are written. Changes rcx, rdx and xmm15.
+priv fn X.clear(mut x: X, first: u32, n: u32) {
+    let count: u32 = 0
+    for i in 0..n { if x.g.live.at(x.g.pc + 1, first + i) { count += 1 } }
+    if count == 0 { return }
+    x.vex(0, 1, false, 0x57, 15, 15, reg(15))
+    if n <= 32 || count <= 16 {
+        let i: u32 = 0
+        while i < n {
+            if !x.g.live.at(x.g.pc + 1, first + i) {
+                i += 1
+                continue
+            }
+            if i + 1 < n && x.g.live.at(x.g.pc + 1, first + i + 1) {
+                x.g.top = std.num.max(x.g.top, first + i + 1)
+                x.vex(0, 1, false, 0x11, 15, 0, slot_at(first + i))
+                i += 2
+            } else {
+                x.write_float(15, first + i)
+                i += 1
+            }
+        }
+        return
+    }
+    x.g.top = std.num.max(x.g.top, first + n - 1)
+    // rcx counts up to 0, from the last pair.
+    if n & 1 != 0 { x.write_float(15, first + n - 1) }
+    let bytes = (n / 2).to_i64() * 16
+    x.op(true, 0x8d, RDX, at(RBX, first.to_i64() * 8 + bytes))
+    x.op(true, 0xc7, 0, reg(RCX))
+    x.word32(lo(ul(-bytes)))
+    let again = x.code.len()
+    x.vex(0, 1, false, 0x11, 15, 0, sum(RDX, RCX, 0, 0))
+    x.with(0, RCX, 16, true)
+    x.byte(0x70 | X_NE)
+    x.byte(lo(ul(again.to_i64() - x.code.len().to_i64() - 1)))
+}
+
+/// The instruction at x.g.pc.
+priv fn X.instruction(mut x: X, m: Module, w: u64, end: u64) {
+    let op = byte_of(w)
+    let a = lo(w >> 16) & 0xffff
+    let b = lo(w >> 32) & 0xffff
+    let c = lo(w >> 48)
+    let n = lo(w >> 32)
+    let pc = x.g.pc
+    let next = if pc + 1 < end { m.code[pc + 1] } else { 0 }
+    x.g.busy = 0
+    x.g.busy_floats = 0
+    x.g.either = false
+    match op {
+        OP_ENTER => {
+            let which = in_registers(m.types[m.funcs[x.g.f]])
+            for i in 0..lo(ARGUMENTS) { if which >> i & 1 != 0 { x.read(X_ARGUMENT + i, i) } }
+            x.g.natives[x.g.f] = lo(x.here())
+            // test esp, 0xff8
+            x.op(false, 0xf7, 0, reg(RSP))
+            x.word32(0xff8)
+            x.jumps(X_E)
+            x.g.exits.push(Fix { at: x.here(), pc, how: DEEP })
+            x.word32(0)
+            x.op(true, 0x8d, RCX, at(RBX, c.to_i64() * 8))
+            x.op(true, 0x3b, RCX, at(RBP, B_END))
+            x.jumps(X_A)
+            x.g.exits.push(Fix { at: x.here(), pc, how: AT_START, owes: which })
+            x.word32(0)
+            x.burn(1 + (b >> 5))
+            x.jumps(X_L)
+            x.g.exits.push(Fix { at: x.here(), pc, how: AT_START, owes: which })
+            x.word32(0)
+            x.write(RAX, a)
+            x.clear(a + 1, b)
+            for i in 0..lo(ARGUMENTS) { if which >> i & 1 != 0 { x.g.held.push(Held { slot: i, reg: X_ARGUMENT + i, owed: true }) } }
+            x.g.next = ARGUMENTS
+        }
+        OP_MOVE => {
+            x.g.either = true
+            let p = x.g.pin(a)
+            if x.g.has_float(b) || (p >= 32 && p != NO_PIN && x.g.pin(b) == NO_PIN) {
+                let r = x.float(b)
+                x.set_float(a, r)
+            } else {
+                let r = x.full(b)
+                let clean = x.g.is_clean(b, r)
+                x.set(a, r, if clean { CLEAN } else { FULL })
+            }
+        }
+        OP_MOVE2 => {
+            let p = x.full(b)
+            let q = x.full(b + 1)
+            if q == x.g.pin(a) {
+                let own = x.take()
+                x.move_int(own, q)
+                q = own
+            }
+            x.set(a, p, FULL)
+            x.set(a + 1, q, FULL)
+        }
+        OP_CONST32 | OP_CONST64 => {
+            let v = if op == OP_CONST32 { n.to_u64() } else { next }
+            if x.g.goes_right(m, pc + length(w), end, a, v) {
+                x.g.right = .Some(v)
+                return
+            }
+            let r = x.dest(a)
+            if v == 0 { x.op(false, 0x31, r, reg(r)) } else { x.constant(r, v) }
+            x.set(a, r, if v >> 32 == 0 { CLEAN } else { FULL })
+        }
+        // One to the next instruction only uses up fuel.
+        OP_JUMP => if n.to_u64() != pc + 1 || !x.g.small { x.jump(n.to_u64()) }
+        OP_BR_IF | OP_BR_UNLESS => {
+            let to = n.to_u64()
+            let dead = !x.g.live.at(pc + 1, a) && !x.g.live.at(to, a)
+            let flags = x.flagged(a, dead)
+            if flags != X_NONE { return x.branch(if op == OP_BR_IF { flags } else { flags ^ 1 }, to) }
+            let r = x.low(a)
+            x.compare(r, 0, false)
+            x.branch(if op == OP_BR_IF { X_NE } else { X_E }, to)
+        }
+        OP_BR_TABLE => {
+            let r = x.low(a)
+            x.flush(pc)
+            x.burn(1)
+            x.leave_if(X_L)
+            x.copy_low(RAX, r)
+            x.constant(RCX, n.to_u64() - 1)
+            x.op(false, 0x3b, RAX, reg(RCX))
+            x.op(false, 0x0f47, RAX, reg(RCX))
+            // lea rcx, [rip + 9]: the table is behind three instructions of 3, 4 and 2 bytes.
+            x.byte(0x48)
+            x.byte(0x8d)
+            x.byte(0x0d)
+            x.word32(9)
+            x.op(false, 0x8b, RAX, sum(RCX, RAX, 2, 0))
+            x.op(true, 0x03, RAX, at(RBP, B_CODE))
+            x.op(false, 0xff, 4, reg(RAX))
+            for i in 0..n.to_u64() {
+                let to = m.code[pc + 1 + i] & 0xffff_ffff
+                let from = x.here()
+                let first = lo(x.ways.len())
+                x.conform(to)
+                if to <= pc { let _ = x.bring_back(to) }
+                if x.aside(from) {
+                    x.g.edges.push(Fix { at: from, pc: to, how: ADDRESS, first, owes: lo(x.ways.len()) - first })
+                    x.word32(0)
+                } else { x.fix(ADDRESS, to) }
+            }
+        }
+        OP_CALL => {
+            let f = function_at(m, n.to_u64())
+            x.flush_call(m.types[m.funcs[f]], a)
+            x.away()
+            x.arguments(m.types[m.funcs[f]], a)
+            x.link(pc + 1, a, 5)
+            x.byte(0xe8)
+            x.g.calls.push(Fix { at: x.here(), pc: f.to_u64(), how: FAR_JUMP })
+            x.word32(0)
+            x.land(pc + 1, a, result_of(m.types[m.funcs[f]]))
+        }
+        OP_CALL_INDIRECT => {
+            let typ = lo(next)
+            if c != 0 {
+                x.step()
+                return x.land(pc + 2, a, IN_FRAME)
+            }
+            x.flush_call(m.types[typ], a)
+            x.away()
+            let r = x.low(b)
+            x.copy_low(RAX, r)
+            x.op(true, 0x3b, RAX, at(RBP, B_ELEMENTS))
+            x.leave_if(X_AE)
+            x.op(true, 0x8b, RCX, at(RBP, B_TABLE))
+            x.op(true, 0x8b, RAX, sum(RCX, RAX, 3, 0))
+            // Null and a function of another instance differ from this instance's references above bit 24.
+            x.op(true, 0x33, RAX, at(RBP, B_FIRST))
+            x.move_int(RCX, RAX)
+            x.shift(5, RCX, 24, true)
+            x.leave_if(X_NE)
+            x.op(true, 0x8b, RCX, at(RBP, B_FUNCS))
+            x.op(true, 0x8b, RCX, sum(RCX, RAX, 3, 0))
+            x.op(false, 0x81, 7, reg(RCX))
+            x.word32(typ)
+            x.leave_if(X_NE)
+            x.shift(5, RCX, 32, true)
+            x.op(true, 0x03, RCX, at(RBP, B_CODE))
+            x.arguments(m.types[typ], a)
+            x.link(pc + 2, a, 2)
+            x.op(false, 0xff, 2, reg(RCX))
+            x.land(pc + 2, a, result_of(m.types[typ]))
+        }
+        OP_MEMORY_COPY | OP_MEMORY_FILL => {
+            x.flush(pc)
+            x.operand(RDI, a)
+            x.operand(RSI, a + 1)
+            x.operand(RCX, a + 2)
+            x.byte(0xe8)
+            x.word32(x_far(x.here(), if op == OP_MEMORY_COPY { AT_COPY } else { AT_FILL }))
+            x.leave_if(X_A)
+            x.forget()
+        }
+        OP_RET0 => {
+            x.read(RAX, b)
+            x.byte(0xc3)
+        }
+        OP_RET1 => {
+            // The caller has it in a register, and the interpreter in the frame.
+            if result_of(m.types[m.funcs[x.g.f]]) == IN_FLOAT {
+                let r = x.float(a)
+                x.read(RAX, b)
+                x.write_float(r, 0)
+                if r != 0 { x.copy_float(0, r) }
+            } else {
+                let r = x.full(a)
+                x.read(RAX, b)
+                x.write(r, 0)
+                if r != X_ARGUMENT { x.move_int(X_ARGUMENT, r) }
+            }
+            x.byte(0xc3)
+        }
+        OP_RETN => {
+            if c > 16 { return x.step() }
+            x.flush(pc)
+            x.write_back(x.g.zone, pc)
+            x.read(RAX, b)
+            for k in 0..c {
+                x.read(RCX, a + k)
+                x.write(RCX, k)
+            }
+            x.byte(0xc3)
+        }
+        OP_SELECT => {
+            let other = lo(next)
+            let cond = x.flagged(b, b != c && b != other && (a == b || !x.g.live.at(pc + 2, b)))
+            if cond == X_NONE {
+                let r = x.low(b)
+                x.compare(r, 0, false)
+                cond = X_NE
+                // Nothing needs its register any more. What follows leaves the flags alone.
+                x.g.busy = 0
+            }
+            let p = x.full(c)
+            let q = x.full(other)
+            let clean = x.g.is_clean(c, p) && x.g.is_clean(other, q)
+            let d = x.dest(a)
+            if d == p { x.op(true, 0x0f40 | cond ^ 1, d, reg(q)) } else {
+                if d != q { x.move_int(d, q) }
+                x.op(true, 0x0f40 | cond, d, reg(p))
+            }
+            x.set(a, d, if clean { CLEAN } else { FULL })
+        }
+        OP_GLOBAL_GET | OP_GLOBAL_SET | OP_GLOBAL_GET_REF | OP_GLOBAL_SET_REF => {
+            if n >= 0x100_0000 { return x.step() }
+            let get = op == OP_GLOBAL_GET || op == OP_GLOBAL_GET_REF
+            let r = if get { x.dest(a) } else { x.full(a) }
+            x.op(true, 0x8b, RAX, at(RBP, B_GLOBALS))
+            let l = at(RAX, n.to_i64() * 8)
+            if op > OP_GLOBAL_SET {
+                x.op(true, 0x8b, RCX, l)
+                x.op(true, 0x8b, RAX, at(RBP, B_ALL))
+                l = sum(RAX, RCX, 3, 0)
+            }
+            x.op(true, if get { 0x8b } else { 0x89 }, r, l)
+            if get { x.set(a, r, FULL) }
+        }
+        OP_MEMORY_SIZE => {
+            let d = x.dest(a)
+            x.op(true, 0x8b, d, at(RBP, B_MEMORY))
+            let s = b & 63
+            if s != 0 { x.shift(5, d, s, true) }
+            x.set(a, d, CLEAN)
+        }
+        OP_TRUNC_SAT => {
+            if c > 7 { return x.step() }
+            x.convert(c & 2 != 0, c >= 4, c & 1 != 0, a, b)
+        }
+        OP_LOAD32_AT | OP_LOAD64_AT | OP_LOAD8_AT | OP_STORE32_AT | OP_STORE64_AT | OP_STORE8_AT | OP_LOAD32_SUM | OP_LOAD64_SUM | OP_LOAD8_SUM | OP_STORE32_SUM | OP_STORE64_SUM | OP_STORE8_SUM => {
+            let kind: u8 = match op {
+                OP_LOAD32_AT | OP_LOAD32_SUM => 0x28
+                OP_LOAD64_AT | OP_LOAD64_SUM => 0x29
+                OP_LOAD8_AT | OP_LOAD8_SUM => 0x2d
+                OP_STORE32_AT | OP_STORE32_SUM => 0x36
+                OP_STORE64_AT | OP_STORE64_SUM => 0x37
+                _ => 0x3a
+            }
+            let float: u32 = if kind < 0x2d && x.g.for_float(m.code, end, a) { 1 } else { 0 }
+            if near_kind(w) != 0 && x.close(m.code, end, b, near_offset(w) + size_of(kind), number(w)) {
+                let value = if kind >= 0x36 { x.stored(kind, a) } else { float }
+                return x.access_at(m.code, end, kind, b, near_offset(w), a, value, 0)
+            }
+            let p = x.low(b)
+            if op == OP_LOAD32_AT || op == OP_LOAD64_AT || op == OP_LOAD8_AT || op == OP_STORE32_AT || op == OP_STORE64_AT || op == OP_STORE8_AT {
+                x.op(false, 0x8d, RAX, at(p, sl(number(w))))
+            } else {
+                let q = x.low(c)
+                x.op(false, 0x8d, RAX, sum(p, q, 0, 0))
+            }
+            let value = if kind >= 0x36 { x.stored(kind, a) } else { float }
+            let offset = (w >> 8) & 0xff
+            x.access(kind, RAX, true, offset, offset + size_of(kind), a, value, 0)
+        }
+        OP_STORE32_N | OP_STORE64_N | OP_STORE8_N => {
+            x.access_at(m.code, end, if op == OP_STORE32_N { 0x36 } else if op == OP_STORE64_N { 0x37 } else { 0x3a }, b, c.to_u64(), 0, NUMBER, number(w << 32))
+        }
+        OP_FAR => {
+            let (kind, _) = plain(byte_of(c.to_u64()))
+            let value = if kind >= 0x36 { x.stored(kind, a) } else { 0 }
+            x.access_at(m.code, end, kind, b, next, a, value, 0)
+        }
+        0x28 | 0x29 | 0x2c | 0x2d | 0x2e | 0x2f | 0x30 | 0x32 | 0x34 | 0x36 | 0x37 | 0x3a | 0x3b => {
+            let value = if op >= 0x36 { x.stored(op, a) } else if op <= 0x29 && x.g.for_float(m.code, end, a) { 1 } else { 0 }
+            x.access_at(m.code, end, op, b, c.to_u64(), a, value, 0)
+        }
+        OP_ROTL32_N | OP_ROTL64_N => {
+            // rorx
+            let wide = op == OP_ROTL64_N
+            let p = x.of(b, wide)
+            let d = x.dest(a)
+            let bits: u32 = if wide { 64 } else { 32 }
+            x.vex(3, 3, wide, 0xf0, d, 0, reg(p))
+            x.byte((bits - (c & (bits - 1))) & (bits - 1))
+            x.set(a, d, if wide { FULL } else { CLEAN })
+        }
+        OP_ADD32_WIDE => {
+            let p = x.low(b)
+            let d = x.dest(a)
+            x.add(d, p, si(next).to_i64(), false)
+            x.set(a, d, CLEAN)
+        }
+        0x98 | 0xa6 => {
+            // copysign
+            let wide = op == 0xa6
+            let bit: u32 = if wide { 63 } else { 31 }
+            let p = x.of(b, wide)
+            let q = x.of(c, wide)
+            let d = x.dest(a)
+            if wide { x.move_int(RCX, q) } else { x.copy_low(RCX, q) }
+            x.shift(5, RCX, bit, wide)
+            x.shift(4, RCX, bit, wide)
+            if wide { if d != p { x.move_int(d, p) } } else { x.copy_low(d, p) }
+            x.op(wide, 0x0fba, 6, reg(d))
+            x.byte(bit)
+            x.op(wide, 0x0b, d, reg(RCX))
+            x.set(a, d, if wide { FULL } else { CLEAN })
+        }
+        0x45 | 0x50 | 0x67 | 0x68 | 0x69 | 0x79 | 0x7a | 0x7b | 0x8b | 0x8c | 0x99 | 0x9a | 0xa7 | 0xac | 0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc4 => x.unary(op, a, b)
+        k if (k >= 0x46 && k <= 0x5a) || (k >= 0x6a && k <= 0x8a) => x.integer(op, a, b, c)
+        OP_GC => x.step()
+        k if k >= 0xa8 && k <= 0xb1 => x.convert(op == 0xaa || op == 0xab || op == 0xb0 || op == 0xb1, op >= 0xae, op & 1 != 0, a, b)
+        k if (k >= 0x5b && k <= 0x66) || (k >= 0x8d && k <= 0xbb) => x.floating(op, a, b, c)
+        k if k >= OP_IMM32 && k < OP_BR32 => x.with_number((op - OP_IMM32) & 7, op >= OP_IMM64, a, b, sl(number(w)))
+        k if k >= OP_BR32 => {
+            let which = op - OP_BR32
+            let wide = which >= 20
+            let p = x.of(a, wide)
+            if which / 10 % 2 == 0 {
+                let q = x.of(b, wide)
+                x.op(wide, 0x3b, p, reg(q))
+            } else { x.compare(p, si(next >> 32).to_i64(), wide) }
+            x.branch(X_CONDITIONS[which % 10], next & 0xffff_ffff)
+        }
+        // Control comes from outside, where the exception was.
+        OP_CATCH => {
+            x.forget()
+            x.g.outside = true
+        }
+        _ => x.step()
+    }
+}
+
+/// See `Gen.pass`.
+priv fn X.pass(mut x: X, m: Module, end: u64) {
+    x.forget()
+    x.flag_to = 0
+    let start = x.g.start
+    x.g.waiting.clear()
+    x.g.labels.clear()
+    for _ in start..end {
+        x.g.waiting.push(0)
+        x.g.labels.push(0)
+    }
+    for j in x.g.jumps { x.g.labels[j.to - start] = if j.to < j.end { BACK } else { std.num.max(x.g.labels[j.to - start], 1) } }
+    for j in x.g.jumps { if j.to >= j.end && x.g.labels[j.to - start] == BACK { x.g.waiting[j.to - start] = NO_STATE } }
+    x.g.states.clear()
+    x.g.kept.clear()
+    x.g.zone = 0
+    x.g.pinned = 0
+    x.g.pinned_floats = 0
+    x.g.outside = false
+    x.g.landed = false
+    x.g.right = .None
+    // The next region and the next loop, and the loops that are entered from outside too.
+    let r: u64 = 0
+    let l: u64 = 0
+    let again: Vec<Fix> = []
+    // Whether the last instruction goes on to the next.
+    let falls = true
+    let pc = start
+    while pc < end {
+        let w = m.code[pc]
+        let label = x.g.labels[pc - start] != 0
+        let starts = r < x.g.regions.len() && x.g.regions[r].from == pc
+        if x.g.zone != 0 && pc == x.g.regions[x.g.zone - 1].to {
+            if falls && !x.g.outside { x.g.hold_pins(x.g.zone, pc) }
+            x.g.zone = 0
+            x.g.pinned = 0
+            x.g.pinned_floats = 0
+        }
+        // From registers to registers, if nothing else comes here. Others get in at a place of their own.
+        let direct = starts && falls && !x.g.outside && !x.g.landed
+        if direct {
+            x.enter(lo(r) + 1, pc)
+            again.push(Fix { at: 0, pc, how: 0, zone: lo(r) + 1 })
+        } else if falls && (x.g.labels[pc - start] == BACK || starts) { x.flush(pc) }
+        // At a loop's start only the pins are known, and what the jumps back bring. Elsewhere all the jumps came before.
+        if x.g.labels[pc - start] == BACK {
+            if falls && !starts && !x.g.outside && !x.g.landed && !x.g.scan && x.g.waiting[pc - start] == 0 { x.g.settle(m, pc) } else { x.forget() }
+        } else if label {
+            // Nothing comes here from outside if the instruction before doesn't go on to this one, a tail call for example.
+            if !falls { x.g.outside = false }
+            // From outside no register has a value yet: what `meet` loads is on that way too.
+            if x.g.outside && !x.g.landed { x.g.at[pc - start] = lo(x.here()) }
+            x.meet(pc, falls)
+        }
+        if starts {
+            x.forget()
+            if !x.g.landed && !direct { x.g.at[pc - start] = lo(x.here()) }
+            let e = x.g.regions[r]
+            r += 1
+            x.g.zone = lo(r)
+            for i in e.first..e.first + e.count {
+                let p = x.g.pins[i].reg
+                if p >= 32 { x.g.pinned_floats |= 1 << (p - 32) } else { x.g.pinned |= 1 << p }
+            }
+            if !direct { x.load_pins(x.g.zone, pc) }
+        } else if x.g.zone != 0 {
+            while l < x.g.loops.len() && x.g.loops[l].from < pc { l += 1 }
+            if x.g.outside {
+                if !x.g.landed && x.g.at[pc - start] == 0 { x.g.at[pc - start] = lo(x.here()) }
+                x.load_pins(x.g.zone, pc)
+            } else if l < x.g.loops.len() && x.g.loops[l].from == pc {
+                again.push(Fix { at: 0, pc, how: 0, zone: x.g.zone })
+            }
+        } else if !x.g.landed && x.g.held.is_empty() && x.g.floats.is_empty() {
+            // Fresh from a call, a jump or a step, too.
+            x.g.at[pc - start] = lo(x.here())
+        } else if x.g.labels[pc - start] == BACK && !x.g.landed { again.push(Fix { at: 0, pc, how: 0 }) }
+        if x.g.labels[pc - start] == BACK && x.g.tight(l, pc) { x.nothing((32 - x.here() % 32) % 32) }
+        // The way in from outside goes there too.
+        if label || direct { x.g.labels[pc - start] = lo(x.here()) }
+        x.g.outside = false
+        x.g.landed = false
+        x.g.pc = pc
+        x.instruction(m, w, end)
+        let op = byte_of(w)
+        // A jump to the next instruction may be left out.
+        falls = !((op == OP_JUMP && w >> 32 != pc + 1) || op == OP_BR_TABLE || (op >= OP_TAIL_CALL && op <= OP_RETN))
+        pc += length(w)
+    }
+    x.place_exits()
+    // After a stop in a region the machine code goes on at the next loop.
+    for f in again {
+        x.g.at[f.pc - start] = lo(x.here())
+        x.forget()
+        if f.zone != 0 { x.load_pins(f.zone, f.pc) }
+        let _ = x.bring_back(f.pc)
+        x.goes_to(x.g.labels[f.pc - start].to_u64())
+    }
+}
+/// One function, whose code starts at `start` and ends before `end`.
+priv fn X.function(mut x: X, m: Module, start: u64, end: u64) -> bool {
+    x.g.find_jumps(m, start, end)
+    x.g.live.find(m, start, end)
+    x.g.at.clear()
+    for _ in start..end { x.g.at.push(0) }
+    let code = x.code.len()
+    let calls = x.g.calls.len()
+    x.pass(m, end)
+    if x.g.scan {
+        x.g.scan = false
+        if x.g.choose() {
+            x.code.truncate(code)
+            x.ways.clear()
+            x.g.undo(x.g.base, calls, end)
+            x.pass(m, end)
+        }
+    }
+    for f in x.g.fixes {
+        let to = if f.how >= INTO { x.landed_at(x.g.at[f.pc - start]) } else { x.g.labels[f.pc - start].to_u64() }
+        if f.how % INTO == ADDRESS { x.patch(f.at, lo(to)) } else { x.reach(f.at, to) }
+    }
+    x.g.fixes.clear()
+    // The frame has room for every slot that the code uses, as the validator counted it.
+    x.g.top.to_u64() < m.code[start] >> 48 && !x.failed
+}
+/// See `Gen.hand_over`.
+priv fn X.hand_over(mut x: X, f: u64, out: (u64, [u32]) -> () from { out }) {
+    let left = x.g.known
+    for i in x.g.known..x.g.calls.len() {
+        let c = x.g.calls[i]
+        if c.pc > f {
+            x.g.calls[left] = c
+            left += 1
+        } else { x.reach(c.at, x.g.natives[c.pc].to_u64()) }
+    }
+    x.g.calls.truncate(left)
+    x.g.known = left
+    while x.code.len() % 4 != 0 { x.byte(0xcc) }
+    let words: Vec<u32> = Vec.with_capacity(x.code.len() / 4)
+    for i in 0..x.code.len() / 4 { words.push(std.bytes.load_u32_le(x.code.view_of(), i * 4)) }
+    out(x.g.base / 4, words.view_of())
+    x.g.base += x.code.len()
+    x.code.clear()
+}
+
+/// The same as `generate` for 64-bit x86 processors. The caller has to know that this one has what the first lines here name.
+pub fn generate_x86_64(m: Module, go_on: () -> bool from { go_on }, out: (u64, [u32]) -> () from { out }) -> Option<Machine> {
+    if m.code.len() > MOST_CODE { return .None }
+    let x = X { g: Gen { x86_64: true } }
+    let marks = Vec.filled<u64>(m.code.len() / 64 + 1, 0)
+    let entries: Vec<u32> = []
+    for b in FRAME { x.code.push(b) }
+    let first = m.imported_funcs.to_u64()
+    x.g.natives = Vec.filled<u32>(m.funcs.len(), 0)
+    x.hand_over(0, out)
+    let since: u64 = 0
+    for f in first..m.entries.len() {
+        let start = m.entries[f].to_u64()
+        let end = if f + 1 < m.entries.len() { m.entries[f + 1].to_u64() } else { m.code.len() }
+        since += end - start
+        if since > 4096 {
+            since = 0
+            if !go_on() { return .None }
+        }
+        x.g.f = f.to_u32()
+        if !x.function(m, start, end) || x.here() > MOST_CODE * 4 - 4 { return .None }
+        for i in 0..x.g.at.len() {
+            if x.g.at[i] == 0 { continue }
+            marks[(start + i) / 64] |= 1 << ((start + i) % 64)
+            entries.push(x.g.at[i])
+        }
+        x.hand_over(f, out)
+    }
+    // Calls of functions that came later. Their distance is a word of its own, as `link` puts the end of a call there.
+    for f in x.g.calls { out(f.at / 4, [x_far(f.at, x.g.natives[f.pc].to_u64())]) }
+    let funcs: Vec<u64> = []
+    for f in 0..m.funcs.len() { funcs.push(if x.g.natives[f] == 0 { NO_CODE } else { m.same[m.funcs[f]].to_u64() | (x.g.natives[f].to_u64() << 32) }) }
+    let before: Vec<u32> = []
+    let n: u64 = 0
+    for w in marks {
+        before.push(lo(n))
+        n += std.u64.popcount(w)
+    }
+    .Some(Machine { size: x.g.base / 4, marks: move marks, before: move before, entries: move entries, funcs: move funcs, entry: AT_ENTRY })
+}
+
+// ---- the code that is the same for every module ----
+
+/// tests/routines-x86_64.s is the source.
+priv const AT_LEAVE_START: u64 = 38
+priv const AT_LEAVE: u64 = 46
+priv const AT_DEEP: u64 = 133
+priv const AT_COPY: u64 = 141
+priv const AT_FILL: u64 = 376
+priv const AT_ENTRY: u64 = 527
+const FRAME: [u8; 717] = [
+    0x48, 0x89, 0xc2, 0x48, 0xc1, 0xea, 0x30, 0x48, 0xc1, 0xe2, 0x03, 0x48, 0x29, 0xd3, 0x89, 0xc1, 0x81, 0xe1, 0xff, 0xff,
+    0xff, 0x00, 0xba, 0x08, 0x00, 0x00, 0x00, 0x75, 0x16, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x31, 0xd2, 0xeb, 0x0d, 0x48, 0x8b,
+    0x55, 0x00, 0x48, 0x89, 0x42, 0x10, 0xba, 0x07, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x45, 0x00, 0x48, 0x89, 0x08, 0x48, 0x89,
+    0x50, 0x20, 0x48, 0x2b, 0x5d, 0x08, 0x48, 0xc1, 0xeb, 0x03, 0x48, 0x89, 0x58, 0x08, 0x31, 0xc9, 0x4d, 0x85, 0xf6, 0x4c,
+    0x0f, 0x48, 0xf1, 0x4c, 0x89, 0x70, 0x18, 0x48, 0x8d, 0x65, 0x60, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d,
+    0x5b, 0xc3, 0x48, 0x8d, 0x15, 0xf9, 0xff, 0xff, 0xff, 0x52, 0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe9, 0x18, 0x81, 0xe1, 0xff,
+    0xff, 0xff, 0x00, 0x48, 0xc1, 0xe1, 0x02, 0x48, 0x03, 0x4d, 0x50, 0xff, 0xe1, 0x5a, 0x48, 0x8b, 0x65, 0x58, 0x52, 0xff,
+    0xe1, 0x48, 0x8d, 0x04, 0x0f, 0x48, 0x3b, 0x45, 0x18, 0x0f, 0x87, 0xdc, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x04, 0x0e, 0x48,
+    0x3b, 0x45, 0x18, 0x0f, 0x87, 0xce, 0x00, 0x00, 0x00, 0x48, 0x81, 0xf9, 0x00, 0x10, 0x00, 0x00, 0x0f, 0x87, 0xc1, 0x00,
+    0x00, 0x00, 0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe8, 0x08, 0x49, 0x29, 0xc6, 0x4c, 0x01, 0xff, 0x4c, 0x01, 0xfe, 0x48, 0x83,
+    0xf9, 0x10, 0x72, 0x58, 0x48, 0x89, 0xf8, 0x48, 0x29, 0xf0, 0x48, 0x39, 0xc8, 0x72, 0x2d, 0xc5, 0x7a, 0x6f, 0x7c, 0x0e,
+    0xf0, 0x48, 0x8d, 0x54, 0x0f, 0xf0, 0x48, 0x83, 0xe9, 0x10, 0x76, 0x16, 0xc5, 0x7a, 0x6f, 0x36, 0xc5, 0x7a, 0x7f, 0x37,
+    0x48, 0x83, 0xc6, 0x10, 0x48, 0x83, 0xc7, 0x10, 0x48, 0x83, 0xe9, 0x10, 0x77, 0xea, 0xc5, 0x7a, 0x7f, 0x3a, 0xeb, 0x71,
+    0xc5, 0x7a, 0x6f, 0x3e, 0xc5, 0x7a, 0x6f, 0x74, 0x0e, 0xf0, 0xc5, 0x7a, 0x7f, 0x74, 0x0f, 0xf0, 0x48, 0x83, 0xe9, 0x10,
+    0x48, 0x83, 0xf9, 0x10, 0x77, 0xea, 0xc5, 0x7a, 0x7f, 0x3f, 0xeb, 0x51, 0xf7, 0xc1, 0x08, 0x00, 0x00, 0x00, 0x74, 0x12,
+    0x48, 0x8b, 0x06, 0x48, 0x8b, 0x54, 0x0e, 0xf8, 0x48, 0x89, 0x07, 0x48, 0x89, 0x54, 0x0f, 0xf8, 0xeb, 0x37, 0xf7, 0xc1,
+    0x04, 0x00, 0x00, 0x00, 0x74, 0x0e, 0x8b, 0x06, 0x8b, 0x54, 0x0e, 0xfc, 0x89, 0x07, 0x89, 0x54, 0x0f, 0xfc, 0xeb, 0x21,
+    0x85, 0xc9, 0x74, 0x1d, 0x41, 0x89, 0xc8, 0x41, 0xd1, 0xe8, 0x0f, 0xb6, 0x06, 0x0f, 0xb6, 0x54, 0x0e, 0xff, 0x42, 0x0f,
+    0xb6, 0x34, 0x06, 0x88, 0x07, 0x42, 0x88, 0x34, 0x07, 0x88, 0x54, 0x0f, 0xff, 0x31, 0xc0, 0xc3, 0x48, 0x8d, 0x04, 0x0f,
+    0x48, 0x3b, 0x45, 0x18, 0x0f, 0x87, 0x88, 0x00, 0x00, 0x00, 0x48, 0x81, 0xf9, 0x00, 0x10, 0x00, 0x00, 0x77, 0x7f, 0x48,
+    0x89, 0xc8, 0x48, 0xc1, 0xe8, 0x08, 0x49, 0x29, 0xc6, 0x4c, 0x01, 0xff, 0xc5, 0x79, 0x6e, 0xfe, 0xc4, 0x42, 0x79, 0x78,
+    0xff, 0x48, 0x83, 0xf9, 0x10, 0x72, 0x25, 0x48, 0x8d, 0x54, 0x0f, 0xf0, 0xc5, 0x7a, 0x7f, 0x3f, 0x48, 0x83, 0xc7, 0x10,
+    0x48, 0x83, 0xe9, 0x10, 0x77, 0x06, 0xc5, 0x7a, 0x7f, 0x3a, 0xeb, 0x48, 0x48, 0x83, 0xf9, 0x10, 0x73, 0xe6, 0xc5, 0x7a,
+    0x7f, 0x3a, 0xeb, 0x3c, 0xf7, 0xc1, 0x08, 0x00, 0x00, 0x00, 0x74, 0x0c, 0xc5, 0x79, 0xd6, 0x3f, 0xc5, 0x79, 0xd6, 0x7c,
+    0x0f, 0xf8, 0xeb, 0x28, 0xf7, 0xc1, 0x04, 0x00, 0x00, 0x00, 0x74, 0x0c, 0xc5, 0x79, 0x7e, 0x3f, 0xc5, 0x79, 0x7e, 0x7c,
+    0x0f, 0xfc, 0xeb, 0x14, 0x85, 0xc9, 0x74, 0x10, 0x89, 0xca, 0xd1, 0xea, 0x40, 0x88, 0x37, 0x40, 0x88, 0x34, 0x17, 0x40,
+    0x88, 0x74, 0x0f, 0xff, 0x31, 0xc0, 0xc3, 0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec,
+    0x60, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0x00, 0x48, 0x89, 0x75, 0x08, 0x49, 0x89, 0xd7, 0x48, 0x8b, 0x47, 0x30, 0x48,
+    0x8d, 0x04, 0xc6, 0x48, 0x89, 0x45, 0x10, 0x48, 0x8b, 0x47, 0x28, 0x48, 0x89, 0x45, 0x18, 0x48, 0x8b, 0x47, 0x38, 0x48,
+    0x8d, 0x04, 0xc1, 0x48, 0x89, 0x45, 0x20, 0x48, 0x89, 0x4d, 0x28, 0x4c, 0x89, 0x45, 0x30, 0x48, 0x8b, 0x47, 0x48, 0x48,
+    0x89, 0x45, 0x38, 0x4c, 0x89, 0x4d, 0x40, 0x48, 0x8b, 0x47, 0x40, 0x48, 0x89, 0x45, 0x48, 0x48, 0x8d, 0x05, 0x92, 0xfd,
+    0xff, 0xff, 0x48, 0x89, 0x45, 0x50, 0x48, 0x8b, 0x47, 0x08, 0x48, 0x8d, 0x1c, 0xc6, 0x4c, 0x8b, 0x77, 0x18, 0x48, 0x8d,
+    0x4d, 0xf8, 0x48, 0x81, 0xe1, 0x00, 0xf0, 0xff, 0xff, 0x48, 0x89, 0xcc, 0x48, 0x83, 0xe9, 0x08, 0x48, 0x89, 0x4d, 0x58,
+    0x48, 0x8d, 0x15, 0xcb, 0xfd, 0xff, 0xff, 0x52, 0x48, 0x8b, 0x4f, 0x70, 0x48, 0x03, 0x4d, 0x50, 0x48, 0x8b, 0x47, 0x10,
+    0x8b, 0x11, 0x81, 0xe2, 0xff, 0xff, 0xff, 0x00, 0x81, 0xfa, 0x48, 0x81, 0xeb, 0x00, 0x75, 0x13, 0x8b, 0x51, 0x03, 0x48,
+    0x01, 0xd3, 0x48, 0x3b, 0x5d, 0x10, 0x73, 0x07, 0x48, 0x8b, 0x33, 0xc5, 0xfa, 0x7e, 0x03, 0xff, 0xe1
+]

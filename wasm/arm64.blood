@@ -189,6 +189,8 @@ priv const NO_STATE: u32 = 0xffff_ffff
 priv const ALL: u64 = 0xffff_ffff_ffff
 
 struct Gen {
+    /// Only what doesn't depend on the processor is used, by x86_64.blood.
+    x86_64: bool = false
     /// The code since the last function was handed over. All places in the code, in words, count from before it: `base`.
     code: Vec<u32> = []
     base: u64 = 0
@@ -531,7 +533,7 @@ fn Gen.saw(mut g: Gen, slot: u32, write: bool, kind: u8) {
 }
 /// What holds between loops: each pin that is live at pc is held by its register. The frame has it if the region doesn't
 /// change it.
-priv fn Gen.hold_pins(mut g: Gen, zone: u32, pc: u64) {
+fn Gen.hold_pins(mut g: Gen, zone: u32, pc: u64) {
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
@@ -636,7 +638,7 @@ priv fn Gen.load_pins(mut g: Gen, zone: u32, pc: u64) {
     g.load_numbers(zone)
 }
 /// Whether pc is outside of the region in progress.
-priv fn Gen.leaves(g: Gen, pc: u64) -> bool { g.zone != 0 && (pc < g.regions[g.zone - 1].from || pc >= g.regions[g.zone - 1].to) }
+fn Gen.leaves(g: Gen, pc: u64) -> bool { g.zone != 0 && (pc < g.regions[g.zone - 1].from || pc >= g.regions[g.zone - 1].to) }
 /// A register for the slot's new value, to be given to `set`. It may be the same as an operand's: nothing may leave the
 /// instruction or read an operand after it is written.
 fn Gen.dest(mut g: Gen, slot: u32) -> u32 {
@@ -870,7 +872,7 @@ fn Gen.set_float(mut g: Gen, slot: u32, r: u32) {
     g.floats.push(Held { slot, reg: own, owed })
 }
 /// Whether the slot's value is in a floating-point register.
-priv fn Gen.has_float(g: Gen, slot: u32) -> bool {
+fn Gen.has_float(g: Gen, slot: u32) -> bool {
     let p = g.pin(slot)
     if p != NO_PIN { return p >= 32 }
     for h in g.floats { if h.slot == slot { return true } }
@@ -990,7 +992,7 @@ priv fn Gen.bring(mut g: Gen, ints: [Held], floats: [Held]) {
 }
 /// At the start of a loop, whose slots the frame has: decides what stays in registers, which is what the next instructions
 /// read. Every jump back brings that.
-priv fn Gen.settle(mut g: Gen, m: Module, pc: u64) {
+fn Gen.settle(mut g: Gen, m: Module, pc: u64) {
     g.live.look(m, pc, g.labels.view_of())
     let first = g.kept.len()
     for h in g.held {
@@ -1029,7 +1031,7 @@ priv fn Gen.bring_back(mut g: Gen, pc: u64) -> bool {
     g.floats.truncate(had_floats)
     g.here() != before
 }
-priv fn Gen.starts_region(g: Gen, pc: u64) -> bool {
+fn Gen.starts_region(g: Gen, pc: u64) -> bool {
     let r = g.region_at(pc)
     r != 0 && g.regions[r - 1].from == pc
 }
@@ -1053,7 +1055,7 @@ priv fn takes(mut kept: Vec<Held>, first: u64, n: u64, h: Held) -> bool {
     false
 }
 /// Whether the state owes a slot of h in a register whose value isn't in any here.
-priv fn Gen.lacks(g: Gen, t: State, h: Held) -> bool {
+fn Gen.lacks(g: Gen, t: State, h: Held) -> bool {
     for i in t.first..t.first + t.ints { if g.kept[i].owed && h.covers(g.kept[i].slot) && !has_value(g.held, g.kept[i]) { return true } }
     for i in t.middle..t.middle + t.floats {
         let k = g.kept[i]
@@ -1247,7 +1249,7 @@ priv fn Gen.goes(mut g: Gen, e: Fix, to: u64) {
 }
 
 /// Whether a branch to `to` costs fuel.
-priv fn Gen.costs(g: Gen, to: u64) -> bool {
+fn Gen.costs(g: Gen, to: u64) -> bool {
     if to <= g.pc { return true }
     // The first rest after this instruction, or this one itself.
     let low: u64 = 0
@@ -1662,7 +1664,7 @@ fn length(w: u64) -> u64 {
 // ---- arithmetic ----
 
 /// Whether the constant v of slot a is only for the right side of the instruction at pc, which can do with the number.
-priv fn Gen.goes_right(g: Gen, m: Module, pc: u64, end: u64, a: u32, v: u64) -> bool {
+fn Gen.goes_right(g: Gen, m: Module, pc: u64, end: u64, a: u32, v: u64) -> bool {
     if pc >= end || g.labels[pc - g.start] != 0 { return false }
     let w = m.code[pc]
     let op = byte_of(w)
@@ -2396,7 +2398,7 @@ priv fn Gen.frame(mut g: Gen) -> u64 {
 }
 
 /// Whether the loop at pc is one for ALIGN. The loops before number l start before pc.
-priv fn Gen.tight(g: Gen, l: u64, pc: u64) -> bool {
+fn Gen.tight(g: Gen, l: u64, pc: u64) -> bool {
     let k = l
     while k < g.loops.len() && g.loops[k].from < pc { k += 1 }
     k < g.loops.len() && g.loops[k].from == pc && g.loops[k].to - pc <= TIGHT && (k + 1 == g.loops.len() || g.loops[k + 1].from >= g.loops[k].to)
@@ -2508,8 +2510,8 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         g.put(0x1400_0000 | far_by(g.here(), g.labels[f.pc - g.start].to_u64() / 4))
     }
 }
-/// One function, whose code starts at `start` and ends before `end`.
-priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
+/// Starts with the function from `start` to `end`: finds its jumps, and whether it has a loop.
+fn Gen.find_jumps(mut g: Gen, m: Module, start: u64, end: u64) {
     g.small = end - start <= SMALL
     g.near = end - start <= NEAR
     g.top = 0
@@ -2538,6 +2540,10 @@ priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
     g.loops.clear()
     g.regions.clear()
     g.pins.clear()
+}
+/// One function, whose code starts at `start` and ends before `end`.
+priv fn Gen.function(mut g: Gen, m: Module, start: u64, end: u64) -> bool {
+    g.find_jumps(m, start, end)
     g.live.find(m, start, end)
     g.at.clear()
     for _ in start..end { g.at.push(0) }
@@ -2574,7 +2580,7 @@ priv fn Gen.label(mut g: Gen, end: u64, to: u64) {
     if to < end { g.scan = true }
 }
 /// Forgets the machine code of the function, which starts at `code`.
-priv fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
+fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
     g.code.truncate(code - g.base)
     g.calls.truncate(calls)
     g.fixes.clear()

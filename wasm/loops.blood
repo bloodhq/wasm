@@ -1,6 +1,6 @@
 namespace wasm
 
-// Which slots of a function's frame stay in registers during its loops, for arm64.blood.
+// Which slots of a function's frame stay in registers during its loops, for arm64.blood and x86_64.blood.
 //
 // Loops are stretches of the interpreter's code: from the target of a jump back to the last such jump. The function is
 // first turned into machine code without this, which records each load and store of a slot. From that follows what
@@ -89,6 +89,9 @@ priv const DEEPEST: u32 = 7
 /// Five more are for the instructions between, as INTS and FLOATS list them all.
 priv const PIN_INTS: [u32; 8] = [28, 27, 26, 25, 24, 23, 15, 14]
 priv const PIN_FLOATS: [u32; 12] = [31, 30, 29, 28, 27, 26, 25, 23, 22, 21, 20, 19]
+/// The same for x86_64.blood, which has fewer registers: it needs three and five for the instructions between.
+priv const PIN_INTS_X86_64: [u32; 5] = [13, 12, 11, 10, 9]
+priv const PIN_FLOATS_X86_64: [u32; 9] = [13, 12, 11, 10, 9, 8, 7, 6, 5]
 /// For numbers. Code with checks has the limits there.
 priv const NUMBERS: [u32; 3] = [20, 21, 22]
 /// What a load costs. A store costs 1.
@@ -177,8 +180,8 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
     }
     ints.sort_u64()
     floats.sort_u64()
-    ints.truncate(PIN_INTS.len())
-    floats.truncate(PIN_FLOATS.len())
+    ints.truncate(if g.x86_64 { PIN_INTS_X86_64.len() } else { PIN_INTS.len() })
+    floats.truncate(if g.x86_64 { PIN_FLOATS_X86_64.len() } else { PIN_FLOATS.len() })
     let total: i64 = 0
     for key in ints { total += MOST - (key >> 13).to_i64() }
     for key in floats { total += MOST - (key >> 13).to_i64() }
@@ -186,11 +189,11 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         let first = g.pins.len()
         for n in 0..ints.len() {
             let slot = lo(ints[n] & 0x1fff)
-            g.pins.push(Pin { slot, reg: PIN_INTS[n], written: g.tally[slot].written })
+            g.pins.push(Pin { slot, reg: if g.x86_64 { PIN_INTS_X86_64[n] } else { PIN_INTS[n] }, written: g.tally[slot].written })
         }
         for n in 0..floats.len() {
             let slot = lo(floats[n] & 0x1fff)
-            g.pins.push(Pin { slot, reg: PIN_FLOATS[n] + (if g.tally[slot].vectors > 0 { 64 } else { 32 }), written: g.tally[slot].written })
+            g.pins.push(Pin { slot, reg: (if g.x86_64 { PIN_FLOATS_X86_64[n] } else { PIN_FLOATS[n] }) + (if g.tally[slot].vectors > 0 { 64 } else { 32 }), written: g.tally[slot].written })
         }
         g.regions.push(Region { from: l.from, to: l.to, first, count: g.pins.len() - first })
     }

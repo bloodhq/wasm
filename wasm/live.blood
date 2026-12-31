@@ -1,6 +1,6 @@
 namespace wasm
 
-// Which slots of the frame are still needed, for arm64.blood: a value that nothing reads any more isn't written to the
+// Which slots of the frame are still needed, for arm64.blood and x86_64.blood: a value that nothing reads any more isn't written to the
 // frame. A slot is live at a pc if some way from there reads it before it is written.
 
 /// More slots than these, in words of 64, are always live.
