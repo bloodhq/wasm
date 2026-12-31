@@ -84,11 +84,12 @@ fn Reader.u64(mut r: Reader, b: [u8]) -> u64 fails { Bad } {
 }
 /// `most` is what the size may be with 32-bit addresses, and `most_wide` with 64-bit ones.
 priv fn Reader.limits(mut r: Reader, b: [u8], flag: u8, most: u64, most_wide: u64, what: str) -> Limits fails { Bad } {
-    if flag & 2 != 0 && flag < 8 { fail bad("shared memory isn't supported") }
-    if flag > 5 { fail Bad { msg: "invalid limits flags 0x${hex(flag)}" } }
+    let shared = flag & 2 != 0
+    if flag > 7 || (shared && what != "memory") { fail Bad { msg: "invalid limits flags 0x${hex(flag)}" } }
+    if shared && flag & 1 == 0 { fail bad("shared memory must have a maximum defined") }
     let wide = flag & 4 != 0
     let limit = if wide { most_wide } else { most }
-    let l = Limits { min: if wide { r.u64(b)? } else { r.u32(b)?.to_u64() }, wide }
+    let l = Limits { min: if wide { r.u64(b)? } else { r.u32(b)?.to_u64() }, wide, shared }
     if flag & 1 != 0 {
         l.max = if wide { r.u64(b)? } else { r.u32(b)?.to_u64() }
         l.has_max = true

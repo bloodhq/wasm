@@ -1,0 +1,128 @@
+namespace wasm
+
+// Shared memories and atomic instructions. All calls of a store run one at a time, and each instruction is done before
+// another call goes on, so an atomic one needs nothing special but its checks. Threads are calls whose `run` the caller
+// makes in turns, after `Event.Tick` for example. Waiting is the caller's: see `Event.Wait` and `Event.Notify`.
+
+const ATOMIC_NOTIFY: u8 = 0
+const ATOMIC_WAIT32: u8 = 1
+const ATOMIC_WAIT64: u8 = 2
+
+/// The type of the value of a load, store or other instruction from 0x10 on, and its bytes as a power of 2.
+priv fn atomic_type(op: u32) -> (u32, u32) {
+    match (op - 0x10) % 7 {
+        0 => (I32, 2)
+        1 => (I64, 3)
+        2 => (I32, 0)
+        3 => (I32, 1)
+        4 => (I64, 0)
+        5 => (I64, 1)
+        _ => (I64, 2)
+    }
+}
+
+/// The instructions behind the prefix 0xfe.
+fn Translator.atomic(mut t: Translator, m: Module, mut r: Reader, b: [u8]) fails { Bad } {
+    let op = r.u32(b)?
+    if op == 3 {
+        if r.byte(b)? != 0 { fail Bad { msg: "invalid atomic operand" } }
+        return
+    }
+    if (op > 3 && op < 0x10) || op > 0x4e { fail Bad { msg: "invalid numeric opcode 0xfe${hex(op.to_u8())}" } }
+    let (typ, size) = if op < 3 { (if op == 2 { I64 } else { I32 }, if op == 2 { 3u32 } else { 2u32 }) } else { atomic_type(op) }
+    let start = r.at
+    let align = r.u32(b)? & ~64
+    if align != size { fail Bad { msg: "invalid alignment for atomic operation; expected alignment is $size, actual alignment is $align" } }
+    r.at = start
+    let o = t.offset(m, mut r, b, size)?
+    // The address comes first, then up to two values.
+    let types: Vec<u32> = [if o.wide { I64 } else { I32 }]
+    match op {
+        0 => types.push(I32)
+        1 | 2 => {
+            types.push(typ)
+            types.push(I64)
+        }
+        _ => if op >= 0x17 {
+            types.push(typ)
+            if op >= 0x48 { types.push(typ) }
+        }
+    }
+    let base = t.pop_args(m, types)?
+    if o.beyond {
+        t.emit(word(OP_CONST32, base, 0, 0) | 0xffff_ffff << 32)
+    } else { t.narrow_args(base, [o.wide]) }
+    t.emit(word(OP_ATOMIC, base, op, 0))
+    t.emit(o.n.to_u64() | o.memory.to_u64() << 32)
+    if op < 0x17 || op > 0x1d { let _ = t.push(if op < 3 { I32 } else { typ })? }
+}
+
+/// What an instruction does, but for waiting: `a` is the slot of the address, and of the result. Returns a trap or 0.
+@inline(never)
+@overflow(wrap)
+fn atomic(mut regs: [u64], mut mem: [u8], op: u8, a: u64, offset: u64) -> u8 {
+    let (_, size) = atomic_type(op.to_u32())
+    let at = lo(regs[a]).to_u64() + offset
+    let n: u64 = 1 << size.to_u64()
+    if at & (n - 1) != 0 { return TRAP_UNALIGNED }
+    if at + n > mem.len { return TRAP_MEMORY }
+    let had = match size {
+        0 => mem[at].to_u64()
+        1 => std.bytes.load_u16_le(mem, at).to_u64()
+        2 => std.bytes.load_u32_le(mem, at).to_u64()
+        _ => std.bytes.load_u64_le(mem, at)
+    }
+    let v = regs[a + 1]
+    let new = match (op - 0x10) / 7 {
+        0 => {
+            regs[a] = had
+            return 0
+        }
+        1 => v
+        2 => had + v
+        3 => had - v
+        4 => had & v
+        5 => had | v
+        6 => had ^ v
+        7 => v
+        _ => {
+            // Of what is expected only as many bytes count.
+            let want = if size == 3 { v } else { v & ((1u64 << (n * 8)) - 1) }
+            regs[a] = had
+            if want != had { return 0 }
+            regs[a + 2]
+        }
+    }
+    match size {
+        0 => mem[at] = byte_of(new)
+        1 => std.bytes.store_u16_le_slice(mut mem, at, short_of(new))
+        2 => std.bytes.store_u32_le_slice(mut mem, at, lo(new))
+        _ => std.bytes.store_u64_le_slice(mut mem, at, new)
+    }
+    if op > 0x1d { regs[a] = had }
+    0
+}
+
+/// The instruction before the task's place waits or notifies. `.Tick` stands for nothing to ask the caller.
+fn Store.waits(mut s: Store, mut t: Task, i: u32) -> Event {
+    let code = s.modules[s.instances[i].module].m.code
+    let op = byte_of(code[t.place.pc - 2] >> 32)
+    let next = code[t.place.pc - 1]
+    let memory = s.instances[i].memories[next >> 32]
+    let d = s.memories[memory]
+    let a = t.place.a
+    let at = lo(t.stack[a]).to_u64() + (next & 0xffff_ffff)
+    let n: u64 = if op == ATOMIC_WAIT64 { 8 } else { 4 }
+    if at & (n - 1) != 0 { return .Trap(TRAP_UNALIGNED) }
+    if at + n > d.data.len() { return .Trap(TRAP_MEMORY) }
+    if op == ATOMIC_NOTIFY {
+        let count = lo(t.stack[a + 1])
+        t.stack[a] = 0
+        return if d.limits.shared && count != 0 { .Notify { memory, at, count, to: a } } else { .Tick }
+    }
+    if !d.limits.shared { return .Trap(TRAP_WAIT) }
+    let same = if n == 8 { std.bytes.load_u64_le(d.data, at) == t.stack[a + 1] } else { std.bytes.load_u32_le(d.data, at) == lo(t.stack[a + 1]) }
+    let timeout = sl(t.stack[a + 2])
+    t.stack[a] = 1
+    if same { .Wait { memory, at, timeout, to: a } } else { .Tick }
+}

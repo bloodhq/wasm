@@ -50,6 +50,8 @@ fn letter(why: u8) -> str {
         32 => "cast"
         33 => "array"
         34 => "heap"
+        35 => "unaligned"
+        36 => "wait"
         _ => "table"
     }
 }
@@ -72,6 +74,8 @@ fn call(mut s: wasm.Store, codes: native.Codes, f: u64, args: [u64]) -> Option<R
             .Memory(_) => break .Some(.Err("away"))
             .Thrown(_) => break .Some(.Err("exception"))
             .Host { base, .. } => t.stack[base] = 0
+            .Wait { to, .. } => t.stack[to] = 2
+            .Notify { .. } => {}
             .Grow { memory, pages, to } => {
                 t.stack[to] = if s.memories[memory].data.len() + pages * s.memories[memory].limits.page > MOST { 0xffff_ffff } else { s.grow_memory(memory, pages) ?? 0xffff_ffff }
             }

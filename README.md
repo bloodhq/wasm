@@ -3,8 +3,9 @@
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
 The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 3.0, which has
-SIMD, tail calls, exceptions, garbage-collected objects, 64-bit addresses and several memories, and
-[custom page sizes](https://github.com/WebAssembly/custom-page-sizes). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
+SIMD, tail calls, exceptions, garbage-collected objects, 64-bit addresses and several memories, [custom page
+sizes](https://github.com/WebAssembly/custom-page-sizes) and the atomic instructions and shared memories of
+[threads](https://github.com/WebAssembly/threads). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
 The charts compare it with other engines on five small programs that are already loaded, on an Apple M1 Max on 2026-12-29. With the
@@ -100,7 +101,7 @@ fn add(file: [u8], a: u32, b: u32) -> Result<u32, str> fails { wasm.Bad } {
             .Tick => {} // Look at the time here to stop a call that takes too long.
             .Memory(_) => break .Err("the memory is in use")
             .Thrown(_) => break .Err("an exception that nothing caught")
-            .Host { .. } | .Grow { .. } => break .Err("it has no imports and no memory")
+            .Host { .. } | .Grow { .. } | .Wait { .. } | .Notify { .. } => break .Err("it has no imports and no memory")
         }
     }
     s.finish(mut t)
@@ -125,6 +126,10 @@ Structures and arrays are in the store's heap, which may take `s.heap_most` byte
 refers to when it needs room. While a host's function runs other calls, `s.park(mut t)` gives the store the stack of the call
 that waits, and `s.unpark(mut t)` gives it back before the result is written; without that, nothing is freed until the inner
 calls are done. `s.keep_object(r)` keeps an object that only the caller refers to, until `s.let_go(r)`.
+
+The calls of a store run one at a time. For threads, begin a call for each and `run` them in turns: `Event.Tick` comes after
+`s.between` branches and calls. `Event.Wait` and `Event.Notify` say when one waits for another and when one wakes others, and
+[wasm/atomics_tests.blood](wasm/atomics_tests.blood) has an example with a lock.
 
 A module may ask for more memory than there is. Look at `limits.bytes()` of the module's memories before `instantiate`.
 
@@ -262,7 +267,7 @@ a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out o
 `tests/wasi-suite.sh` fetches the [WASI test suite](https://github.com/WebAssembly/wasi-testsuite) at a fixed commit and runs its
 72 programs for preview 1. All pass, as they do in wasmtime with the same script.
 
-`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 18,000 generated
+`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 21,000 generated
 modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
 modules are valid with `wasm-tools`.
 

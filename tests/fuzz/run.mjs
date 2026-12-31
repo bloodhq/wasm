@@ -22,7 +22,7 @@ class Random {
 		return x % 7 === 0 ? Infinity : ((x % 2001) - 1000) / 8
 	}
 }
-const kinds = [[/unreachable/, 'unreachable'], [/memory access/, 'memory'], [/by zero/, 'zero'], [/divide result/, 'overflow'], [/float unrep/, 'conversion'], [/table|null function|function signature|element segment/, 'table'], [/call stack/, 'stack'], [/data segment/, 'memory'], [/illegal cast/, 'cast'], [/array element/, 'array'], [/array is too large/, 'heap'], [/null/, 'null']]
+const kinds = [[/unreachable/, 'unreachable'], [/memory access/, 'memory'], [/by zero/, 'zero'], [/divide result/, 'overflow'], [/float unrep/, 'conversion'], [/table|null function|function signature|element segment/, 'table'], [/call stack/, 'stack'], [/data segment/, 'memory'], [/illegal cast/, 'cast'], [/unaligned/, 'unaligned'], [/array element/, 'array'], [/array is too large/, 'heap'], [/null/, 'null']]
 const trap = e => e instanceof WebAssembly.Exception ? 'exception' : kinds.find(([p]) => p.test(e.message))?.[1] ?? e.message
 const show = (t, v) => {
 	if (t === 'i32') return `${v >>> 0}`

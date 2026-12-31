@@ -33,6 +33,7 @@ fn Host.call(mut h: Host, codes: native.Codes, f: u64, args: [u64]) -> Result<u6
                 }
             }
             .Thrown(_) => break .Err("an exception")
+            .Wait { .. } | .Notify { .. } => break .Err("a shared memory")
             .Grow { memory, pages, to } => { t.stack[to] = h.s.grow_memory(memory, pages) ?? 0xffff_ffff }
         }
     }

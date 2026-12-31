@@ -160,7 +160,9 @@ fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> needs { na
                 ticks += 1
                 if ticks > 20_000 { break .Err("it takes too long") }
             }
-            .Host { .. } => {}
+            .Host { .. } | .Notify { .. } => {}
+            // Nothing else runs that could notify it.
+            .Wait { to, .. } => t.stack[to] = 2
             .Memory(_) => break .Err("no memory")
             .Thrown(_) => break .Err(THROWN)
             .Grow { memory, pages, to } => t.stack[to] = r.s.grow_memory(memory, pages) ?? 0xffff_ffff

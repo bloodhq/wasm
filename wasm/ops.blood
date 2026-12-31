@@ -118,6 +118,9 @@ const OP_MEMORY: u8 = 0xbc
 const OP_MEMORY_SIMD: u8 = 0xbd
 /// a: the first argument, b: a reference to the function, c: 1 for a tail call; next word: as for OP_TAIL_INDIRECT.
 const OP_CALL_REF: u8 = 0xbe
+/// a: the address, with the values after it, and the result. b: the second byte of the instruction in WebAssembly; next
+/// word: as for OP_MEMORY.
+const OP_ATOMIC: u8 = 0xbf
 
 /// With a small number for the right side: add, mul, and, or, xor, shl, shr_s, shr_u.
 const OP_IMM32: u8 = 200

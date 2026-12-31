@@ -96,6 +96,14 @@ priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u6
                 if sys.late { break .Trap { why: "the time is up", trace: s.trace(t) } }
                 t.stack[base] = r.to_u64()
             }
+            // The program has one thread, so nothing notifies it.
+            .Notify { .. } => {}
+            .Wait { timeout, to, .. } => {
+                if timeout < 0 { break .Trap { why: "the program waits and nothing can wake it", trace: s.trace(t) } }
+                let left = if sys.until == std.u64.MAX { std.i64.MAX } else { (sys.until - std.num.min(sys.until, std.sys.Clock.now())).to_i64() }
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(timeout, left).to_u64()))
+                t.stack[to] = 2
+            }
             .Memory(_) => break .Trap { why: "the memory is in use", trace: [] }
             .Grow { memory, pages, to } => {
                 let size = s.memories[memory].data.len() + pages * s.memories[memory].limits.page

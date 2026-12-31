@@ -26,6 +26,8 @@ const WHY_THROW: u8 = 9
 const WHY_THROW_REF: u8 = 10
 /// There is no room for a new object of b words. The instruction runs again.
 const WHY_ROOM: u8 = 11
+/// memory.atomic.wait or notify: see `Store.waits`.
+const WHY_WAIT: u8 = 12
 /// Traps: what the message is, see `trap_text`.
 pub const TRAP_UNREACHABLE: u8 = 20
 pub const TRAP_MEMORY: u8 = 21
@@ -43,6 +45,8 @@ pub const TRAP_NULL_REF: u8 = 31
 pub const TRAP_CAST: u8 = 32
 pub const TRAP_ARRAY: u8 = 33
 pub const TRAP_HEAP: u8 = 34
+pub const TRAP_UNALIGNED: u8 = 35
+pub const TRAP_WAIT: u8 = 36
 
 pub fn trap_text(why: u8) -> str {
     match why {
@@ -59,6 +63,8 @@ pub fn trap_text(why: u8) -> str {
         32 => "illegal cast"
         33 => "array element access out of bounds"
         34 => "too many objects"
+        35 => "operation does not support unaligned accesses"
+        36 => "atomic wait on a memory that isn't shared"
         _ => "Maximum call stack size exceeded"
     }
 }
@@ -324,6 +330,19 @@ fn exec(single: bool, m: Module, ids: [u32], kinds: [Kind], inst: Instance, mut 
                     break
                 }
                 pc += 1
+            }
+            0xbf => {
+                let next = code[pc]
+                pc += 1
+                let op = byte_of(w >> 32)
+                if op < 0x10 {
+                    p.a = a
+                    why = WHY_WAIT
+                    break
+                }
+                let d = inst.memories[next >> 32]
+                why = if d == inst.memory { atomic(mut regs[0..slots], mut mem[0..size], op, a, next & 0xffff_ffff) } else { atomic(mut regs[0..slots], mut memories[d].data, op, a, next & 0xffff_ffff) }
+                if why != WHY_DONE { break }
             }
             0xbc | 0xbd => {
                 let next = code[pc]

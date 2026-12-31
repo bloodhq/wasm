@@ -31,6 +31,8 @@ pub struct Limits {
     pub page: u64 = PAGE
     /// Addresses and sizes are 64-bit numbers.
     pub wide: bool = false
+    /// Threads can share the memory: `memory.atomic.wait` works.
+    pub shared: bool = false
 }
 /// The most pages that a memory can have here, or elements a table. With 64-bit addresses it is one less: a greater address
 /// than 0xffffffff becomes that one, which no memory has. See `Translator.address`.

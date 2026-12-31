@@ -45,6 +45,18 @@ node tests/fuzz/run.mjs "$out/objects.list" >"$out/objects.v8"
 wait $ours; wait $compiled; wait $unchecked
 if cmp "$out/objects.ours" "$out/objects.compiled" && cmp "$out/objects.ours" "$out/objects.unchecked" && diff <(alike "$out/objects.ours") <(alike "$out/objects.v8") >"$out/objects.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/objects.ours") calls do the same"; else echo "FAILED: see $out/objects.*"; failed=1; fi
 
+# For an address that is both unaligned and out of bounds V8 has one trap or the other.
+echo "3,000 modules with atomic instructions"
+mkdir "$out/atomics"
+seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/atomics.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/atomics"
+find "$out/atomics" -name '*.wasm' | sort >"$out/atomics.list"
+build/fuzz run "$out/atomics.list" >"$out/atomics.ours" & ours=$!
+build/fuzz --compile run "$out/atomics.list" >"$out/atomics.compiled" & compiled=$!
+build/fuzz --unchecked run "$out/atomics.list" >"$out/atomics.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/atomics.list" >"$out/atomics.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/atomics.ours" "$out/atomics.compiled" && cmp "$out/atomics.ours" "$out/atomics.unchecked" && diff <(sed 's/unaligned/memory/' "$out/atomics.ours") <(sed 's/unaligned/memory/' "$out/atomics.v8") >"$out/atomics.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/atomics.ours") calls do the same"; else echo "FAILED: see $out/atomics.*"; failed=1; fi
+
 echo "3,000 modules with many branches and loops, here and in V8"
 mkdir "$out/joins"
 seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/joins.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/joins"

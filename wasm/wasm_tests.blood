@@ -94,6 +94,7 @@ fn Bench.call(mut x: Bench, name: str, args: [u64]) -> Result<u64, str> {
             .Host { base, .. } => t.stack[base] += 100
             .Memory(_) => break .Err("memory")
             .Thrown(_) => break .Err("exception")
+            .Wait { .. } | .Notify { .. } => break .Err("wait")
             .Grow { memory, pages, to } => t.stack[to] = x.s.grow_memory(memory, pages) ?? 0xffff_ffff
         }
     }
@@ -196,7 +197,7 @@ test "wasm: modules that are refused" {
         ("0103010000", "type 0x0 isn't supported")
         ("ff00", "unknown section 255")
         ("010100010100", "unexpected section 1")
-        ("0503010300", "shared memory isn't supported")
+        ("0503010201", "shared memory must have a maximum")
         ("01", "unexpected end")
         // A function of type () -> i32 that gives nothing, an i64, and one that takes a local it doesn't have.
         ("0105016000017f030201000a040102000b", "expected 1 elements on the stack")

@@ -1071,7 +1071,7 @@ fn Translator.pop_place(mut t: Translator, o: Offset) -> u32 fails { Bad } {
     e.slot
 }
 /// The same for operands that were popped into the slots from `slot` on: `wide` has a flag for each.
-priv fn Translator.narrow_args(mut t: Translator, slot: u32, wide: [bool]) {
+fn Translator.narrow_args(mut t: Translator, slot: u32, wide: [bool]) {
     for i in 0..wide.len { if wide[i] { let _ = t.narrow(Entry { typ: I64, slot: slot + lo(i) }) } }
     t.forget()
 }
@@ -1591,6 +1591,7 @@ priv fn Translator.instruction(mut t: Translator, m: Module, mut r: Reader, b: [
         0xfb => t.object(m, mut r, b)?
         0xfc => t.misc(m, mut r, b)?
         0xfd => t.vector(m, mut r, b)?
+        0xfe => t.atomic(m, mut r, b)?
         _ => fail Bad { msg: "invalid opcode 0x${hex(op)}" }
     }
 }

@@ -580,6 +580,12 @@ pub enum Event {
     Memory(u32)
     /// `grow_memory` is asked for; slot `to` gets what it returns, or 0xffffffff.
     Grow { memory: u32, pages: u64, to: u64 }
+    /// The call waits until `Event.Notify` names the same place, or for `timeout` nanoseconds if that isn't negative. Slot
+    /// `to` gets 0 or, when the time is over, 2, and `run` goes on. Only with shared memories.
+    Wait { memory: u32, at: u64, timeout: i64, to: u64 }
+    /// At most `count` calls that wait at byte `at` go on, those that began to wait first. Slot `to` gets how many: it has
+    /// 0, so if none ever waits there is nothing to do.
+    Notify { memory: u32, at: u64, count: u32, to: u64 }
     /// The call is over: nothing caught this exception. It is in `exceptions` until `finish` or `restart`, and longer
     /// with `hold`.
     Thrown(u64)
@@ -698,6 +704,10 @@ pub fn Store.run_with(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [u
                 // Looking at all objects takes a while, but only after as many new ones.
                 t.place.fuel -= std.num.min(t.place.fuel, t.place.b >> 5)
                 if !s.room(t.place.b, .Some(t)) { return .Trap(TRAP_HEAP) }
+            }
+            12 => {
+                let e = s.waits(mut t, i)
+                if !(e is .Tick) { return e }
             }
             _ => return .Trap(why)
         }
@@ -1037,6 +1047,7 @@ pub fn Store.import_fault(s: Store, m: u32, im: Extern, g: Given, typ: u32, muta
             // The bytes of a memory in use may be with the host: its size is asked there. See `pages_fault`.
             if s.memories[d].limits.page != im.limits.page { return "imported memory has another page size" }
             if s.memories[d].limits.wide != im.limits.wide { return "imported memory has another type of addresses" }
+            if s.memories[d].limits.shared != im.limits.shared { return "mismatch in shared state of memory" }
             maximum_fault("memory", s.memories[d].limits, im.limits)
         }
         .Global(_) => s.global_fault(m, im, typ, mutable)

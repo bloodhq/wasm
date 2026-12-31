@@ -1,0 +1,103 @@
+namespace wasm
+
+// `wasm-tools parse` gives LOCK for:
+//
+//   (module
+//     (memory (export "memory") 1 1 shared)
+//     ;; Takes the lock at 0, adds 1 to the number at 4 n times, and gives the lock back.
+//     (func (export "add") (param $n i32) (result i32) (local $waits i32)
+//       (loop $again
+//         (block $has
+//           (loop $try
+//             (br_if $has (i32.eqz (i32.atomic.rmw.cmpxchg (i32.const 0) (i32.const 0) (i32.const 1))))
+//             (local.set $waits (i32.add (local.get $waits) (i32.eqz (memory.atomic.wait32 (i32.const 0) (i32.const 1) (i64.const -1)))))
+//             (br $try)))
+//         (i32.store (i32.const 4) (i32.add (i32.load (i32.const 4)) (i32.const 1)))
+//         (i32.atomic.store (i32.const 0) (i32.const 0))
+//         (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))
+//         (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//       (local.get $waits))
+//     (func (export "wait") (param i32 i64) (result i32) (memory.atomic.wait32 (i32.const 8) (local.get 0) (local.get 1)))
+//   )
+
+const LOCK: [str; 3] = [
+    "0061736d01000000010c0260017f017f60027f7e017f0303020001050401030101071703066d656d6f72790200036164640000047761697400010a64025501017f03400240034041004100",
+    "4101fe480200450d01200141004101427ffe010200456a21010c000b0b4104410428020041016a36020041004100fe17020041004101fe0002001a200041016b22000d000b20010b0c0041",
+    "0820002001fe0102000b002a046e616d65020d01000200016e0105776169747303140100030005616761696e01036861730203747279",
+]
+
+fn lock() -> (Store, u32) fails { Bad, std.Malformed } {
+    let b: Vec<u8> = []
+    for part in LOCK { let _ = b.push_hex_decoded(part)? }
+    // The calls take turns often.
+    let s = Store { between: 7 }
+    let m = s.add_module(compile(b, 1000)?)
+    let (inst, trap) = s.instantiate(m, [])
+    assert trap == 0
+    (move s, inst)
+}
+
+test "wasm: threads that share a lock" {
+    let (s, inst) = lock()?
+    let .Some(.Function(f)) = s.exported(inst, "add") else { fail Bad { msg: "add" } }
+    let threads: Vec<Task> = []
+    for _ in 0..4 {
+        let .Some(t) = s.begin(f) else { fail Bad { msg: "begin" } }
+        t.stack[0] = 200
+        threads.push(move t)
+    }
+    // The threads that wait, those that wait longest first, with the slot for the answer.
+    let waiting: Vec<(u64, u64)> = []
+    let done = [false, false, false, false]
+    let notified: u64 = 0
+    let k: u64 = 0
+    while done != [true, true, true, true] {
+        let i = k % 4
+        k += 1
+        assert k < 1_000_000
+        let waits = false
+        for (w, _) in waiting { if w == i { waits = true } }
+        if done[i] || waits { continue }
+        match s.run(mut threads[i]) {
+            .Done => done[i] = true
+            .Tick => {}
+            .Wait { at, timeout, to, .. } => {
+                assert at == 0 && timeout == -1
+                waiting.push((i, to))
+            }
+            .Notify { at, count, to, .. } => {
+                assert at == 0 && count == 1
+                if waiting.is_empty() { continue }
+                let (w, slot) = waiting[0]
+                let _ = waiting.try_remove(0)
+                threads[w].stack[slot] = 0
+                threads[i].stack[to] = 1
+                notified += 1
+            }
+            _ => assert false
+        }
+    }
+    let had: u64 = 0
+    for i in 0..4 { had += threads[i].stack[0] }
+    assert had == notified && notified > 0
+    assert std.bytes.load_u32_le(s.memories[s.instances[inst].memory].data, 4) == 800
+    for i in 0..4 { s.finish(mut threads[i]) }
+}
+test "wasm: waiting that ends at once" {
+    let (s, inst) = lock()?
+    // Another value than the one in memory.
+    assert ask(mut s, inst, "wait", [5, 0], 0) == .Ok(1)
+    let .Some(.Function(f)) = s.exported(inst, "wait") else { fail Bad { msg: "wait" } }
+    let .Some(t) = s.begin(f) else { fail Bad { msg: "begin" } }
+    t.stack[0] = 0
+    t.stack[1] = 1000
+    match s.run(mut t) {
+        .Wait { at, timeout, to, .. } => {
+            assert at == 8 && timeout == 1000
+            t.stack[to] = 2
+        }
+        _ => assert false
+    }
+    assert s.run(mut t) is .Done && t.stack[0] == 2
+    s.finish(mut t)
+}

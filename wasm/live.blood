@@ -214,6 +214,10 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             l.reads(b)
         }
         OP_GC => l.object(m, a, b, c, next)
+        OP_ATOMIC => {
+            if b < 0x17 || b > 0x1d { l.writes(a) }
+            for i in 0..3 { l.reads(a + lo(i)) }
+        }
         // The operations with one or two operands. c is 0 or no slot with one, which does no harm.
         x if (x >= 0x45 && x <= 0x82) || (x >= 0x86 && x <= 0xbb) || x == OP_LOAD32_SUM || x == OP_LOAD64_SUM || x == OP_LOAD8_SUM => {
             l.writes(a)
