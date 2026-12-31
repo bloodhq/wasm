@@ -32,8 +32,6 @@ struct Parked {
     end: u64
 }
 
-/// So many words are given out before the first collection: 4 MB.
-priv const LEAST: u64 = 524_288
 /// Free parts of less than this many words aren't used.
 priv const TINY: u64 = 4
 
@@ -163,7 +161,7 @@ fn Store.room(mut s: Store, size: u64, t: Option<view Task>) -> bool {
     if s.heap.next(size) { return true }
     let most = std.num.min(s.heap_most >> 3, 0xffff_ffff)
     if t is .Some(x) && s.begun == s.parked.len() + 1 {
-        if s.heap.since >= std.num.max(LEAST, s.heap.live) || s.heap.size() + size > most {
+        if s.heap.since >= std.num.max(s.heap_least >> 3, s.heap.live) || s.heap.size() + size > most {
             let end = s.frame_end(x)
             s.collect(x.stack[0..std.num.min(end, x.stack.len())])
             if s.heap.next(size) { return true }

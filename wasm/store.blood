@@ -85,6 +85,8 @@ pub struct Store {
     /// Structures and arrays: see heap.blood. They may take `heap_most` bytes.
     heap: Heap = Heap {}
     pub heap_most: u64 = 1_073_741_824
+    /// Objects are collected when they took so many bytes, or as many as were in use after the last time if that is more.
+    pub heap_least: u64 = 4_194_304
     parked: Vec<Parked> = []
     kept: Map<u64, u64> = Map.new()
     /// Free places of the lists above; those of globals with their lengths.
@@ -805,7 +807,9 @@ priv fn Store.slow(mut s: Store, mut t: Task, i: u32) -> u8 {
         SLOW_DATA_DROP | SLOW_ELEM_DROP | SLOW_TABLE_SIZE | SLOW_TABLE_GROW | SLOW_MEMORY_SIZE | SLOW_MEMORY_GROW | SLOW_FUNCTION_IS => 0
         SLOW_ARRAY_DATA | SLOW_ARRAY_ELEMENTS => lo(t.stack[a + 1]).to_u64()
         SLOW_ARRAY_COPY => lo(t.stack[a + 4]).to_u64()
-        SLOW_ARRAY_INIT_DATA | SLOW_ARRAY_INIT_ELEMENTS | SLOW_ARRAY_FILL => lo(t.stack[a + 3]).to_u64()
+        SLOW_ARRAY_INIT_DATA | SLOW_ARRAY_INIT_ELEMENTS => lo(t.stack[a + 3]).to_u64()
+        // After the value, which is one slot or two.
+        SLOW_ARRAY_FILL => lo(t.stack[a + 2 + width(s.modules[s.instances[i].module].m.defs[y & 0xffff_ffff].fields[0].typ).to_u64()]).to_u64()
         _ => lo(t.stack[a + 2]).to_u64()
     }
     t.place.fuel -= std.num.min(t.place.fuel, many >> 5)

@@ -46,7 +46,10 @@ fn letter(why: u8) -> str {
         23 => "overflow"
         24 => "conversion"
         28 => "stack"
-        29 => "null"
+        29 | 31 => "null"
+        32 => "cast"
+        33 => "array"
+        34 => "heap"
         _ => "table"
     }
 }
@@ -101,6 +104,14 @@ fn hash(b: [u8]) -> u32 {
     h
 }
 
+/// Whether JavaScript can't pass one of the types. References that can't be null aren't given either.
+fn hidden(types: [u32], given: bool) -> bool {
+    for t in types {
+        if t == wasm.V128 || t & 0xff == wasm.EXNREF || t & 0xff == wasm.NOEXNREF || (given && t & wasm.NON_NULL != 0) { return true }
+    }
+    false
+}
+
 /// Runs what a module exports, and adds what happens to `out`. False if some of it takes too long.
 priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, between: u64, mut out: std.bytes.Bytes) -> bool needs { native.Machine } {
     for x in m.memories { if x.limits.bytes() > MOST { return true } }
@@ -109,7 +120,7 @@ priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, between: u64,
         if im.ext.kind != wasm.FUNCTION { return true }
         given.push(.Host)
     }
-    let s = wasm.Store { reserve, between, table_room: ELEMENTS }
+    let s = wasm.Store { reserve, between, table_room: ELEMENTS, heap_least: 0 }
     let codes = native.Codes {}
     defer codes.drop()
     if compile {
@@ -138,7 +149,7 @@ priv fn explore(move m: wasm.Module, compile: bool, reserve: bool, between: u64,
         if e.kind != wasm.FUNCTION { continue }
         let index = e.index
         let sig = s.module(k).sig(index)
-        if sig.params.contains(wasm.V128) || sig.results.contains(wasm.V128) { continue }
+        if hidden(sig.params, true) || hidden(sig.results, false) { continue }
         for round in 0..3 {
             let r = Random { x: (1 + i * 31 + round * 7919).to_u32() }
             let args: Vec<u64> = []

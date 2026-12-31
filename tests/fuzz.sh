@@ -8,7 +8,7 @@ seed=${1:-0} out=build/fuzz.d spec=${BLOOD_WASM_SPEC:-build/spec} failed=0
 [ -d "$spec/v2" ] || { echo "run tests/spec.sh first"; exit 2; }
 rm -rf "$out"; mkdir -p "$out"/{made,bent}
 "$blood" build fuzz.main -o build/fuzz
-find "$spec"/{v2,tail-call,extended-const,page-sizes,exceptions} -name '*.wasm' | sort >"$out/seeds"
+find "$spec"/{v2,tail-call,extended-const,page-sizes,exceptions,v3} -name '*.wasm' | sort >"$out/seeds"
 
 # macOS's seq writes 1e+06 for a million without -f.
 echo "1,500 generated modules, here and in V8"
@@ -22,6 +22,28 @@ if diff "$out/made.ours" "$out/made.compiled" >"$out/made.modes"; then echo "ok:
 # V8 has one message for what the specification calls overflow and invalid conversion.
 alike() { sed -E 's/ overflow$/ conversion/; s/start .*data segment.*/start memory/' "$1"; }
 if diff <(alike "$out/made.ours") <(alike "$out/made.v8") >"$out/made.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/made.ours") calls do the same"; else echo "FAILED: see $out/made.diff"; failed=1; fi
+
+echo "1,500 generated modules with what version 3 of WebAssembly has"
+mkdir "$out/v3"
+seq -f %.0f $((seed * 1500 + 1)) $((seed * 1500 + 1500)) | xargs -P 4 -n 50 bash tests/fuzz/generate.sh --v3 "$out/v3"
+find "$out/v3" -name '*.wasm' | sort >"$out/v3.list"
+build/fuzz run "$out/v3.list" >"$out/v3.ours" & ours=$!
+build/fuzz --compile run "$out/v3.list" >"$out/v3.compiled" & compiled=$!
+build/fuzz --unchecked run "$out/v3.list" >"$out/v3.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/v3.list" >"$out/v3.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/v3.ours" "$out/v3.compiled" && cmp "$out/v3.ours" "$out/v3.unchecked" && diff <(alike "$out/v3.ours") <(alike "$out/v3.v8") >"$out/v3.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/v3.ours") calls do the same"; else echo "FAILED: see $out/v3.*"; failed=1; fi
+
+echo "3,000 modules with objects"
+mkdir "$out/objects"
+seq -f %.0f $((seed * 3000 + 1)) $((seed * 3000 + 3000)) | xargs -P 4 -n 50 sh -c 'for i; do python3 tests/fuzz/objects.py "$i" | wasm-tools parse - -o "$0/$i.wasm"; done' "$out/objects"
+find "$out/objects" -name '*.wasm' | sort >"$out/objects.list"
+build/fuzz run "$out/objects.list" >"$out/objects.ours" & ours=$!
+build/fuzz --compile run "$out/objects.list" >"$out/objects.compiled" & compiled=$!
+build/fuzz --unchecked run "$out/objects.list" >"$out/objects.unchecked" & unchecked=$!
+node tests/fuzz/run.mjs "$out/objects.list" >"$out/objects.v8"
+wait $ours; wait $compiled; wait $unchecked
+if cmp "$out/objects.ours" "$out/objects.compiled" && cmp "$out/objects.ours" "$out/objects.unchecked" && diff <(alike "$out/objects.ours") <(alike "$out/objects.v8") >"$out/objects.diff"; then echo "ok: $(grep -c '^  [0-9]' "$out/objects.ours") calls do the same"; else echo "FAILED: see $out/objects.*"; failed=1; fi
 
 echo "3,000 modules with many branches and loops, here and in V8"
 mkdir "$out/joins"

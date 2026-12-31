@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs WebAssembly's own tests. The first run fetches them (the commits named below) and turns them into JSON and
-# .wasm files with wast2json, from the package wabt. They are kept in $BLOOD_WASM_SPEC, or build/spec.
+# .wasm files with wast2json, from the package wabt, and those of version 3 with wasm-tools. They are kept in
+# $BLOOD_WASM_SPEC, or build/spec.
 #
 #   tests/spec.sh             the counts for each set and file with a failure or skip
 #   tests/spec.sh v2 simd     only set v2's files whose names contain "simd"; every failure is printed
@@ -15,8 +16,9 @@ sets="v1 spec 977f97014c962f7bd1291fcc6d28b41a924882bf * --disable-bulk-memory -
 v2 spec fffc6e12fa454e475455a7b58d3b5dc343980c10 *
 tail-call tail-call a6003d06aefef41e20a3e36fe2e500062555c895 return_call* --enable-tail-call
 extended-const extended-const 8d4f6aa2b00a8e7c0174410028625c6a176db8a1 {global,data,elem} --enable-extended-const
-page-sizes custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b custom-page-sizes/custom-page-sizes* --enable-custom-page-sizes
-exceptions custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b exceptions/* --enable-exceptions"
+page-sizes custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b custom-page-sizes/custom-page-sizes* --enable-custom-page-sizes --enable-multi-memory
+exceptions custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b exceptions/* --enable-exceptions
+v3 spec 7296ef2a49f97948933a429d754ef3beb4a132ac *"
 
 known=$(wast2json --help)
 fetch() {
@@ -33,6 +35,11 @@ fetch() {
     timeout 300 git -C "$dir/$set.src" fetch -q --depth 1 --filter=blob:none origin "$commit"
     timeout 300 git -C "$dir/$set.src" -c advice.detachedHead=false checkout -q "$commit"
     mkdir -p "$dir/$set"
+    if [ "$set" = v3 ]; then
+        version_3
+        touch "$dir/$set/done"
+        return
+    fi
     for f in $(eval "ls -d $(printf '%q' "$dir/$set.src/test/core")/$files.wast $(printf '%q' "$dir/$set.src/test/core")/simd/$files.wast" 2>/dev/null); do
         name=$(basename "$f" .wast)
         if [ "$set" = v1 ]; then
@@ -40,12 +47,8 @@ fetch() {
             # runner goes by the function's, and --no-check leaves it alone.
             perl -pi -e 's/^\(assert_return_(canonical|arithmetic)_nan (.*)\)\s*$/(assert_return $2 (f64.const nan:$1))\n/' "$f"
         fi
-        if [ "$set" = page-sizes ]; then
-            # Modules with two memories, which the runtime doesn't have: one is taken out, the other becomes two modules.
-            perl -0pi -e 's/;; Can copy between.*?(?=;; Can link together)//s; s/^\(module \$m\n(.*?)\n(.*?)\n\)\n\(register "m" \$m\)/(module\n$1)\n(register "m")\n(module\n$2)\n(register "large")/msg; s/"m" "large-pages/"large" "large-pages/g' "$f"
-        fi
         if [ "$set" = exceptions ]; then
-            # Modules with recursive types and with typed references, which the runtime doesn't have.
+            # Modules with recursive types and with typed references, which wast2json doesn't read. Version 3 has them too.
             perl -0pi -e 's/;; Link-time typing.*//s; s/\(module\n  \(type \$t \(func\)\)\n  \(func \$dummy\).*?(?=;; try_table acts)//s' "$f"
         fi
         # shellcheck disable=SC2086
@@ -55,6 +58,26 @@ fetch() {
         fi
     done
     touch "$dir/$set/done"
+}
+# Files of the same name are in different folders, so each one's name gets that of its folder.
+version_3() {
+    (cd "$dir/v3.src/test/core" && find . -name '*.wast' | sort) | while read -r f; do
+        name=${f#./} name=${name%.wast} name=${name//\//_}
+        if ! wasm-tools json-from-wast "$dir/v3.src/test/core/$f" -o "$dir/v3/$name.json" --wasm-dir "$dir/v3" >"$dir/v3/$name.log" 2>&1; then echo "$name" >>"$dir/v3/unconverted"; fi
+    done
+    # The modules that are written as text and are valid become binary ones.
+    python3 - "$dir/v3" <<'END'
+import glob, json, os, subprocess, sys
+for f in glob.glob(sys.argv[1] + "/*.json"):
+    j = json.load(open(f))
+    for c in j["commands"]:
+        if c["type"] == "module" and c.get("module_type") == "text":
+            text = os.path.join(sys.argv[1], c["filename"])
+            subprocess.run(["wasm-tools", "parse", text, "-o", text + ".wasm"], check=True)
+            c["filename"] += ".wasm"
+            c["module_type"] = "binary"
+    json.dump(j, open(f, "w"))
+END
 }
 jobs=()
 while read -r set repo commit files options; do

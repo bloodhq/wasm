@@ -22,7 +22,7 @@ class Random {
 		return x % 7 === 0 ? Infinity : ((x % 2001) - 1000) / 8
 	}
 }
-const kinds = [[/unreachable/, 'unreachable'], [/memory access/, 'memory'], [/by zero/, 'zero'], [/divide result/, 'overflow'], [/float unrep/, 'conversion'], [/table|null function|function signature|element segment/, 'table'], [/call stack/, 'stack'], [/null/, 'null']]
+const kinds = [[/unreachable/, 'unreachable'], [/memory access/, 'memory'], [/by zero/, 'zero'], [/divide result/, 'overflow'], [/float unrep/, 'conversion'], [/table|null function|function signature|element segment/, 'table'], [/call stack/, 'stack'], [/data segment/, 'memory'], [/illegal cast/, 'cast'], [/array element/, 'array'], [/array is too large/, 'heap'], [/null/, 'null']]
 const trap = e => e instanceof WebAssembly.Exception ? 'exception' : kinds.find(([p]) => p.test(e.message))?.[1] ?? e.message
 const show = (t, v) => {
 	if (t === 'i32') return `${v >>> 0}`
@@ -31,7 +31,7 @@ const show = (t, v) => {
 	if (t === 'f64') return bits.setFloat64(0, v), v !== v ? 'nan' : `d${bits.getBigUint64(0)}`
 	return v === null ? 'null' : 'ref'
 }
-const types = { 0x7f: 'i32', 0x7e: 'i64', 0x7d: 'f32', 0x7c: 'f64', 0x7b: 'v128', 0x70: 'funcref', 0x6f: 'externref' }
+const types = { 0x7f: 'i32', 0x7e: 'i64', 0x7d: 'f32', 0x7c: 'f64', 0x7b: 'v128' }
 
 /** The exports with their functions' types, and the memory's name: JavaScript doesn't tell the types. */
 function exportsOf(b) {
@@ -39,13 +39,30 @@ function exportsOf(b) {
 	const u32 = () => { let v = 0, s = 0; for (;;) { const c = b[at++]; v += (c & 127) * 2 ** s; s += 7; if (c < 128) return v } }
 	const list = f => Array.from({ length: u32() }, f)
 	const name = () => { const n = u32(); return b.subarray(at, (at += n)).toString() }
-	const limits = () => { const f = b[at++]; u32(); if (f) u32() }
+	const limits = () => { const f = b[at++]; u32(); if (f & 1) u32() }
+	// A reference to an exception, or one that can't be null, is a type that JavaScript can't pass or that isn't passed here.
+	const value = () => {
+		const t = b[at++]
+		if (t in types) return types[t]
+		if (t !== 0x63 && t !== 0x64) return t === 0x69 || t === 0x74 ? 'exn' : 'ref'
+		const h = b[at]
+		u32()
+		return h === 0x69 || h === 0x74 ? 'exn' : t === 0x64 ? 'some' : 'ref'
+	}
+	const one = () => {
+		let form = b[at++]
+		if (form === 0x50 || form === 0x4f) { list(u32); form = b[at++] }
+		if (form === 0x60) return sigs.push({ params: list(value), results: list(value) })
+		const field = () => { if (b[at] === 0x78 || b[at] === 0x77) at++; else value(); at++ }
+		if (form === 0x5f) list(field); else field()
+		sigs.push({})
+	}
 	const sigs = [], funcs = []
 	let found = []
 	while (at < b.length) {
 		const id = b[at++], end = u32() + at
-		if (id === 1) list(() => { at++; sigs.push({ params: list(() => types[b[at++]]), results: list(() => types[b[at++]]) }) })
-		else if (id === 2) list(() => { name(); name(); const k = b[at++]; if (k === 0) funcs.push(u32()); else if (k === 1) at++, limits(); else if (k === 2) limits(); else at += 2 })
+		if (id === 1) list(() => { if (b[at] === 0x4e) { at++; list(one) } else one() })
+		else if (id === 2) list(() => { name(); name(); const k = b[at++]; if (k === 0) funcs.push(u32()); else if (k === 1) value(), limits(); else if (k === 2) limits(); else value(), at++ })
 		else if (id === 3) list(() => funcs.push(u32()))
 		else if (id === 7) found = list(() => ({ name: name(), kind: b[at++], index: u32() }))
 		at = end
@@ -63,10 +80,10 @@ for (const file of readFileSync(process.argv[2], 'utf8').trim().split('\n')) {
 		try { x = new WebAssembly.Instance(m, {}).exports } catch (e) { say('start ' + trap(e)); break run }
 		const all = exportsOf(b)
 		for (const [i, e] of all.entries()) {
-			if (e.kind !== 0 || e.params.includes('v128') || e.results.includes('v128')) continue
+			if (e.kind !== 0 || e.params.includes('some') || ['v128', 'exn'].some(t => e.params.includes(t) || e.results.includes(t))) continue
 			for (let round = 0; round < 3; round++) {
 				const r = new Random(1 + i * 31 + round * 7919)
-				const args = e.params.map(t => t === 'i32' ? r.i32() | 0 : t === 'i64' ? (BigInt(r.i32()) << 32n) | BigInt(r.i32()) : t[0] === 'f' && t[1] !== 'u' ? r.float() : null)
+				const args = e.params.map(t => t === 'i32' ? r.i32() | 0 : t === 'i64' ? (BigInt(r.i32()) << 32n) | BigInt(r.i32()) : t[0] === 'f' ? r.float() : null)
 				try {
 					let v = x[e.name](...args)
 					if (e.results.length < 2) v = [v]
@@ -77,7 +94,7 @@ for (const file of readFileSync(process.argv[2], 'utf8').trim().split('\n')) {
 				}
 			}
 		}
-		const mem = all.find(e => e.kind === 2)
+		const mem = all.find(e => e.kind === 2 && e.index === 0)
 		if (mem) {
 			const d = new Uint8Array(x[mem.name].buffer)
 			let h = 2166136261

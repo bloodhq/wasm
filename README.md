@@ -2,8 +2,9 @@
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 1 and 2 (including SIMD), tail calls, exceptions, extended constant
-expressions and [custom page sizes](https://github.com/WebAssembly/custom-page-sizes). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
+The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 3.0, which has
+SIMD, tail calls, exceptions, garbage-collected objects, 64-bit addresses and several memories, and
+[custom page sizes](https://github.com/WebAssembly/custom-page-sizes). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
 `d09aaeb4285ab82bcccdc24aaea780e81a95f140`.
 
 The charts compare it with other engines on five small programs that are already loaded, on an Apple M1 Max on 2026-12-29. With the
@@ -120,13 +121,20 @@ tag and its values, until `finish`. `s.hold(x)` keeps it longer, until `s.releas
 `s.throw(mut t, x)` instead of writing a result, where `x` comes from `s.new_exception(tag, values)`. That returns false if
 nothing catches it. A tag for an import comes from an instance that exports it, or from `s.tag_alone(params)`.
 
+Structures and arrays are in the store's heap, which may take `s.heap_most` bytes (1 GB). A call frees those that nothing
+refers to when it needs room. While a host's function runs other calls, `s.park(mut t)` gives the store the stack of the call
+that waits, and `s.unpark(mut t)` gives it back before the result is written; without that, nothing is freed until the inner
+calls are done. `s.keep_object(r)` keeps an object that only the caller refers to, until `s.let_go(r)`.
+
+A module may ask for more memory than there is. Look at `limits.bytes()` of the module's memories before `instantiate`.
+
 `wasm.compile_while` takes a function as its last argument and gives up when that returns false, for example when a time limit
 has passed. It is asked every few thousand instructions.
 
 ### The package `native`
 
 The package `native` compiles a module to machine code for arm64 Macs. It works on the same stack as the interpreter, and leaves
-SIMD, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
+SIMD, objects, memories other than the first, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
 time limits are the same.
 
 It isn't in v0.1.0. Until there is a release with it, name a commit of `main`, for `wasm` too:
@@ -230,23 +238,23 @@ tests/spec.sh
 tests/wasi.sh
 ```
 
-`tests/spec.sh` fetches WebAssembly's own tests at fixed commits and runs them. It needs `wast2json` from wabt. Results on
-2026-12-28, on 2026-12-29 for custom page sizes and on 2026-12-30 for exceptions:
+`tests/spec.sh` fetches WebAssembly's own tests at fixed commits and runs them. It needs `wast2json` from wabt and `wasm-tools`.
+Results on 2026-12-30:
 
 | Tests | Files | Passed | Failed | Skipped |
 |---|---|---|---|---|
-| Version 1 | 73 | 18,828 | 0 | 442 |
-| Version 2 | 148 | 52,915 | 0 | 1,091 |
+| Version 3 | 260 | 64,245 | 0 | 1,290 |
+| Version 2 | 148 | 52,896 | 0 | 1,110 |
+| Version 1 | 73 | 18,815 | 0 | 455 |
 | Tail calls | 2 | 108 | 0 | 11 |
-| Extended constant expressions | 3 | 287 | 0 | 3 |
-| Custom page sizes | 2 | 61 | 0 | 3 |
+| Extended constant expressions | 3 | 281 | 0 | 9 |
+| Custom page sizes | 2 | 65 | 0 | 3 |
 | Exceptions | 4 | 90 | 0 | 2 |
 
-The skipped ones test the text format, which the runtime doesn't read, except for 12 of version 1 that version 2 changed;
-`CHANGED` in [spec/main.blood](spec/main.blood) lists those.
+The skipped ones test the text format, which the runtime doesn't read, except for 50 that a later version of
+WebAssembly changed: see `changed` in [spec/main.blood](spec/main.blood).
 
-The tests of custom page sizes are changed where a module has two memories, and those of exceptions are cut where a module has
-recursive types or typed references. The runtime supports none of these. `tests/spec.sh` says how.
+The older tests of exceptions are cut where `wast2json` can't read a module. Version 3 has those modules too.
 
 `tests/wasi.sh` needs zig, Go, Rust with the target `wasm32-wasip1`, wat2wasm and wasmtime. It compares a C program, a Go program,
 a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out of the granted folders.
@@ -254,7 +262,7 @@ a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out o
 `tests/wasi-suite.sh` fetches the [WASI test suite](https://github.com/WebAssembly/wasi-testsuite) at a fixed commit and runs its
 72 programs for preview 1. All pass, as they do in wasmtime with the same script.
 
-`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 13,500 generated
+`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 18,000 generated
 modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
 modules are valid with `wasm-tools`.
 
