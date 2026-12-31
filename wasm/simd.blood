@@ -168,8 +168,10 @@ priv fn access(op: u32, a: u32, b: u32, c: u32, lane: u8, o: Offset) -> (u64, u6
     if o.memory == 0 { return (word(OP_SIMD, a, b, c), op.to_u64() | lane.to_u64() << 8 | o.n.to_u64() << 32) }
     (word(OP_MEMORY_SIMD, a, b, c), o.n.to_u64() | o.memory.to_u64() << 32 | lane.to_u64() << 48 | op.to_u64() << 56)
 }
+/// Whether it is a load or a store.
+fn accesses(op: u8) -> bool { op <= 11 || (op >= 84 && op <= 93) }
 /// How many bytes of memory an instruction uses.
-priv fn access_bytes(op: u32) -> u64 {
+fn access_bytes(op: u32) -> u64 {
     match op {
         0 | 11 => 16
         7 | 84 | 88 => 1
@@ -202,20 +204,20 @@ priv fn missing(op: u32) -> bool {
         _ => false
     }
 }
-priv fn is_shift(op: u32) -> bool {
+fn is_shift(op: u32) -> bool {
     match op {
         107 | 108 | 109 | 139 | 140 | 141 | 171 | 172 | 173 | 203 | 204 | 205 => true
         _ => false
     }
 }
 /// any_true, all_true, bitmask.
-priv fn to_number(op: u32) -> bool {
+fn to_number(op: u32) -> bool {
     match op {
         83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => true
         _ => false
     }
 }
-priv fn takes_one(op: u32) -> bool {
+fn takes_one(op: u32) -> bool {
     match op {
         77 | 94 | 95 | 96 | 97 | 98 | 103 | 104 | 105 | 106 | 116 | 117 | 122 | 124 | 125 | 126 | 127 => true
         128 | 129 | 135 | 136 | 137 | 138 | 148 | 160 | 161 | 167 | 168 | 169 | 170 | 192 | 193 | 199 | 200 | 201 | 202 => true

@@ -1,0 +1,638 @@
+namespace wasm
+
+// The machine code for vectors, see simd.blood. A vector has two slots of the frame. In registers it is an entry of
+// `Gen.floats` with the kind VEC, or a pin with 64 more than the register's number. v24 is for one instruction.
+
+/// The pin that has the slot: its register if this is the lower half, and 64 more for the upper one, or NO_PIN.
+fn Gen.vector_pin(g: Gen, slot: u32) -> u32 {
+    if g.zone == 0 { return NO_PIN }
+    let e = g.regions[g.zone - 1]
+    for i in e.first..e.first + e.count {
+        let p = g.pins[i]
+        if p.reg < 64 { continue }
+        if p.slot == slot { return p.reg - 64 }
+        if p.slot + 1 == slot { return p.reg }
+    }
+    NO_PIN
+}
+/// v = the two words from word `i` on, from where x`from` points to. Uses v24.
+fn Gen.load_vector(mut g: Gen, v: u32, from: u32, i: u32) {
+    if from == 1 { g.top = std.num.max(g.top, i + 1) }
+    if i & 1 == 0 { return g.r2(0x3dc0_0000 | i / 2 << 10, v, from) }
+    if i < 32 { return g.r2(0x3cc0_0000 | i * 8 << 12, v, from) }
+    g.r2(0xfd40_0000 | i << 10, v, from)
+    g.r2(0xfd40_0000 | (i + 1) << 10, 24, from)
+    g.r2(0x6e18_0400, v, 24)
+}
+fn Gen.store_vector(mut g: Gen, v: u32, from: u32, i: u32) {
+    if from == 1 { g.top = std.num.max(g.top, i + 1) }
+    if i & 1 == 0 { return g.r2(0x3d80_0000 | i / 2 << 10, v, from) }
+    if i < 32 { return g.r2(0x3c80_0000 | i * 8 << 12, v, from) }
+    g.r2(0xfd00_0000 | i << 10, v, from)
+    g.r2(0x5e18_0400, 24, v)
+    g.r2(0xfd00_0000 | (i + 1) << 10, 24, from)
+}
+fn Gen.move_vector(mut g: Gen, d: u32, v: u32) { if d != v { g.r3(0x4ea0_1c00, d, v, v) } }
+/// Whether a pin has a part of the vector, but not all of it.
+priv fn Gen.split(g: Gen, slot: u32) -> bool {
+    if g.zone == 0 { return false }
+    g.pin(slot) != NO_PIN || g.pin(slot + 1) != NO_PIN || g.vector_pin(slot) != NO_PIN || g.vector_pin(slot + 1) != NO_PIN
+}
+
+/// The register that has the vector in `slot` and the next one.
+fn Gen.vector(mut g: Gen, slot: u32) -> u32 {
+    g.top = std.num.max(g.top, slot + 1)
+    let v = g.vector_pin(slot)
+    if v < 64 { return v }
+    if g.split(slot) {
+        // The halves come together in a register.
+        let r = g.take_float()
+        for i in 0u32..2 {
+            let half = g.full(slot + i)
+            g.r2(if i == 0 { 0x9e67_0000 } else { 0x4e18_1c00 }, r, half)
+        }
+        return r
+    }
+    for h in g.floats {
+        if h.slot == slot && h.kind == VEC {
+            g.busy_floats |= 1 << h.reg
+            return h.reg
+        }
+    }
+    // The frame gets what only other registers have.
+    for i in 0..g.held.len() { if g.held[i].owed && (g.held[i].slot == slot || g.held[i].slot == slot + 1) { g.pay(i) } }
+    for i in 0..g.floats.len() { if g.floats[i].owed && (g.floats[i].covers(slot) || g.floats[i].covers(slot + 1)) { g.pay_float(i) } }
+    g.saw(slot, false, AS_VECTOR)
+    g.saw(slot + 1, false, AS_HALF)
+    let r = g.take_float()
+    g.load_slots(r, slot, true)
+    g.floats.push(Held { slot, reg: r, kind: VEC })
+    r
+}
+priv fn Gen.load_slots(mut g: Gen, r: u32, slot: u32, load: bool) {
+    if slot + 1 < MOST_OWED { return if load { g.load_vector(r, 1, slot) } else { g.store_vector(r, 1, slot) } }
+    // Far slots take more.
+    if load {
+        g.load_slot(0xfd40_0000, 8, r, slot)
+        g.load_slot(0xfd40_0000, 8, 24, slot + 1)
+        return g.r2(0x6e18_0400, r, 24)
+    }
+    g.load_slot(0xfd00_0000, 8, r, slot)
+    g.r2(0x5e18_0400, 24, r)
+    g.load_slot(0xfd00_0000, 8, 24, slot + 1)
+}
+/// A register for the slots' new value, to be given to `set_vector`. As for `dest`, it may be an operand's.
+fn Gen.dest_vector(mut g: Gen, slot: u32) -> u32 {
+    let v = g.vector_pin(slot)
+    if v < 64 { v } else { g.take_float() }
+}
+fn Gen.set_vector(mut g: Gen, slot: u32, r: u32) {
+    g.top = std.num.max(g.top, slot + 1)
+    let v = g.vector_pin(slot)
+    if v >= 64 && g.split(slot) {
+        let low = g.take()
+        g.r2(0x9e66_0000, low, r)
+        let high = g.take()
+        g.r2(0x4e18_3c00, high, r)
+        g.set(slot, low, FULL)
+        return g.set(slot + 1, high, FULL)
+    }
+    g.forget_vector(slot)
+    if v < 64 { return g.move_vector(v, r) }
+    g.saw(slot, true, AS_VECTOR)
+    g.saw(slot + 1, true, AS_HALF)
+    let own = r
+    if g.pinned_floats >> r & 1 != 0 {
+        own = g.take_float()
+        g.move_vector(own, r)
+    }
+    let owed = slot + 1 < MOST_OWED
+    if !owed { g.load_slots(own, slot, false) }
+    g.floats.push(Held { slot, reg: own, kind: VEC, owed })
+}
+/// Both slots get a new value. Unlike with `outdated` for one after the other, nothing of the old one goes to the frame.
+priv fn Gen.forget_vector(mut g: Gen, slot: u32) {
+    let i: u64 = 0
+    while i < g.floats.len() { if g.floats[i].kind == VEC && g.floats[i].slot == slot { remove_at(mut g.floats, i) } else { i += 1 } }
+    g.outdated(slot)
+    g.outdated(slot + 1)
+}
+
+/// d = the vector with these halves.
+fn Gen.vector_constant(mut g: Gen, d: u32, x: u64, y: u64) {
+    if x == y {
+        if x == 0 { return g.put(0x6f00_e400 | d) }
+        // Bytes that are all the same.
+        if x == (x & 0xff) * 0x0101_0101_0101_0101 { return g.put(0x4f00_e400 | (lo(x) >> 5 & 7) << 16 | (lo(x) & 31) << 5 | d) }
+    }
+    g.pool.push((g.here(), x, y))
+    g.put(0x9c00_0000 | d)
+}
+
+/// The operation for lanes of `s`: 0 for 8 bits up to 3 for 64.
+priv fn sized(op: u32, s: u32) -> u32 { op | s << 22 }
+/// Of a lane's number: the part of an instruction that says which it is.
+priv fn lane_bit(lane: u32, s: u32) -> u32 { (lane << (s + 1) | 1 << s) << 16 }
+
+/// The comparisons 35 to 76 and 214 to 219: the instruction, whether the operands change places, and whether the result is
+/// turned around.
+priv fn comparison(op: u32) -> (u32, bool, bool) {
+    if op >= 65 && op <= 76 {
+        let double: u32 = if op >= 71 { 0x40_0000 } else { 0 }
+        return match (op - 65) % 6 {
+            0 => (0x4e20_e400 | double, false, false)
+            1 => (0x4e20_e400 | double, false, true)
+            2 => (0x6ea0_e400 | double, true, false)
+            3 => (0x6ea0_e400 | double, false, false)
+            4 => (0x6e20_e400 | double, true, false)
+            _ => (0x6e20_e400 | double, false, false)
+        }
+    }
+    if op >= 214 {
+        return match op - 214 {
+            0 => (0x6ee0_8c00, false, false)
+            1 => (0x6ee0_8c00, false, true)
+            2 => (0x4ee0_3400, true, false)
+            3 => (0x4ee0_3400, false, false)
+            4 => (0x4ee0_3c00, true, false)
+            _ => (0x4ee0_3c00, false, false)
+        }
+    }
+    let s = (op - 35) / 10
+    match (op - 35) % 10 {
+        0 => (sized(0x6e20_8c00, s), false, false)
+        1 => (sized(0x6e20_8c00, s), false, true)
+        2 => (sized(0x4e20_3400, s), true, false)
+        3 => (sized(0x6e20_3400, s), true, false)
+        4 => (sized(0x4e20_3400, s), false, false)
+        5 => (sized(0x6e20_3400, s), false, false)
+        6 => (sized(0x4e20_3c00, s), true, false)
+        7 => (sized(0x6e20_3c00, s), true, false)
+        8 => (sized(0x4e20_3c00, s), false, false)
+        _ => (sized(0x6e20_3c00, s), false, false)
+    }
+}
+/// The instruction that does the operation with two vectors, or 0.
+priv fn with_two(op: u32) -> u32 {
+    match op {
+        // The second is the mask for tbl, whose table comes where others have the first.
+        14 => 0x4e00_0000
+        78 => 0x4e20_1c00
+        79 => 0x4e60_1c00
+        80 => 0x4ea0_1c00
+        81 => 0x6e20_1c00
+        110 | 142 | 174 | 206 => sized(0x4e20_8400, (op - 110) / 32)
+        113 | 145 | 177 | 209 => sized(0x6e20_8400, (op - 113) / 32)
+        111 | 143 => sized(0x4e20_0c00, (op - 111) / 32)
+        112 | 144 => sized(0x6e20_0c00, (op - 112) / 32)
+        114 | 146 => sized(0x4e20_2c00, (op - 114) / 32)
+        115 | 147 => sized(0x6e20_2c00, (op - 115) / 32)
+        118 | 150 | 182 => sized(0x4e20_6c00, (op - 118) / 32)
+        119 | 151 | 183 => sized(0x6e20_6c00, (op - 119) / 32)
+        120 | 152 | 184 => sized(0x4e20_6400, (op - 120) / 32)
+        121 | 153 | 185 => sized(0x6e20_6400, (op - 121) / 32)
+        123 | 155 => sized(0x6e20_1400, (op - 123) / 32)
+        130 => 0x6e60_b400
+        149 => 0x4e60_9c00
+        181 => 0x4ea0_9c00
+        156 | 188 | 220 => sized(0x0e20_c000, (op - 156) / 32)
+        157 | 189 | 221 => sized(0x4e20_c000, (op - 157) / 32)
+        158 | 190 | 222 => sized(0x2e20_c000, (op - 158) / 32)
+        159 | 191 | 223 => sized(0x6e20_c000, (op - 159) / 32)
+        228 | 240 => 0x4e20_d400 | (op - 228) / 12 << 22
+        229 | 241 => 0x4ea0_d400 | (op - 229) / 12 << 22
+        230 | 242 => 0x6e20_dc00 | (op - 230) / 12 << 22
+        231 | 243 => 0x6e20_fc00 | (op - 231) / 12 << 22
+        232 | 244 => 0x4ea0_f400 | (op - 232) / 12 << 22
+        233 | 245 => 0x4e20_f400 | (op - 233) / 12 << 22
+        _ => 0
+    }
+}
+/// The one or two instructions that do the operation with one vector. The second takes the first one's result.
+priv fn with_one(op: u32) -> (u32, u32) {
+    match op {
+        77 => (0x6e20_5800, 0)
+        94 => (0x0e61_6800, 0)
+        95 => (0x0e61_7800, 0)
+        96 | 128 | 160 | 192 => (sized(0x4e20_b800, (op - 96) / 32), 0)
+        97 | 129 | 161 | 193 => (sized(0x6e20_b800, (op - 97) / 32), 0)
+        98 => (0x4e20_5800, 0)
+        103 => (0x4ea1_8800, 0)
+        104 => (0x4e21_9800, 0)
+        105 => (0x4ea1_9800, 0)
+        106 => (0x4e21_8800, 0)
+        116 => (0x4ee1_8800, 0)
+        117 => (0x4e61_9800, 0)
+        122 => (0x4ee1_9800, 0)
+        148 => (0x4e61_8800, 0)
+        124 | 126 => (sized(0x4e20_2800, (op - 124) / 2), 0)
+        125 | 127 => (sized(0x6e20_2800, (op - 125) / 2), 0)
+        135 | 167 | 199 => (0x0f00_a400 | 8 << (op - 135) / 32 << 16, 0)
+        136 | 168 | 200 => (0x4f00_a400 | 8 << (op - 136) / 32 << 16, 0)
+        137 | 169 | 201 => (0x2f00_a400 | 8 << (op - 137) / 32 << 16, 0)
+        138 | 170 | 202 => (0x6f00_a400 | 8 << (op - 138) / 32 << 16, 0)
+        224 => (0x4ea0_f800, 0)
+        225 => (0x6ea0_f800, 0)
+        227 => (0x6ea1_f800, 0)
+        236 => (0x4ee0_f800, 0)
+        237 => (0x6ee0_f800, 0)
+        239 => (0x6ee1_f800, 0)
+        248 => (0x4ea1_b800, 0)
+        249 => (0x6ea1_b800, 0)
+        250 => (0x4e21_d800, 0)
+        251 => (0x6e21_d800, 0)
+        252 => (0x4ee1_b800, 0x0ea1_4800)
+        253 => (0x6ee1_b800, 0x2ea1_4800)
+        254 => (0x0f20_a400, 0x4e61_d800)
+        _ => (0x2f20_a400, 0x6e61_d800)
+    }
+}
+
+/// OP_SIMD.
+fn Gen.vectors(mut g: Gen, m: Module, end: u64, w: u64, x: u64) {
+    let a = lo(w >> 16) & 0xffff
+    let b = lo(w >> 32) & 0xffff
+    let c = lo(w >> 48)
+    let op = lo(x) & 0xff
+    let lane = lo(x >> 8) & 0xff
+    if accesses(byte_of(x)) { return g.vector_access(m, end, op, lane, a, b, c, x >> 32) }
+    if op >= 15 && op <= 20 {
+        // All lanes are the number.
+        let s = if op <= 17 { op - 15 } else if op == 19 { 2 } else { 3 }
+        if op >= 19 {
+            let v = g.float(b)
+            let d = g.dest_vector(a)
+            g.r2(0x4e00_0400 | lane_bit(0, s), d, v)
+            return g.set_vector(a, d)
+        }
+        let r = g.of(b, s == 3)
+        let d = g.dest_vector(a)
+        g.r2(0x4e00_0c00 | lane_bit(0, s), d, r)
+        return g.set_vector(a, d)
+    }
+    if op >= 21 && op <= 34 { return g.lane(op, lane, a, b, c) }
+    if to_number(op) { return g.about_all(op, a, b) }
+    if is_shift(op) { return g.vector_shift(op, a, b, c) }
+    if op == 13 { return g.shuffle(m, a, b, c, lo(x >> 32)) }
+    if takes_one(op) {
+        let v = g.vector(b)
+        let d = g.dest_vector(a)
+        let (first, second) = with_one(op)
+        g.r2(first, d, v)
+        if second != 0 { g.r2(second, d, d) }
+        return g.set_vector(a, d)
+    }
+    let p = g.vector(b)
+    let q = if c == b { p } else { g.vector(c) }
+    let both = with_two(op)
+    if both != 0 {
+        let d = g.dest_vector(a)
+        g.r3(both, d, p, q)
+        return g.set_vector(a, d)
+    }
+    if (op >= 35 && op <= 76) || (op >= 214 && op <= 219) {
+        let (how, turned, not) = comparison(op)
+        let d = g.dest_vector(a)
+        if turned { g.r3(how, d, q, p) } else { g.r3(how, d, p, q) }
+        if not { g.r2(0x6e20_5800, d, d) }
+        return g.set_vector(a, d)
+    }
+    // The rest is done in v24, as the result may have an operand's register. That comes first: taking it may use v24.
+    let z = if op == 82 { g.vector(lo(x >> 32)) } else { 0 }
+    let d = g.dest_vector(a)
+    match op {
+        82 => {
+            g.move_vector(24, z)
+            g.r3(0x6e60_1c00, 24, p, q)
+        }
+        101 | 102 | 133 | 134 => {
+            let s = if op >= 133 { 1u32 } else { 0 }
+            let signed = op % 32 == 5
+            g.r2(sized(if signed { 0x0e21_4800 } else { 0x2e21_2800 }, s), 24, p)
+            g.r2(sized(if signed { 0x4e21_4800 } else { 0x6e21_2800 }, s), 24, q)
+        }
+        154 | 186 => {
+            // Products, then sums of neighbours.
+            let s = (op - 154) / 32
+            g.r3(sized(0x0e20_c000, s), 24, p, q)
+            g.r3(sized(0x4e20_c000, s), d, p, q)
+            g.r3(sized(0x4e20_bc00, s + 1), d, 24, d)
+            return g.set_vector(a, d)
+        }
+        213 => for i in 0u32..2 {
+            g.r2(0x4e08_3c00 | i << 20, 17, p)
+            g.r2(0x4e08_3c00 | i << 20, 30, q)
+            g.r3(0x9b00_7c00, 17, 17, 30)
+            g.r2(if i == 0 { 0x9e67_0000 } else { 0x4e18_1c00 }, 24, 17)
+        }
+        _ => { // pmin, pmax
+            let double: u32 = if op >= 246 { 0x40_0000 } else { 0 }
+            if op == 234 || op == 246 { g.r3(0x6ea0_e400 | double, 24, p, q) } else { g.r3(0x6ea0_e400 | double, 24, q, p) }
+            g.r3(0x6e60_1c00, 24, q, p)
+        }
+    }
+    g.move_vector(d, 24)
+    g.set_vector(a, d)
+}
+/// One lane as a number, or a vector with another number in a lane.
+priv fn Gen.lane(mut g: Gen, op: u32, lane: u32, a: u32, b: u32, c: u32) {
+    let v = g.vector(b)
+    match op {
+        21 | 22 | 24 | 25 | 27 | 29 => {
+            let s: u32 = if op <= 22 { 0 } else if op <= 25 { 1 } else if op == 27 { 2 } else { 3 }
+            let d = g.dest(a)
+            g.r2((if op == 21 || op == 24 { 0x0e00_2c00 } else if s == 3 { 0x4e00_3c00 } else { 0x0e00_3c00 }) | lane_bit(lane, s), d, v)
+            g.set(a, d, if s == 3 { FULL } else { CLEAN })
+        }
+        31 | 33 => {
+            let d = g.dest_float(a)
+            g.r2(0x5e00_0400 | lane_bit(lane, if op == 31 { 2 } else { 3 }), d, v)
+            g.set_float(a, d)
+        }
+        _ => {
+            let s: u32 = if op == 23 { 0 } else if op == 26 { 1 } else if op == 28 || op == 32 { 2 } else { 3 }
+            let float = op >= 32
+            let r = if float { g.float(c) } else { g.of(c, s == 3) }
+            let d = g.dest_vector(a)
+            if float && d == r {
+                g.move_vector(24, r)
+                r = 24
+            }
+            g.move_vector(d, v)
+            g.r2((if float { 0x6e00_0400 } else { 0x4e00_1c00 }) | lane_bit(lane, s), d, r)
+            g.set_vector(a, d)
+        }
+    }
+}
+/// any_true, all_true and bitmask.
+priv fn Gen.about_all(mut g: Gen, op: u32, a: u32, b: u32) {
+    let v = g.vector(b)
+    if op == 83 {
+        g.r3(0x6ea0_a400, 24, v, v)
+        g.r2(0x9e66_0000, 17, 24)
+        g.r2(0xf100_0000, 31, 17)
+        return g.flag(a, NE)
+    }
+    let s = (op - 99) / 32
+    if (op - 99) % 32 == 0 {
+        if s == 3 {
+            // 0 or -1 for each half, and then their sum.
+            g.r2(0x4ee0_9800, 24, v)
+            g.r2(0x5ef1_b800, 24, 24)
+            g.r2(0x9e66_0000, 17, 24)
+            g.r2(0xf100_0000, 31, 17)
+            return g.flag(a, EQ)
+        }
+        g.r2(sized(0x6e31_a800, s), 24, v)
+        g.r2(0x1e26_0000, 17, 24)
+        g.r2(0x7100_0000, 31, 17)
+        return g.flag(a, NE)
+    }
+    if s == 3 {
+        g.r2(0x4e08_3c00, 16, v)
+        g.r2(0x4e18_3c00, 17, v)
+        g.r2(0xd37f_fc00, 16, 16)
+        g.r2(0xd37f_fc00, 17, 17)
+        let d = g.dest(a)
+        g.r3(0x0b00_0000 | 1 << 10, d, 16, 17)
+        return g.set(a, d, CLEAN)
+    }
+    // Each lane that is negative gets a bit of its own.
+    let bits = g.take_float()
+    let half: u64 = match s {
+        0 => 0x8040_2010_0804_0201
+        1 => 0x0008_0004_0002_0001
+        _ => 0x0000_0002_0000_0001
+    }
+    g.vector_constant(bits, half, match s {
+        0 => half
+        1 => 0x0080_0040_0020_0010
+        _ => 0x0000_0008_0000_0004
+    })
+    g.r2(0x4f00_0400 | ((8 << s) + 1) << 16, 24, v)
+    g.r3(0x4e20_1c00, 24, 24, bits)
+    let d = g.dest(a)
+    if s == 0 {
+        // The upper eight go to the upper bytes of the eight lanes.
+        g.r3(0x6e00_4000, bits, 24, 24)
+        g.r3(0x4e00_3800, 24, 24, bits)
+    }
+    g.r2(if s == 2 { 0x4eb1_b800 } else { 0x4e71_b800 }, 24, 24)
+    g.r2(if s == 2 { 0x1e26_0000 } else { 0x0e02_3c00 }, d, 24)
+    g.set(a, d, CLEAN)
+}
+/// Shifts of all lanes by the same number.
+priv fn Gen.vector_shift(mut g: Gen, op: u32, a: u32, b: u32, c: u32) {
+    let s = (op - 107) / 32
+    let bits = 8u32 << s
+    // shl, shr_s, shr_u.
+    let k = (op - 107) % 32
+    let right = g.right
+    g.right = .None
+    let v = g.vector(b)
+    if right is .Some(x) {
+        let n = lo(x) & (bits - 1)
+        let d = g.dest_vector(a)
+        if n == 0 { g.move_vector(d, v) } else {
+            g.r2(match k {
+                0 => 0x4f00_5400 | (bits + n) << 16
+                1 => 0x4f00_0400 | (bits * 2 - n) << 16
+                _ => 0x6f00_0400 | (bits * 2 - n) << 16
+            }, d, v)
+        }
+        return g.set_vector(a, d)
+    }
+    let r = g.low(c)
+    let d = g.dest_vector(a)
+    g.r2(0x1200_0000 | (s + 2) << 10, 17, r)
+    // Shifts to the right are to the left by less than 0.
+    if k != 0 { g.r3(0x4b00_0000, 17, 31, 17) }
+    g.r2(0x4e00_0c00 | lane_bit(0, s), 24, 17)
+    g.r3(sized(if k == 1 { 0x4e20_4400 } else { 0x6e20_4400 }, s), d, v, 24)
+    g.set_vector(a, d)
+}
+
+/// Whether the constant at g.pc for slot a is only the mask of a shuffle after it, which takes it from the code.
+fn Gen.goes_to_shuffle(g: Gen, m: Module, end: u64, a: u32) -> bool {
+    let pc = g.pc + 3
+    if pc + 1 >= end || g.labels[pc - g.start] != 0 || byte_of(m.code[pc]) != OP_SIMD { return false }
+    let x = m.code[pc + 1]
+    let b = lo(m.code[pc] >> 32) & 0xffff
+    let c = lo(m.code[pc] >> 48)
+    let apart = b + 1 < a || b > a + 1
+    byte_of(x) == 13 && lo(x >> 32) == a && apart && (c + 1 < a || c > a + 1) && !g.live.at(pc + 2, a) && !g.live.at(pc + 2, a + 1)
+}
+/// The lanes of slots b and c that the vector in slot `mask` names.
+priv fn Gen.shuffle(mut g: Gen, m: Module, a: u32, b: u32, c: u32, mask: u32) {
+    let from = g.pc - 3
+    if g.mask != from || g.mask_slot != mask || g.labels[g.pc - g.start] != 0 { return g.step() }
+    let x = m.code[from + 1]
+    let y = m.code[from + 2]
+    // With only one vector the numbers of its lanes are below 16.
+    let sixteens: u64 = 0x1010_1010_1010_1010
+    let first = x & sixteens == 0 && y & sixteens == 0
+    let second = x & sixteens == sixteens && y & sixteens == sixteens
+    let one = b == c || first || second
+    if one {
+        x &= ~sixteens
+        y &= ~sixteens
+    }
+    let p = g.vector(if second && !first { c } else { b })
+    let q = if one { p } else { g.vector(c) }
+    if g.one_shuffle(a, p, q, one, x, y) { return }
+    let table = g.take_float()
+    if one {
+        g.vector_constant(table, x, y)
+        let d = g.dest_vector(a)
+        g.r3(0x4e00_0000, d, p, table)
+        return g.set_vector(a, d)
+    }
+    // For numbers past the table tbl gives 0, and tbx leaves what there is.
+    let d = g.dest_vector(a)
+    g.vector_constant(table, x, y)
+    g.r3(0x4e00_0000, 24, p, table)
+    g.vector_constant(table, x ^ sixteens, y ^ sixteens)
+    g.r3(0x4e00_1000, 24, q, table)
+    g.move_vector(d, 24)
+    g.set_vector(a, d)
+}
+/// The byte that lane i takes.
+priv fn from_byte(x: u64, y: u64, i: u64) -> u64 { ((if i < 8 { x } else { y }) >> (i % 8 * 8)) & 31 }
+/// Shuffles that one or two instructions do. False for others.
+priv fn Gen.one_shuffle(mut g: Gen, a: u32, p: u32, q: u32, one: bool, x: u64, y: u64) -> bool {
+    let last: u64 = if one { 15 } else { 31 }
+    // How the lanes go for each instruction with lanes of 1, 2, 4 and 8 bytes: zip, uzp and trn, first and second.
+    let ops: [u32; 6] = [0x4e00_3800, 0x4e00_7800, 0x4e00_1800, 0x4e00_5800, 0x4e00_2800, 0x4e00_6800]
+    for s in 0..4 {
+        let size: u64 = 1 << s
+        let n = 16 / size
+        for k in 0..6 {
+            let same = true
+            for i in 0..16 {
+                let l = i / size
+                let from: u64 = match k {
+                    0 => l / 2 + l % 2 * n
+                    1 => l / 2 + n / 2 + l % 2 * n
+                    2 => l * 2
+                    3 => l * 2 + 1
+                    4 => l / 2 * 2 + l % 2 * n
+                    _ => l / 2 * 2 + 1 + l % 2 * n
+                }
+                if from_byte(x, y, i) != (from * size + i % size) & last {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                let d = g.dest_vector(a)
+                g.r3(sized(ops[k], lo(s)), d, p, q)
+                g.set_vector(a, d)
+                return true
+            }
+        }
+        // All take the same lane.
+        let lane = from_byte(x, y, 0) / size
+        let same = true
+        for i in 0..16 { if from_byte(x, y, i) != lane * size + i % size { same = false } }
+        if same {
+            let d = g.dest_vector(a)
+            g.r2(0x4e00_0400 | lane_bit(lo(lane & (n - 1)), lo(s)), d, if lane >= n { q } else { p })
+            g.set_vector(a, d)
+            return true
+        }
+    }
+    // A stretch of the two.
+    let start = from_byte(x, y, 0)
+    let same = true
+    for i in 0..16 { if from_byte(x, y, i) != (start + i) & last { same = false } }
+    if same && start < 16 {
+        let d = g.dest_vector(a)
+        g.r3(0x6e00_0000 | lo(start) << 11, d, p, q)
+        g.set_vector(a, d)
+        return true
+    }
+    if !one { return false }
+    // Each lane of 2, 4 or 8 bytes is turned.
+    for s in 1..4 {
+        let size: u64 = 1 << s
+        let turn = from_byte(x, y, 0)
+        let same = turn < size
+        for i in 0..16 { if from_byte(x, y, i) != i / size * size + (turn + i) % size { same = false } }
+        if !same || turn == 0 { continue }
+        if turn * 2 == size && s > 1 {
+            // Its halves change places: rev64 or rev32.
+            let d = g.dest_vector(a)
+            g.r2(sized(if s == 3 { 0x4e20_0800 } else { 0x6e20_0800 }, lo(s) - 1), d, p)
+            g.set_vector(a, d)
+            return true
+        }
+        // To the right by n bits: n to the right, and the rest inserted from the left.
+        let bits = lo(size) * 8
+        let n = lo(turn) * 8
+        let d = g.dest_vector(a)
+        g.r2(0x6f00_0400 | (bits * 2 - n) << 16, 24, p)
+        g.r2(0x6f00_5400 | (bits + bits - n) << 16, 24, p)
+        g.move_vector(d, 24)
+        g.set_vector(a, d)
+        return true
+    }
+    // Lanes of 8, 4 or 2 bytes with their parts in the opposite order.
+    for s in 1..4 {
+        for part in 0..s {
+            let same = true
+            for i in 0..16 { if from_byte(x, y, i) != i ^ ((1 << s) - 1) ^ ((1 << part) - 1) { same = false } }
+            if !same { continue }
+            let d = g.dest_vector(a)
+            g.r2(sized(if s == 3 { 0x4e20_0800 } else if s == 2 { 0x6e20_0800 } else { 0x4e20_1800 }, lo(part)), d, p)
+            g.set_vector(a, d)
+            return true
+        }
+    }
+    false
+}
+
+/// The loads and stores of memory 0.
+priv fn Gen.vector_access(mut g: Gen, m: Module, end: u64, op: u32, lane: u32, a: u32, b: u32, c: u32, offset: u64) {
+    let size = access_bytes(op)
+    let s = lo(size.trailing_zeros())
+    let stores = op == 11 || (op >= 88 && op <= 91)
+    let v = if stores { g.vector(a) } else if op >= 84 && op <= 87 { g.vector(c) } else { 0 }
+    if stores && op != 11 && lane != 0 {
+        g.r2(0x5e00_0400 | lane_bit(lane, s), 24, v)
+        v = 24
+    }
+    let r = g.low(b)
+    let more = offset + size
+    let far = more
+    if !g.unchecked && more > g.safe[r] {
+        let (most, _) = g.farthest(m.code, end, b, more, 0)
+        far = most
+    }
+    let (from, known) = g.address(r, g.is_clean(b, r), offset, far, size)
+    let store: u32 = match s {
+        0 => 0x3c00_0000
+        1 => 0x7c00_0000
+        2 => 0xbc00_0000
+        3 => 0xfc00_0000
+        _ => 0x3c80_0000
+    }
+    if stores {
+        if !known { g.fails_here() }
+        return g.put(store | from | v)
+    }
+    let d = g.dest_vector(a)
+    let to = if op >= 84 && op <= 87 { 24 } else { d }
+    if !known { g.fails_here() }
+    g.put(store | 0x40_0000 | from | to)
+    match op {
+        1 | 3 | 5 => g.r2(0x0f00_a400 | 8 << (op - 1) / 2 << 16, d, d)
+        2 | 4 | 6 => g.r2(0x2f00_a400 | 8 << (op - 2) / 2 << 16, d, d)
+        7 | 8 | 9 | 10 => g.r2(0x4e00_0400 | lane_bit(0, s), d, d)
+        84 | 85 | 86 | 87 => {
+            g.move_vector(d, v)
+            g.r2(0x6e00_0400 | lane_bit(lane, s), d, 24)
+        }
+        _ => {}
+    }
+    g.set_vector(a, d)
+}

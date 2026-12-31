@@ -136,6 +136,15 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
             l.reads(b + 1)
         }
         OP_CONST32 | OP_CONST64 | OP_GLOBAL_GET | OP_GLOBAL_GET_REF | OP_MEMORY_SIZE => l.writes(a)
+        OP_CONST128 | OP_GLOBAL_GET2 | OP_GLOBAL_GET2_REF => l.writes2(a)
+        OP_GLOBAL_SET2 | OP_GLOBAL_SET2_REF => l.reads2(a)
+        OP_SELECT2 => {
+            l.writes2(a)
+            l.reads(b)
+            l.reads2(c)
+            l.reads2(lo(next))
+        }
+        OP_SIMD => l.vector(a, b, c, next)
         OP_JUMP => {
             l.nothing()
             l.joins(w >> 32)
@@ -251,6 +260,39 @@ priv fn Live.before(mut l: Live, m: Module, pc: u64) -> bool {
         _ => l.all()
     }
     false
+}
+priv fn Live.reads2(mut l: Live, slot: u32) {
+    l.reads(slot)
+    l.reads(slot + 1)
+}
+priv fn Live.writes2(mut l: Live, slot: u32) {
+    l.writes(slot)
+    l.writes(slot + 1)
+}
+/// OP_SIMD: see simd.blood.
+priv fn Live.vector(mut l: Live, a: u32, b: u32, c: u32, next: u64) {
+    let op = lo(next) & 0xff
+    if op == 11 || (op >= 88 && op <= 91) {
+        l.reads2(a)
+        return l.reads(b)
+    }
+    if op <= 10 || (op >= 84 && op <= 93) || (op >= 15 && op <= 20) {
+        l.writes2(a)
+        l.reads(b)
+        if op >= 84 && op <= 87 { l.reads2(c) }
+        return
+    }
+    let replaces = op == 23 || op == 26 || (op >= 28 && op <= 34 && op % 2 == 0)
+    if (op >= 21 && op <= 33 && !replaces) || to_number(op) {
+        l.writes(a)
+        return l.reads2(b)
+    }
+    l.writes2(a)
+    l.reads2(b)
+    if replaces || is_shift(op) { return l.reads(c) }
+    if takes_one(op) { return }
+    l.reads2(c)
+    if op == 13 || op == 82 { l.reads2(lo(next >> 32)) }
 }
 /// OP_GC: see objects.blood.
 priv fn Live.object(mut l: Live, m: Module, a: u32, b: u32, c: u32, next: u64) {

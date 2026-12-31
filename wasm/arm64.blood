@@ -116,9 +116,11 @@ pub const MOST_CODE: u64 = 4096 * 4096
 const FULL: u8 = 0
 const CLEAN: u8 = 1
 priv const LOW: u8 = 2
+/// All 128 bits of a vector, which has this slot and the next one. Only in the list `floats`.
+const VEC: u8 = 3
 
 @derive(Copy)
-priv struct Held {
+struct Held {
     slot: u32
     reg: u32
     kind: u8 = 0
@@ -161,7 +163,7 @@ priv struct Fix {
     owes: u32 = 0
 }
 /// From this slot on, values are written to the frame at once: a write needs x16.
-priv const MOST_OWED: u32 = 4096
+const MOST_OWED: u32 = 4096
 /// `how` of an exit that is a load or store without a check.
 priv const FAILS: u8 = 2
 priv const FAR_JUMP: u8 = 0
@@ -175,7 +177,7 @@ priv const INTO: u8 = 4
 priv const MOST_FUNCTION: u64 = 200_000
 
 const NO_SLOT: u32 = 0xffff_ffff
-priv const NO_PIN: u32 = 255
+const NO_PIN: u32 = 255
 priv const NO_CODE: u64 = 0xffff_ffff
 /// Numbers below this that are added to an address count as a part of the offset.
 priv const NEAR_NUMBER: u64 = 4096
@@ -208,6 +210,11 @@ struct Gen {
     /// `ways` from `first` on, and then to `pc`.
     edges: Vec<Fix> = []
     ways: Vec<u32> = []
+    /// Vectors that the code loads from behind it: where the load is, and the halves.
+    pool: Vec<(u64, u64, u64)> = []
+    /// Where the last constant of 128 bits was, and its slot.
+    mask: u64 = 0
+    mask_slot: u32 = 0
     live: Live = Live {}
     /// Registers of the instruction in progress, and those to take next.
     busy: u32 = 0
@@ -451,8 +458,8 @@ fn Gen.load_slot(mut g: Gen, op: u32, size: u32, r: u32, slot: u32) {
     g.r2(0x9140_0000 | (slot >> 9) << 10, 16, 1)
     g.r2(op | ((slot & 511) * 8 / size) << 10, r, 16)
 }
-priv fn Gen.read(mut g: Gen, r: u32, slot: u32) { g.load_slot(0xf940_0000, 8, r, slot) }
-priv fn Gen.write(mut g: Gen, r: u32, slot: u32) { g.load_slot(0xf900_0000, 8, r, slot) }
+fn Gen.read(mut g: Gen, r: u32, slot: u32) { g.load_slot(0xf940_0000, 8, r, slot) }
+fn Gen.write(mut g: Gen, r: u32, slot: u32) { g.load_slot(0xf900_0000, 8, r, slot) }
 
 priv fn Gen.forget(mut g: Gen) {
     g.held.clear()
@@ -470,26 +477,38 @@ fn Gen.renew(mut g: Gen, r: u32) {
     if g.placed == r { g.placed = 32 }
     g.sure &= ~(1 << r)
 }
+/// Whether the entry has the value of the slot.
+@inline(always)
+fn Held.covers(h: Held, slot: u32) -> bool { h.slot == slot || (h.kind == VEC && h.slot + 1 == slot) }
+/// Whether both are for the same slots.
+@inline(always)
+fn Held.same(h: Held, o: Held) -> bool { h.slot == o.slot && (h.kind == VEC) == (o.kind == VEC) }
+/// Whether what the entry has is live at pc.
+@inline(always)
+fn Gen.needs(g: Gen, pc: u64, h: Held) -> bool { g.live.at(pc, h.slot) || (h.kind == VEC && g.live.at(pc, h.slot + 1)) }
+/// Loads or stores the entry's floating-point register.
+fn Gen.load_held(mut g: Gen, h: Held) { if h.kind == VEC { g.load_vector(h.reg, 1, h.slot) } else { g.load_slot(0xfd40_0000, 8, h.reg, h.slot) } }
+fn Gen.store_held(mut g: Gen, h: Held) { if h.kind == VEC { g.store_vector(h.reg, 1, h.slot) } else { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) } }
 /// Writes to the frame what only registers have, of the slots that are live at pc. Changes no register and no flags.
 priv fn Gen.flush(mut g: Gen, pc: u64) {
     for i in 0..g.held.len() { if g.held[i].owed && g.live.at(pc, g.held[i].slot) { g.pay(i) } }
-    for i in 0..g.floats.len() { if g.floats[i].owed && g.live.at(pc, g.floats[i].slot) { g.pay_float(i) } }
+    for i in 0..g.floats.len() { if g.floats[i].owed && g.needs(pc, g.floats[i]) { g.pay_float(i) } }
 }
-priv fn Gen.pay(mut g: Gen, i: u64) {
+fn Gen.pay(mut g: Gen, i: u64) {
     let h = g.held[i]
     g.write(h.reg, h.slot)
     g.held[i].owed = false
 }
-priv fn Gen.pay_float(mut g: Gen, i: u64) {
+fn Gen.pay_float(mut g: Gen, i: u64) {
     let h = g.floats[i]
-    g.load_slot(0xfd00_0000, 8, h.reg, h.slot)
+    g.store_held(h)
     g.floats[i].owed = false
 }
-priv fn remove_at(mut list: Vec<Held>, i: u64) {
+fn remove_at(mut list: Vec<Held>, i: u64) {
     list[i] = list[list.len() - 1]
     let _ = list.try_pop()
 }
-priv fn drop_slot(mut list: Vec<Held>, slot: u32) {
+fn drop_slot(mut list: Vec<Held>, slot: u32) {
     let i: u64 = 0
     while i < list.len() { if list[i].slot == slot { remove_at(mut list, i) } else { i += 1 } }
 }
@@ -497,14 +516,17 @@ priv fn drop_reg(mut list: Vec<Held>, r: u32) {
     let i: u64 = 0
     while i < list.len() { if list[i].reg == r { remove_at(mut list, i) } else { i += 1 } }
 }
-/// The register that the slot has in this region, 32 more for a floating-point one, or NO_PIN.
-priv fn Gen.pin(g: Gen, slot: u32) -> u32 {
+/// What a pin is as an entry.
+fn Pin.held(p: Pin) -> Held { if p.reg >= 64 { Held { slot: p.slot, reg: p.reg - 64, kind: VEC, owed: p.written } } else { Held { slot: p.slot, reg: p.reg & 31, owed: p.written } } }
+/// The register that the slot has in this region, 32 more for a floating-point one, or NO_PIN. Also for a slot of a vector:
+/// see `vector_pin`.
+fn Gen.pin(g: Gen, slot: u32) -> u32 {
     if g.zone == 0 { return NO_PIN }
     let e = g.regions[g.zone - 1]
-    for i in e.first..e.first + e.count { if g.pins[i].slot == slot { return g.pins[i].reg } }
+    for i in e.first..e.first + e.count { if g.pins[i].slot == slot && g.pins[i].reg < 64 { return g.pins[i].reg } }
     NO_PIN
 }
-priv fn Gen.saw(mut g: Gen, slot: u32, write: bool, kind: u8) {
+fn Gen.saw(mut g: Gen, slot: u32, write: bool, kind: u8) {
     if g.scan { g.uses.push(Use { pc: lo(g.pc), slot, write, kind: if g.either { AS_EITHER } else { kind } }) }
 }
 /// What holds between loops: each pin that is live at pc is held by its register. The frame has it if the region doesn't
@@ -513,8 +535,8 @@ priv fn Gen.hold_pins(mut g: Gen, zone: u32, pc: u64) {
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
-        if !g.live.at(pc, p.slot) { continue }
-        if p.reg >= 32 { g.floats.push(Held { slot: p.slot, reg: p.reg - 32, owed: p.written }) } else {
+        if !g.needs(pc, p.held()) { continue }
+        if p.reg >= 32 { g.floats.push(p.held()) } else {
             g.held.push(Held { slot: p.slot, reg: p.reg, owed: p.written })
         }
     }
@@ -528,14 +550,14 @@ priv fn Gen.enter(mut g: Gen, zone: u32, pc: u64) {
     let loads: Vec<Pin> = []
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
-        if !g.live.at(pc, p.slot) { continue }
+        if !g.needs(pc, p.held()) { continue }
         let found = false
         if p.reg >= 32 {
             for k in 0..g.floats.len() {
                 let h = g.floats[k]
-                if h.slot != p.slot || found { continue }
+                if !h.same(p.held()) || found { continue }
                 found = true
-                floats.push(Move { from: h.reg, to: p.reg - 32 })
+                floats.push(Move { from: h.reg, to: p.held().reg })
                 if p.written { g.floats[k].owed = false }
             }
         } else {
@@ -550,14 +572,18 @@ priv fn Gen.enter(mut g: Gen, zone: u32, pc: u64) {
         if !found { loads.push(p) }
     }
     g.flush(pc)
-    g.move_all(mut ints, 0xaa00_03e0, 16, 16)
-    g.move_all(mut floats, 0x1e60_4000, 5, 24)
-    for p in loads { if p.reg >= 32 { g.load_slot(0xfd40_0000, 8, p.reg - 32, p.slot) } else { g.read(p.reg, p.slot) } }
+    g.move_all(mut ints, false)
+    g.move_all(mut floats, true)
+    for p in loads { if p.reg >= 32 { g.load_held(p.held()) } else { g.read(p.reg, p.slot) } }
     g.load_numbers(zone)
     g.forget()
 }
-/// Moves values between registers as if all at once, with `op`, which has the source at bit `shift`. `spare` is free.
-priv fn Gen.move_all(mut g: Gen, mut list: Vec<Move>, op: u32, shift: u32, spare: u32) {
+/// Moves values between registers as if all at once. Changes x16 or v24.
+priv fn Gen.move_all(mut g: Gen, mut list: Vec<Move>, float: bool) {
+    let op: u32 = if float { 0x4ea0_1c00 } else { 0xaa00_03e0 }
+    // Where the source is. For the vector registers it is in two places.
+    let shift: u32 = if float { 0x1_0020 } else { 0x1_0000 }
+    let spare: u32 = if float { 24 } else { 16 }
     while !list.is_empty() {
         let moved = false
         let i: u64 = 0
@@ -569,7 +595,7 @@ priv fn Gen.move_all(mut g: Gen, mut list: Vec<Move>, op: u32, shift: u32, spare
                 i += 1
                 continue
             }
-            if x.from != x.to { g.put(op | x.from << shift | x.to) }
+            if x.from != x.to { g.put(op | x.from * shift | x.to) }
             list[i] = list[list.len() - 1]
             let _ = list.try_pop()
             moved = true
@@ -577,7 +603,7 @@ priv fn Gen.move_all(mut g: Gen, mut list: Vec<Move>, op: u32, shift: u32, spare
         if !moved {
             // They go around in circles. All that need this one take the spare.
             let r = list[0].from
-            g.put(op | r << shift | spare)
+            g.put(op | r * shift | spare)
             for k in 0..list.len() { if list[k].from == r { list[k].from = spare } }
         }
     }
@@ -588,8 +614,8 @@ priv fn Gen.write_back(mut g: Gen, zone: u32, pc: u64) {
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
-        if !p.written || !g.live.at(pc, p.slot) { continue }
-        if p.reg >= 32 { g.load_slot(0xfd00_0000, 8, p.reg - 32, p.slot) } else { g.write(p.reg, p.slot) }
+        if !p.written || !g.needs(pc, p.held()) { continue }
+        if p.reg >= 32 { g.store_held(p.held()) } else { g.write(p.reg, p.slot) }
     }
 }
 priv fn Gen.load_numbers(mut g: Gen, zone: u32) {
@@ -601,8 +627,8 @@ priv fn Gen.load_pins(mut g: Gen, zone: u32, pc: u64) {
     let e = g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = g.pins[i]
-        if !g.live.at(pc, p.slot) { continue }
-        if p.reg >= 32 { g.load_slot(0xfd40_0000, 8, p.reg - 32, p.slot) } else {
+        if !g.needs(pc, p.held()) { continue }
+        if p.reg >= 32 { g.load_held(p.held()) } else {
             g.read(p.reg, p.slot)
             g.renew(p.reg)
         }
@@ -660,6 +686,12 @@ fn Gen.get(mut g: Gen, slot: u32, kind: u8) -> u32 {
         g.r2(0x9e66_0000, r, p - 32)
         return r
     }
+    let v = g.vector_pin(slot)
+    if v != NO_PIN {
+        let r = g.take()
+        g.r2(0x4e08_3c00 | (v >> 6) << 20, r, v & 31)
+        return r
+    }
     for h in g.held {
         if h.slot == slot && (kind == LOW || h.kind != LOW) {
             g.busy |= 1 << h.reg
@@ -670,8 +702,8 @@ fn Gen.get(mut g: Gen, slot: u32, kind: u8) -> u32 {
     let r = g.take()
     drop_slot(mut g.held, slot)
     for h in g.floats {
-        if h.slot != slot || !h.owed { continue }
-        g.r2(0x9e66_0000, r, h.reg)
+        if !h.covers(slot) || !h.owed { continue }
+        if h.slot == slot { g.r2(0x9e66_0000, r, h.reg) } else { g.r2(0x4e18_3c00, r, h.reg) }
         g.held.push(Held { slot, reg: r })
         return r
     }
@@ -685,6 +717,8 @@ priv fn Gen.operand(mut g: Gen, r: u32, slot: u32) {
     let p = g.pin(slot)
     if p < 32 { return g.r3(0x2a00_0000, r, 31, p) }
     if p != NO_PIN { return g.r2(0x1e26_0000, r, p - 32) }
+    let v = g.vector_pin(slot)
+    if v != NO_PIN { return g.r2(0x0e04_3c00 | (v >> 6) << 20, r, v & 31) }
     g.saw(slot, false, AS_INT)
     g.load_slot(0xb940_0000, 4, r, slot)
 }
@@ -714,6 +748,11 @@ fn Gen.set(mut g: Gen, slot: u32, r: u32, kind: u8) {
         return
     }
     if p != NO_PIN { return g.r2(0x9e67_0000, p - 32, r) }
+    let v = g.vector_pin(slot)
+    if v != NO_PIN {
+        g.outdated(slot)
+        return g.r2(0x4e08_1c00 | (v >> 6) << 20, v & 31, r)
+    }
     g.saw(slot, true, AS_INT)
     let own = r
     if g.pinned >> r & 1 != 0 {
@@ -724,17 +763,42 @@ fn Gen.set(mut g: Gen, slot: u32, r: u32, kind: u8) {
     g.top = std.num.max(g.top, slot)
     let owed = slot < MOST_OWED
     if !owed { g.write(own, slot) }
-    drop_slot(mut g.held, slot)
-    drop_slot(mut g.floats, slot)
+    g.outdated(slot)
     g.held.push(Held { slot, reg: own, kind, owed })
 }
+/// The slot gets a new value: no register has it any more. What only a vector's register has of the slot next to it goes to
+/// the frame.
+fn Gen.outdated(mut g: Gen, slot: u32) {
+    drop_slot(mut g.held, slot)
+    let i: u64 = 0
+    while i < g.floats.len() {
+        let h = g.floats[i]
+        if !h.covers(slot) {
+            i += 1
+            continue
+        }
+        if h.kind == VEC && h.owed && g.live.at(g.pc, if h.slot == slot { slot + 1 } else { h.slot }) { g.pay_float(i) }
+        remove_at(mut g.floats, i)
+    }
+}
 fn Gen.take_float(mut g: Gen) -> u32 {
+    let used = g.busy_floats | g.pinned_floats
+    for h in g.floats { if g.needs(g.pc, h) { used |= 1 << h.reg } }
+    for i in 0..FLOATS.len() {
+        let k = (g.next_float + i) % FLOATS.len()
+        let r = FLOATS[k]
+        if used >> r & 1 != 0 { continue }
+        g.next_float = (k + 1) % FLOATS.len()
+        g.busy_floats |= 1 << r
+        drop_reg(mut g.floats, r)
+        return r
+    }
     loop {
         let r = FLOATS[g.next_float]
-        g.next_float = (g.next_float + 1) & 15
+        g.next_float = (g.next_float + 1) % FLOATS.len()
         if (g.busy_floats | g.pinned_floats) >> r & 1 != 0 { continue }
         g.busy_floats |= 1 << r
-        for i in 0..g.floats.len() { if g.floats[i].reg == r && g.floats[i].owed && g.live.at(g.pc, g.floats[i].slot) { g.pay_float(i) } }
+        for i in 0..g.floats.len() { if g.floats[i].reg == r && g.floats[i].owed && g.needs(g.pc, g.floats[i]) { g.pay_float(i) } }
         drop_reg(mut g.floats, r)
         return r
     }
@@ -748,6 +812,12 @@ fn Gen.float(mut g: Gen, slot: u32) -> u32 {
         return r
     }
     if p != NO_PIN { return p - 32 }
+    let v = g.vector_pin(slot)
+    if v != NO_PIN {
+        let r = g.take_float()
+        g.r2(0x5e08_0400 | (v >> 6) << 20, r, v & 31)
+        return r
+    }
     for h in g.floats {
         if h.slot == slot {
             g.busy_floats |= 1 << h.reg
@@ -759,6 +829,12 @@ fn Gen.float(mut g: Gen, slot: u32) -> u32 {
     for h in g.held {
         if h.slot != slot || !h.owed { continue }
         g.r2(0x9e67_0000, r, h.reg)
+        g.floats.push(Held { slot, reg: r })
+        return r
+    }
+    for h in g.floats {
+        if !h.covers(slot) || !h.owed { continue }
+        g.r2(0x5e18_0400, r, h.reg)
         g.floats.push(Held { slot, reg: r })
         return r
     }
@@ -776,6 +852,11 @@ fn Gen.set_float(mut g: Gen, slot: u32, r: u32) {
         if p - 32 != r { g.r2(0x1e60_4000, p - 32, r) }
         return
     }
+    let v = g.vector_pin(slot)
+    if v != NO_PIN {
+        g.outdated(slot)
+        return g.r2(0x6e08_0400 | (v >> 6) << 20, v & 31, r)
+    }
     g.saw(slot, true, AS_FLOAT)
     let own = r
     if g.pinned_floats >> r & 1 != 0 {
@@ -785,8 +866,7 @@ fn Gen.set_float(mut g: Gen, slot: u32, r: u32) {
     g.top = std.num.max(g.top, slot)
     let owed = slot < MOST_OWED
     if !owed { g.load_slot(0xfd00_0000, 8, own, slot) }
-    drop_slot(mut g.held, slot)
-    drop_slot(mut g.floats, slot)
+    g.outdated(slot)
     g.floats.push(Held { slot, reg: own, owed })
 }
 /// Whether the slot's value is in a floating-point register.
@@ -825,7 +905,7 @@ priv fn Gen.conform(mut g: Gen, pc: u64) {
 priv fn Gen.conform_held(mut g: Gen, pc: u64) {
     if pc <= g.pc || g.labels[pc - g.start] == BACK || g.starts_region(pc) {
         for h in g.held { if h.owed && g.live.at(pc, h.slot) { g.write(h.reg, h.slot) } }
-        for h in g.floats { if h.owed && g.live.at(pc, h.slot) { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) } }
+        for h in g.floats { if h.owed && g.needs(pc, h) { g.store_held(h) } }
         return
     }
     let k = g.waiting[pc - g.start]
@@ -841,8 +921,8 @@ priv fn Gen.conform_held(mut g: Gen, pc: u64) {
         let middle = g.kept.len()
         for owed in [true, false] {
             for h in g.floats {
-                if h.owed != owed || !g.live.at(pc, h.slot) { continue }
-                if !in_use(g.kept, middle, h.reg) { g.kept.push(h) } else if owed { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) }
+                if h.owed != owed || !g.needs(pc, h) { continue }
+                if !in_use(g.kept, middle, h.reg) { g.kept.push(h) } else if owed { g.store_held(h) }
             }
         }
         g.states.push(State { first, ints: middle - first, middle, floats: g.kept.len() - middle })
@@ -851,16 +931,16 @@ priv fn Gen.conform_held(mut g: Gen, pc: u64) {
     }
     let t = g.states[k.to_u64() - 1]
     // First all that goes to the frame, then what comes from it: a register may have another slot now.
-    // A slot may be owed there in a register of each kind. If only one of them has it here, the other gets it from the frame.
+    // A slot may be owed there in registers of several kinds. If one of them doesn't have it here, that gets it from the frame.
     for h in g.held {
         if !h.owed || !g.live.at(pc, h.slot) { continue }
         let taken = takes(mut g.kept, t.first, t.ints, h)
-        if !taken || lacks(g.kept, t.middle, t.floats, g.floats, h.slot) { g.write(h.reg, h.slot) }
+        if !taken || g.lacks(t, h) { g.write(h.reg, h.slot) }
     }
     for h in g.floats {
-        if !h.owed || !g.live.at(pc, h.slot) { continue }
+        if !h.owed || !g.needs(pc, h) { continue }
         let taken = takes(mut g.kept, t.middle, t.floats, h)
-        if !taken || lacks(g.kept, t.first, t.ints, g.held, h.slot) { g.load_slot(0xfd00_0000, 8, h.reg, h.slot) }
+        if !taken || g.lacks(t, h) { g.store_held(h) }
     }
     t.ints = common(mut g.kept, t.first, t.ints, g.held)
     t.floats = common(mut g.kept, t.middle, t.floats, g.floats)
@@ -892,21 +972,21 @@ priv fn Gen.bring(mut g: Gen, ints: [Held], floats: [Held]) {
         }
         if !found { loads.push(h) }
     }
-    g.move_all(mut moves, 0xaa00_03e0, 16, 16)
+    g.move_all(mut moves, false)
     for r in halves { g.r3(0x2a00_0000, r, 31, r) }
     for h in loads { if h.kind == LOW { g.load_slot(0xb940_0000, 4, h.reg, h.slot) } else { g.read(h.reg, h.slot) } }
     loads.clear()
     for h in floats {
         let found = false
         for o in g.floats {
-            if found || o.slot != h.slot { continue }
+            if found || !o.same(h) { continue }
             found = true
             moves.push(Move { from: o.reg, to: h.reg })
         }
         if !found { loads.push(h) }
     }
-    g.move_all(mut moves, 0x1e60_4000, 5, 24)
-    for h in loads { g.load_slot(0xfd40_0000, 8, h.reg, h.slot) }
+    g.move_all(mut moves, true)
+    for h in loads { g.load_held(h) }
 }
 /// At the start of a loop, whose slots the frame has: decides what stays in registers, which is what the next instructions
 /// read. Every jump back brings that.
@@ -920,7 +1000,8 @@ priv fn Gen.settle(mut g: Gen, m: Module, pc: u64) {
     }
     let middle = g.kept.len()
     for h in g.floats {
-        if g.live.at(pc, h.slot) && g.live.soon(h.slot) && !in_use(g.kept, middle, h.reg) { g.kept.push(Held { slot: h.slot, reg: h.reg }) }
+        let soon = g.live.soon(h.slot) || (h.kind == VEC && g.live.soon(h.slot + 1))
+        if g.needs(pc, h) && soon && !in_use(g.kept, middle, h.reg) { g.kept.push(Held { slot: h.slot, reg: h.reg, kind: h.kind }) }
     }
     g.forget()
     if g.kept.len() == first { return }
@@ -958,23 +1039,30 @@ priv fn in_use(kept: [Held], first: u64, r: u32) -> bool {
 }
 /// Whether the register has the whole value of the slot.
 priv fn has(list: [Held], h: Held) -> bool {
-    for o in list { if o.slot == h.slot && o.reg == h.reg { return o.kind != LOW } }
+    for o in list { if o.same(h) && o.reg == h.reg { return o.kind != LOW } }
     false
 }
 /// Whether the state, `n` of `kept` from `first` on, has the value that is owed in a register. Then it is owed there.
 priv fn takes(mut kept: Vec<Held>, first: u64, n: u64, h: Held) -> bool {
     for i in first..first + n {
-        if kept[i].slot == h.slot && kept[i].kind != LOW {
+        if kept[i].same(h) && kept[i].kind != LOW {
             kept[i].owed = true
             return true
         }
     }
     false
 }
-/// Whether the state, `n` of `kept` from `first` on, owes the slot and `other` doesn't have its whole value.
-priv fn lacks(kept: [Held], first: u64, n: u64, other: [Held], slot: u32) -> bool {
-    for o in other { if o.slot == slot && o.kind != LOW { return false } }
-    for i in first..first + n { if kept[i].slot == slot && kept[i].owed { return true } }
+/// Whether the state owes a slot of h in a register whose value isn't in any here.
+priv fn Gen.lacks(g: Gen, t: State, h: Held) -> bool {
+    for i in t.first..t.first + t.ints { if g.kept[i].owed && h.covers(g.kept[i].slot) && !has_value(g.held, g.kept[i]) { return true } }
+    for i in t.middle..t.middle + t.floats {
+        let k = g.kept[i]
+        if k.owed && (h.covers(k.slot) || k.covers(h.slot)) && !has_value(g.floats, k) { return true }
+    }
+    false
+}
+priv fn has_value(list: [Held], h: Held) -> bool {
+    for o in list { if o.same(h) && o.kind != LOW { return true } }
     false
 }
 /// Leaves those of the `n` from `first` on that `other` has in the same registers, and those that are owed. Returns how many.
@@ -984,7 +1072,7 @@ priv fn common(mut kept: Vec<Held>, first: u64, n: u64, other: [Held]) -> u64 {
         let h = kept[i]
         let stays = h.owed
         for o in other {
-            if o.slot != h.slot || o.reg != h.reg { continue }
+            if !o.same(h) || o.reg != h.reg { continue }
             // The upper half may be different in the frame if one has only the lower half.
             if (h.kind == LOW && o.kind == FULL) || (h.kind == FULL && o.kind == LOW) { break }
             // What is owed and has only its lower half here gets loaded.
@@ -1027,7 +1115,7 @@ fn Gen.leave_with(mut g: Gen, w: u32) {
 priv fn Gen.may_leave(mut g: Gen, how: u8) {
     let first = lo(g.owing.len())
     for h in g.held { if h.owed && g.live.at(g.pc, h.slot) { g.owing.push(h) } }
-    for h in g.floats { if h.owed && g.live.at(g.pc, h.slot) { g.owing.push(Held { slot: h.slot, reg: h.reg + 32 }) } }
+    for h in g.floats { if h.owed && g.needs(g.pc, h) { g.owing.push(Held { slot: h.slot, reg: h.reg + 32, kind: h.kind }) } }
     g.exits.push(Fix { at: g.here(), pc: g.pc, how, zone: g.zone, first, owes: lo(g.owing.len()) - first })
 }
 /// Leaves the instruction to the interpreter. The next one can be entered.
@@ -1047,6 +1135,25 @@ fn near_by(from: u64, to: u64) -> u32 { (lo(to - from) & 0x7_ffff) << 5 }
 /// came from. Those of a region, or of none, that follow each other are a group. What they call has the pins written back
 /// and calls EXIT, and then come the words that EXIT needs.
 priv fn Gen.place_exits(mut g: Gen) {
+    for k in 0..g.pool.len() {
+        let (at, x, y) = g.pool[k]
+        let here = g.here()
+        // One that was placed already serves for all with the same number.
+        for j in 0..std.num.min(k, 32) {
+            let (to, p, q) = g.pool[k - 1 - j]
+            if p != x || q != y { continue }
+            here = to
+            break
+        }
+        g.code[at - g.base] |= near_by(at, here)
+        g.pool[k] = (here, x, y)
+        if here != g.here() { continue }
+        for v in [x, y] {
+            g.put(lo(v))
+            g.put(lo(v >> 32))
+        }
+    }
+    g.pool.clear()
     let i: u64 = 0
     while i < g.exits.len() {
         let e = g.exits[i]
@@ -1076,6 +1183,8 @@ priv fn Gen.place_exits(mut g: Gen) {
         g.put(lo(words) * 4)
         for k in 0..words { g.put(pcs[k * 2] | (if k * 2 + 1 < pcs.len() { pcs[k * 2 + 1] } else { 0 }) << 16) }
         let word = g.here()
+        // Where the code for the last exit's values starts.
+        let last = word
         for _ in 0..pcs.len() { g.put(0x9400_0000 | far_by(g.here(), common)) }
         for k in i..to {
             let x = g.exits[k]
@@ -1086,9 +1195,10 @@ priv fn Gen.place_exits(mut g: Gen) {
             }
             // First the values that the frame doesn't have. In an instruction these only get fewer.
             if k > i && x.pc == g.exits[k - 1].pc && x.owes == g.exits[k - 1].owes {
-                g.goes(x, g.here() - 1 - x.owes.to_u64())
+                g.goes(x, last)
                 continue
             }
+            last = g.here()
             g.arrive(k)
             g.owed_to(x)
             g.put(0x1400_0000 | far_by(g.here(), word))
@@ -1120,7 +1230,7 @@ priv fn Gen.aside(mut g: Gen, start: u64) -> bool {
 priv fn Gen.owed_to(mut g: Gen, e: Fix) {
     for i in e.first..e.first + e.owes {
         let h = g.owing[i]
-        if h.reg >= 32 { g.load_slot(0xfd00_0000, 8, h.reg - 32, h.slot) } else { g.write(h.reg, h.slot) }
+        if h.reg >= 32 { g.store_held(Held { slot: h.slot, reg: h.reg - 32, kind: h.kind }) } else { g.write(h.reg, h.slot) }
     }
 }
 /// Exit k goes to the next word.
@@ -1220,7 +1330,7 @@ priv fn Gen.land(mut g: Gen, pc: u64, a: u32, result: u8) {
     g.landed = true
     g.put(DOWN | (a * 8 & 0xfff) << 10)
     if a * 8 >> 12 != 0 { g.put(DOWN_FAR | a * 8 >> 12 << 10) }
-    if g.pin(a) != NO_PIN { return }
+    if g.pin(a) != NO_PIN || g.vector_pin(a) != NO_PIN { return }
     if result == IN_INT { g.held.push(Held { slot: a, reg: 9 }) }
     if result == IN_FLOAT { g.floats.push(Held { slot: a, reg: 0 }) }
 }
@@ -1239,7 +1349,7 @@ priv fn Gen.flush_call(mut g: Gen, t: Sig, a: u32) {
         if h.slot >= a && h.slot < a + lo(ARGUMENTS) && which >> (h.slot - a) & 1 != 0 { continue }
         g.pay(i)
     }
-    for i in 0..g.floats.len() { if g.floats[i].owed && g.live.at(g.pc, g.floats[i].slot) { g.pay_float(i) } }
+    for i in 0..g.floats.len() { if g.floats[i].owed && g.needs(g.pc, g.floats[i]) { g.pay_float(i) } }
 }
 /// Puts the arguments that start at slot a in their registers. The frame may not have them.
 priv fn Gen.arguments(mut g: Gen, t: Sig, a: u32) {
@@ -1314,7 +1424,7 @@ priv fn Gen.give_back(mut g: Gen) {
 /// How far from the address in slot b the accesses soon after g.pc go, if that is more than `more`, which this one needs.
 /// They can do without a check then. It is no harm if one of them isn't done, or if b changes before. And the smallest
 /// number that one of them adds to b, or `least`.
-priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64, least: u64) -> (u64, u64) {
+fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64, least: u64) -> (u64, u64) {
     let far = more
     let low = least
     let pc = g.pc + length(code[g.pc])
@@ -1328,6 +1438,10 @@ priv fn Gen.farthest(g: Gen, code: [u64], end: u64, b: u32, more: u64, least: u6
             OP_STORE64_N => 8
             OP_STORE8_N => 1
             _ => 0
+        }
+        if op == OP_SIMD && lo(w >> 32) & 0xffff == b && accesses(byte_of(code[pc + 1])) {
+            far = std.num.max(far, (code[pc + 1] >> 32) + access_bytes(lo(code[pc + 1]) & 0xff))
+            low = 0
         }
         if size != 0 && lo(w >> 32) & 0xffff == b {
             far = std.num.max(far, (w >> 48) + size)
@@ -1403,19 +1517,18 @@ priv fn limit_of(size: u64) -> u32 {
         _ => 22
     }
 }
-/// The load or store `op`, one of those that `plain` gives, of slot a. The address without the offset is in the lower half
-/// of r, and the upper half is 0 if `clean`. The accesses after this one may go up to `far` from there. For a store,
-/// `value` is the register, or a float's and 32 more.
-priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u64, a: u32, value: u32) {
-    let size = size_of(op)
+/// Where an access of `size` bytes goes, as the bits that all loads and stores have for it, and whether it is known to be in
+/// the memory. The rest is as for `access`.
+fn Gen.address(mut g: Gen, r: u32, clean: bool, offset: u64, far: u64, size: u64) -> (u32, bool) {
     // x16 has a sum that is only for this instruction.
     let known = r != 16 && offset + size <= g.safe[r]
     if !known {
-        if g.unchecked { g.may_leave(FAILS) } else { g.check(r, clean, far - size, size) }
+        // There is no limit for 16 bytes, but one for the last of them.
+        if g.unchecked { g.may_leave(FAILS) } else if size == 16 { g.check(r, clean, far - 1, 1) } else { g.check(r, clean, far - size, size) }
         if r != 16 { g.safe[r] = std.num.max(g.safe[r], far) }
     }
     // Whether x17 has the sum already.
-    let summed = !known && !g.unchecked && far == offset + size
+    let summed = !known && !g.unchecked && far == offset + size && size < 16
     // Where the address is: x19 and the lower half of r, x19 and x17, or x16 and an offset.
     let from: u32 = 0
     let near = offset % size == 0 && offset / size < 4096
@@ -1429,6 +1542,14 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
         if !summed { g.sum(r, clean, offset) }
         from = 19 << 5 | 17 << 16 | 0x0020_6800
     }
+    (from, known)
+}
+/// The load or store `op`, one of those that `plain` gives, of slot a. The address without the offset is in the lower half
+/// of r, and the upper half is 0 if `clean`. The accesses after this one may go up to `far` from there. For a store,
+/// `value` is the register, or a float's and 32 more.
+priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u64, a: u32, value: u32) {
+    let size = size_of(op)
+    let (from, known) = g.address(r, clean, offset, far, size)
     if op >= 0x36 {
         if !known { g.fails_here() }
         if value >= 32 { return g.put((if size == 8 { 0xfc00_0000 } else { 0xbc00_0000 }) | from | (value - 32)) }
@@ -1463,7 +1584,7 @@ priv fn Gen.access(mut g: Gen, op: u8, r: u32, clean: bool, offset: u64, far: u6
     g.set(a, d, if op == 0x29 || op == 0x30 || op == 0x32 || op == 0x34 { FULL } else { CLEAN })
 }
 /// The next word is the load or store that the last exit is for.
-priv fn Gen.fails_here(mut g: Gen) {
+fn Gen.fails_here(mut g: Gen) {
     if g.unchecked { g.exits[g.exits.len() - 1].at = g.here() }
 }
 /// The same with the address in slot b.
@@ -1545,6 +1666,7 @@ priv fn Gen.goes_right(g: Gen, m: Module, pc: u64, end: u64, a: u32, v: u64) -> 
     if pc >= end || g.labels[pc - g.start] != 0 { return false }
     let w = m.code[pc]
     let op = byte_of(w)
+    if op == OP_SIMD { return is_shift(lo(m.code[pc + 1]) & 0xff) && lo(w >> 48) == a && !g.live.at(pc + 2, a) }
     let compares = op >= 0x46 && op <= 0x5a && op != 0x50
     // Not the divisions that may trap.
     let divides = (op >= 0x6d && op <= 0x70 && v & 0xffff_ffff != 0 && v & 0xffff_ffff != 0xffff_ffff) || (op >= 0x7f && op <= 0x82 && v != 0 && v != std.u64.MAX)
@@ -1619,7 +1741,7 @@ priv fn Gen.integer(mut g: Gen, op: u8, a: u32, b: u32, c: u32) {
     }
     g.set(a, d, if clean { CLEAN } else { FULL })
 }
-priv fn Gen.is_clean(g: Gen, slot: u32, r: u32) -> bool {
+fn Gen.is_clean(g: Gen, slot: u32, r: u32) -> bool {
     for h in g.held { if h.slot == slot && h.reg == r { return h.kind == CLEAN } }
     false
 }
@@ -1864,16 +1986,41 @@ priv fn Gen.instruction(mut g: Gen, m: Module, w: u64, end: u64) {
             }
         }
         OP_MOVE2 => {
-            let x = g.full(b)
-            let y = g.full(b + 1)
-            if y == g.pin(a) {
-                let own = g.take()
-                g.r3(0xaa00_0000, own, 31, y)
-                y = own
-            }
-            g.set(a, x, FULL)
-            g.set(a + 1, y, FULL)
+            let x = g.vector(b)
+            g.set_vector(a, x)
         }
+        OP_CONST128 => {
+            g.mask = g.pc
+            g.mask_slot = a
+            if g.goes_to_shuffle(m, end, a) { return }
+            let d = g.dest_vector(a)
+            g.vector_constant(d, next, m.code[g.pc + 2])
+            g.set_vector(a, d)
+        }
+        OP_SELECT2 => {
+            let r = g.low(b)
+            let x = g.vector(c)
+            let y = g.vector(lo(next))
+            let d = g.dest_vector(a)
+            g.compare(r, 0, false)
+            g.r2(0xda9f_03e0 | EQ << 12, 17, 0)
+            g.r2(0x4e08_0c00, 24, 17)
+            g.r3(0x6e60_1c00, 24, x, y)
+            g.move_vector(d, 24)
+            g.set_vector(a, d)
+        }
+        OP_GLOBAL_GET2 => {
+            if n >= 4000 { return g.step() }
+            let d = g.dest_vector(a)
+            g.load_vector(d, 4, n)
+            g.set_vector(a, d)
+        }
+        OP_GLOBAL_SET2 => {
+            if n >= 4000 { return g.step() }
+            let x = g.vector(a)
+            g.store_vector(x, 4, n)
+        }
+        OP_SIMD => g.vectors(m, end, w, next)
         OP_CONST32 | OP_CONST64 => {
             let v = if op == OP_CONST32 { n.to_u64() } else { next }
             if g.goes_right(m, g.pc + length(w), end, a, v) {
@@ -2310,7 +2457,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
             g.zone = lo(r)
             for i in e.first..e.first + e.count {
                 let x = g.pins[i].reg
-                if x >= 32 { g.pinned_floats |= 1 << (x - 32) } else { g.pinned |= 1 << x }
+                if x >= 32 { g.pinned_floats |= 1 << (x & 31) } else { g.pinned |= 1 << x }
             }
             if !direct { g.load_pins(g.zone, pc) }
         } else if g.zone != 0 {
@@ -2339,6 +2486,7 @@ priv fn Gen.pass(mut g: Gen, m: Module, end: u64) {
         let oldest = g.here()
         if !g.exits.is_empty() { oldest = g.exits[0].at }
         if !g.edges.is_empty() { oldest = std.num.min(oldest, g.edges[0].at) }
+        if !g.pool.is_empty() { oldest = std.num.min(oldest, g.pool[0].0) }
         if g.here() - oldest > EXITS {
             let over = g.here()
             g.put(0x1400_0000)
@@ -2431,6 +2579,7 @@ priv fn Gen.undo(mut g: Gen, code: u64, calls: u64, end: u64) {
     g.owing.clear()
     g.edges.clear()
     g.ways.clear()
+    g.pool.clear()
     g.unsure.clear()
     for i in 0..end - g.start { g.at[i] = 0 }
 }

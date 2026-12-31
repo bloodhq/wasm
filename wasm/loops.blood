@@ -18,6 +18,9 @@ struct Use {
 const AS_INT: u8 = 0
 const AS_FLOAT: u8 = 1
 const AS_EITHER: u8 = 2
+/// The lower and the upper half of a vector.
+const AS_VECTOR: u8 = 3
+const AS_HALF: u8 = 4
 
 /// A jump, and the place after it.
 @derive(Copy)
@@ -59,7 +62,7 @@ struct NumberHeld {
     v: u64
     reg: u32
 }
-/// `reg` is 32 more for a floating-point register.
+/// `reg` is 32 more for a floating-point register, and 64 more for one with a vector, which has the next slot too.
 @derive(Copy)
 struct Pin {
     slot: u32
@@ -74,6 +77,8 @@ struct Tally {
     breaks: i64 = 0
     ints: i64 = 0
     floats: i64 = 0
+    vectors: i64 = 0
+    halves: i64 = 0
     written: bool = false
 }
 
@@ -143,7 +148,7 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         if t.all == 0 { touched.push(u.slot) }
         let cost = if u.write { w } else { w * LOAD }
         t.all += cost
-        if u.kind == AS_FLOAT { t.floats += cost } else if u.kind == AS_INT { t.ints += cost }
+        if u.kind == AS_FLOAT { t.floats += cost } else if u.kind == AS_INT { t.ints += cost } else if u.kind == AS_VECTOR { t.vectors += cost } else if u.kind == AS_HALF { t.halves += cost }
         t.written = t.written || u.write
         g.tally[u.slot] = t
     }
@@ -160,7 +165,10 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
     for s in touched {
         let t = g.tally[s]
         // A use as the other kind saves nothing, and moves the value between two registers.
-        let float = t.floats > t.ints
+        let float = t.floats > t.ints || t.vectors > 0
+        // The two slots of a vector have to be that all the time.
+        if t.halves > 0 { continue }
+        if t.vectors > 0 && (t.vectors != t.all || s + 1 >= SLOTS || g.tally[s + 1].halves != g.tally[s + 1].all) { continue }
         let left = t.all - 2 * (if float { t.ints } else { t.floats }) - (t.breaks + once) * (if t.written { LOAD + 1 } else { LOAD })
         if left <= 0 { continue }
         // The one that saves most comes first.
@@ -182,7 +190,7 @@ priv fn Gen.weigh(mut g: Gen, k: u64, depths: [u32], keep: bool) -> i64 {
         }
         for n in 0..floats.len() {
             let slot = lo(floats[n] & 0x1fff)
-            g.pins.push(Pin { slot, reg: PIN_FLOATS[n] + 32, written: g.tally[slot].written })
+            g.pins.push(Pin { slot, reg: PIN_FLOATS[n] + (if g.tally[slot].vectors > 0 { 64 } else { 32 }), written: g.tally[slot].written })
         }
         g.regions.push(Region { from: l.from, to: l.to, first, count: g.pins.len() - first })
     }
