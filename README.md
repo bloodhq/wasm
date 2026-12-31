@@ -138,9 +138,10 @@ has passed. It is asked every few thousand instructions.
 
 ### The package `native`
 
-The package `native` compiles a module to machine code for arm64 Macs and for Linux on arm64 and x86-64. It works on the same stack as the interpreter,
-and leaves memories other than the first, atomic instructions, vectors in objects, calls to the host, most bulk operations and
-every trap to it, one instruction at a time. On x86-64 it also leaves all vectors, objects and calls through references to it. So results, traps, stack traces and time limits are the same.
+The package `native` compiles a module to machine code for arm64 Macs and for Linux on arm64 and x86-64. It works on the same
+stack as the interpreter, and leaves memories other than the first, atomic instructions, vectors in objects, calls to the host,
+most bulk operations and every trap to it, one instruction at a time. On x86-64 it also leaves all vectors, objects and calls
+through references to it. So results, traps, stack traces and time limits are the same.
 
 It isn't in v0.1.0. Until there is a release with it, name a commit of `main`, for `wasm` too:
 
@@ -165,10 +166,10 @@ s.run_with(mut t, { k, c, st, mem, g, e, h, ids => codes.run(k, mut c, mut st, m
 ```
 
 `native.compile` gives none where it can't work, and a module without machine code is interpreted. That is so on all other
-systems, and on x86-64 processors without AVX2, BMI1, BMI2, LZCNT or POPCNT. `codes.drop()` gives the memory
-back. The caller provides `native.Machine`. An app that is signed with the hardened runtime needs the
-entitlement `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are
-part of what is generated, so a mistake in the compiler could let a module reach the host's memory.
+systems, and on x86-64 processors without AVX2, BMI1, BMI2, LZCNT or POPCNT. `codes.drop()` gives the memory back. The caller
+provides `native.Machine`. An app that is signed with the hardened runtime needs the entitlement
+`com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are part
+of what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
 `native.compile_unchecked` leaves the checks out on Macs, which is faster, and the command uses it. On Linux it makes the same
 code as `native.compile`, and `native.protects()` is false: a store needs no `reserve` there. On Macs the store has to be made with
@@ -279,8 +280,8 @@ code, with the same results. `tests/fuzz.sh` always does both.
 
 `tests/linux.sh` builds for arm64 Linux on a Mac and runs these there as machine code, in Docker: the tests of `native`,
 WebAssembly's own tests, with the results above, and generated modules, which it compares with the interpreter. It needs zig,
-and what `tests/spec.sh` and `tests/fuzz.sh` need. With `ARCH=x86_64` before it, it does this for x86-64 Linux. That processor is
-emulated on a Mac with an Apple processor, so its speed hasn't been measured.
+and what `tests/spec.sh` and `tests/fuzz.sh` need. With `ARCH=x86_64` before it, it does this for x86-64 Linux. That processor
+is emulated on a Mac with an Apple processor, so its speed hasn't been measured.
 
 `tests/other.sh` builds [a project](tests/other/main.blood) that gets `wasm` and `native` through git, as another repository does. It
 shares a memory with a module and calls in both directions. It needs wat2wasm. With `tests/other.sh times` it also measures the calls.
