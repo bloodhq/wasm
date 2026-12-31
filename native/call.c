@@ -19,8 +19,8 @@ void blood_wasm_objects(uint64_t *context, uint8_t *heap, uint64_t *starts, cons
     context[20] = (uint64_t)(uintptr_t)ids;
 }
 
-// Only macOS has these two, and `supported` is false elsewhere. They are here so that programs link on other systems.
-// Whether this thread can execute memory with MAP_JIT (1) or write to it (0).
+// Whether this thread can execute memory with MAP_JIT (1) or write to it (0). Only macOS has this. It is here so that
+// programs link on other systems.
 void blood_wasm_protect(int32_t on) {
 #ifdef __APPLE__
     pthread_jit_write_protect_np(on);
@@ -28,9 +28,12 @@ void blood_wasm_protect(int32_t on) {
     (void)on;
 #endif
 }
+// The processor sees the new code.
 void blood_wasm_flush(uint64_t at, uint64_t len) {
 #ifdef __APPLE__
     sys_icache_invalidate((void *)(uintptr_t)at, len);
+#elif defined(__aarch64__)
+    __builtin___clear_cache((char *)(uintptr_t)at, (char *)(uintptr_t)(at + len));
 #else
     (void)at;
     (void)len;

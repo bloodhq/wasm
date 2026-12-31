@@ -1,4 +1,4 @@
-/// Runs WebAssembly as machine code, on Macs with Apple's processors. It needs memory that code can be put in and called.
+/// Runs WebAssembly as machine code, on Macs with Apple's processors and on arm64 Linux. It needs memory that code can be put in and called.
 Package {
     name: "native"
     version: "0.1.0"

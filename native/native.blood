@@ -28,21 +28,27 @@ pub struct Code {
     unchecked: bool = false
 }
 
-/// Whether this system can run machine code of `wasm.generate`. Blood programs for macOS are always for 64-bit ARM.
-pub fn supported() -> bool { std.os.target_os() == 1 }
+/// Whether there is machine code for this system: macOS, where Blood programs are always for 64-bit ARM, and Linux on such a
+/// processor.
+pub fn supported() -> bool { std.os.target_os() == 1 || linux_arm64() }
+/// Whether `compile_unchecked` leaves out checks here. Only then is `reserve` of use to a store.
+pub fn protects() -> bool { std.os.target_os() == 1 }
+priv fn linux_arm64() -> bool { std.os.target_os() == 0 && std.os.host_cpu() == .Aarch64 }
 
 /// Makes machine code for the module, as long as `go_on` says so. None if that isn't possible: use the interpreter.
 pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } { make(m, false, go_on) }
 /// The same without checks at loads and stores, which is faster. What follows the memory is protected instead, and a handler
 /// of SIGBUS turns failures into traps. It passes on others to the handler there was. Only for a store with `reserve`: with
 /// a memory from elsewhere the module is interpreted. A module whose memory has pages of 1 byte gets checks, as its memory can
-/// end anywhere.
+/// end anywhere. Where `protects` is false, all modules get checks.
 pub fn compile_unchecked(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
     if !m.memories.is_empty() && m.memories[0].limits.page != wasm.PAGE { return make(m, false, go_on) }
-    if !supported() || !handle_faults() { return .None }
+    if !protects() { return make(m, false, go_on) }
+    if !handle_faults() { return .None }
     make(m, true, go_on)
 }
 priv fn make(m: wasm.Module, unchecked: bool, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+    if linux_arm64() { return make_linux(m, go_on) }
     if !supported() { return .None }
     // Memory to read, write and execute, private, of no file, MAP_JIT. A thread may either write to it or execute it. This
     // is room for the most code there may be, and for its list. It takes no memory until it is written to.
@@ -65,6 +71,28 @@ priv fn make(m: wasm.Module, unchecked: bool, go_on: () -> bool from { go_on }) 
     if most + listed < room { let _ = Machine.unmap(at + most + listed, room - most - listed) }
     Machine.flush(at, x.size * 4)
     .Some(Code { at, size, listed, made: move x, unchecked })
+}
+/// For Linux: memory to read and write, private, of no file, without a reservation of swap space. Once the code is there,
+/// it can be read and executed, and not written to. Pages have up to 64 KB there.
+priv fn make_linux(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+    let most = wasm.MOST_CODE * 4
+    let at = Machine.map(0, most, 3, 0x4022, -1, 0)
+    if at == std.u64.MAX { return .None }
+    let made = wasm.generate(m, false, go_on) { to, words =>
+        let _ = Machine.copy(at + to * 4, words, words.len * 4)
+    }
+    let .Some(x) = made else {
+        let _ = Machine.unmap(at, most)
+        return .None
+    }
+    let size = (x.size * 4 + 65535) & ~65535
+    if size < most { let _ = Machine.unmap(at + size, most - size) }
+    if Machine.guard(at, size, 5) != 0 {
+        let _ = Machine.unmap(at, size)
+        return .None
+    }
+    Machine.flush(at, x.size * 4)
+    .Some(Code { at, size, made: move x })
 }
 priv const SIGBUS: i32 = 10
 /// The handler, from tests/fault.s: if the instruction is in the list of a module's code, it goes on where that says. Before
