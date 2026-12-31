@@ -34,7 +34,7 @@ fn Gen.store_vector(mut g: Gen, v: u32, from: u32, i: u32) {
 }
 fn Gen.move_vector(mut g: Gen, d: u32, v: u32) { if d != v { g.r3(0x4ea0_1c00, d, v, v) } }
 /// Whether a pin has a part of the vector, but not all of it.
-priv fn Gen.split(g: Gen, slot: u32) -> bool {
+fn Gen.split(g: Gen, slot: u32) -> bool {
     if g.zone == 0 { return false }
     g.pin(slot) != NO_PIN || g.pin(slot + 1) != NO_PIN || g.vector_pin(slot) != NO_PIN || g.vector_pin(slot + 1) != NO_PIN
 }
@@ -497,7 +497,7 @@ priv fn Gen.shuffle(mut g: Gen, m: Module, a: u32, b: u32, c: u32, mask: u32) {
     g.set_vector(a, d)
 }
 /// The byte that lane i takes.
-priv fn from_byte(x: u64, y: u64, i: u64) -> u64 { ((if i < 8 { x } else { y }) >> (i % 8 * 8)) & 31 }
+fn from_byte(x: u64, y: u64, i: u64) -> u64 { ((if i < 8 { x } else { y }) >> (i % 8 * 8)) & 31 }
 /// Shuffles that one or two instructions do. False for others.
 priv fn Gen.one_shuffle(mut g: Gen, a: u32, p: u32, q: u32, one: bool, x: u64, y: u64) -> bool {
     let last: u64 = if one { 15 } else { 31 }

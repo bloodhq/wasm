@@ -1,0 +1,806 @@
+namespace wasm
+
+// The x86-64 machine code for vectors, see simd.blood, and arm64_vectors.blood for how registers have them. xmm14 and xmm15
+// are for one instruction. The instructions here have the forms of AVX: d = n op m.
+
+fn X.load_vector(mut x: X, v: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot + 1)
+    x.vex(0, 1, false, 0x10, v, 0, at(RBX, slot.to_i64() * 8))
+}
+fn X.store_vector(mut x: X, v: u32, slot: u32) {
+    x.g.top = std.num.max(x.g.top, slot + 1)
+    x.vex(0, 1, false, 0x11, v, 0, at(RBX, slot.to_i64() * 8))
+}
+priv fn X.move_vector(mut x: X, d: u32, v: u32) { if d != v { x.copy_float(d, v) } }
+/// Half of a vector, which `v` says as `vector_pin` does: the upper one if it is 64 more than the register.
+fn X.half_to_int(mut x: X, r: u32, v: u32) {
+    if v < 64 { return x.to_int(r, v) }
+    x.vex(1, 3, true, 0x16, v & 31, 0, reg(r))
+    x.byte(1)
+}
+fn X.half_to_float(mut x: X, r: u32, v: u32) { if v < 64 { x.move_vector(r, v) } else { x.upper(r, v & 31) } }
+/// The lower half of d = the upper half of v.
+priv fn X.upper(mut x: X, d: u32, v: u32) {
+    x.vex(1, 1, false, 0x70, d, 0, reg(v))
+    x.byte(0xee)
+}
+
+/// The register that has the vector in `slot` and the next one.
+fn X.vector(mut x: X, slot: u32) -> u32 {
+    x.g.top = std.num.max(x.g.top, slot + 1)
+    let v = x.g.vector_pin(slot)
+    if v < 64 { return v }
+    if x.g.split(slot) {
+        // The halves come together in a register. Theirs may be used again: a region leaves only three.
+        let busy = x.g.busy
+        let low = x.full(slot)
+        let high = x.full(slot + 1)
+        let r = x.take_float()
+        x.to_float(r, low)
+        x.vex(1, 3, true, 0x22, r, r, reg(high))
+        x.byte(1)
+        x.g.busy = busy
+        return r
+    }
+    for h in x.g.floats {
+        if h.slot == slot && h.kind == VEC {
+            x.g.busy_floats |= 1 << h.reg
+            return h.reg
+        }
+    }
+    // The frame gets what only other registers have.
+    for i in 0..x.g.held.len() { if x.g.held[i].owed && (x.g.held[i].slot == slot || x.g.held[i].slot == slot + 1) { x.pay(i) } }
+    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && (x.g.floats[i].covers(slot) || x.g.floats[i].covers(slot + 1)) { x.pay_float(i) } }
+    x.g.saw(slot, false, AS_VECTOR)
+    x.g.saw(slot + 1, false, AS_HALF)
+    let r = x.take_float()
+    x.load_vector(r, slot)
+    x.g.floats.push(Held { slot, reg: r, kind: VEC })
+    r
+}
+/// See `Gen.dest_vector`.
+fn X.dest_vector(mut x: X, slot: u32) -> u32 {
+    let v = x.g.vector_pin(slot)
+    if v < 64 { v } else { x.take_float() }
+}
+fn X.set_vector(mut x: X, slot: u32, r: u32) {
+    x.g.top = std.num.max(x.g.top, slot + 1)
+    let v = x.g.vector_pin(slot)
+    if v >= 64 && x.g.split(slot) {
+        x.g.busy = 0
+        let low = x.take()
+        x.to_int(low, r)
+        let high = x.take()
+        x.half_to_int(high, r + 64)
+        x.set(slot, low, FULL)
+        return x.set(slot + 1, high, FULL)
+    }
+    // Both slots get a new value: nothing of the old one goes to the frame.
+    let i: u64 = 0
+    while i < x.g.floats.len() { if x.g.floats[i].kind == VEC && x.g.floats[i].slot == slot { remove_at(mut x.g.floats, i) } else { i += 1 } }
+    x.outdated(slot)
+    x.outdated(slot + 1)
+    if v < 64 { return x.move_vector(v, r) }
+    x.g.saw(slot, true, AS_VECTOR)
+    x.g.saw(slot + 1, true, AS_HALF)
+    let own = r
+    if x.g.pinned_floats >> r & 1 != 0 {
+        own = x.take_float()
+        x.move_vector(own, r)
+    }
+    x.g.floats.push(Held { slot, reg: own, kind: VEC, owed: true })
+}
+
+/// d = the vector with these halves.
+fn X.vector_constant(mut x: X, d: u32, p: u64, q: u64) {
+    if p == q && p == 0 { return x.zero(d) }
+    if p == q && p == std.u64.MAX { return x.ones(d) }
+    // vmovups d, [rip + distance]
+    x.byte(0xc5)
+    x.byte((d >> 3 ^ 1) << 7 | 0x78)
+    x.byte(0x10)
+    x.byte((d & 7) << 3 | 5)
+    x.g.pool.push((x.here(), p, q))
+    x.word32(0)
+}
+/// Puts the constants behind the function, each of them once.
+fn X.place_pool(mut x: X) {
+    if x.g.pool.is_empty() { return }
+    while x.here() % 16 != 0 { x.byte(0xcc) }
+    for k in 0..x.g.pool.len() {
+        let (place, p, q) = x.g.pool[k]
+        let here = x.here()
+        for j in 0..std.num.min(k, 64) {
+            let (to, y, z) = x.g.pool[k - 1 - j]
+            if y == p && z == q {
+                here = to
+                break
+            }
+        }
+        x.patch(place, lo_word(here - place - 4))
+        if here == x.here() {
+            x.word32(lo_word(p))
+            x.word32(lo_word(p >> 32))
+            x.word32(lo_word(q))
+            x.word32(lo_word(q >> 32))
+        }
+        x.g.pool[k] = (here, p, q)
+    }
+    x.g.pool.clear()
+}
+priv fn lo_word(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+fn X.zero(mut x: X, d: u32) { x.vex(1, 1, false, 0xef, d, d, reg(d)) }
+priv fn X.ones(mut x: X, d: u32) { x.vex(1, 1, false, 0x76, d, d, reg(d)) }
+/// d = n op m, for the operations with the prefix 66 in the maps 0f and 0f38.
+priv fn X.v1(mut x: X, op: u32, d: u32, n: u32, m: u32) { x.vex(1, 1, false, op, d, n, reg(m)) }
+priv fn X.v2(mut x: X, op: u32, d: u32, n: u32, m: u32) { x.vex(1, 2, false, op, d, n, reg(m)) }
+/// d = op m.
+priv fn X.w2(mut x: X, op: u32, d: u32, m: u32) { x.vex(1, 2, false, op, d, 0, reg(m)) }
+/// The same for all parts of 1 to 8 bytes (`s` is 0 to 3) of d, from the lowest of m.
+fn X.spread(mut x: X, s: u32, d: u32, m: u32) { x.w2(SPREAD[s], d, m) }
+priv const SPREAD: [u32; 4] = [0x78, 0x79, 0x58, 0x59]
+/// d = the lower or upper half of v with lanes of twice their size: `op` is one of vpmovsx and vpmovzx.
+priv fn X.widen(mut x: X, op: u32, d: u32, v: u32, high: bool) {
+    if high { x.upper(d, v) }
+    x.w2(op, d, if high { d } else { v })
+}
+/// vpmovsx or vpmovzx for lanes of 1 << s bytes.
+priv fn widens(s: u32, signed: bool) -> u32 { (if signed { 0x20u32 } else { 0x30 }) + (if s == 0 { 0u32 } else if s == 1 { 3 } else { 5 }) }
+
+/// The operation with two vectors that one instruction does: its map and its number, or 0.
+priv fn x_with_two(op: u32) -> (u32, u32) {
+    match op {
+        78 => (1, 0xdb)
+        80 => (1, 0xeb)
+        81 => (1, 0xef)
+        101 => (1, 0x63)
+        102 => (1, 0x67)
+        133 => (1, 0x6b)
+        134 => (2, 0x2b)
+        110 => (1, 0xfc)
+        142 => (1, 0xfd)
+        174 => (1, 0xfe)
+        206 => (1, 0xd4)
+        113 => (1, 0xf8)
+        145 => (1, 0xf9)
+        177 => (1, 0xfa)
+        209 => (1, 0xfb)
+        111 => (1, 0xec)
+        143 => (1, 0xed)
+        112 => (1, 0xdc)
+        144 => (1, 0xdd)
+        114 => (1, 0xe8)
+        146 => (1, 0xe9)
+        115 => (1, 0xd8)
+        147 => (1, 0xd9)
+        118 => (2, 0x38)
+        150 => (1, 0xea)
+        182 => (2, 0x39)
+        119 => (1, 0xda)
+        151 => (2, 0x3a)
+        183 => (2, 0x3b)
+        120 => (2, 0x3c)
+        152 => (1, 0xee)
+        184 => (2, 0x3d)
+        121 => (1, 0xde)
+        153 => (2, 0x3e)
+        185 => (2, 0x3f)
+        123 => (1, 0xe0)
+        155 => (1, 0xe3)
+        149 => (1, 0xd5)
+        181 => (2, 0x40)
+        186 => (1, 0xf5)
+        _ => (0, 0)
+    }
+}
+
+/// OP_SIMD.
+fn X.vectors(mut x: X, m: Module, end: u64, w: u64, next: u64) {
+    let a = lo(w >> 16) & 0xffff
+    let b = lo(w >> 32) & 0xffff
+    let c = lo(w >> 48)
+    let op = lo(next) & 0xff
+    let lane = lo(next >> 8) & 0xff
+    if accesses(byte_of(next)) { return x.vector_access(m, end, op, lane, a, b, c, next >> 32) }
+    if op >= 15 && op <= 20 { return x.splat(op, a, b) }
+    if op >= 21 && op <= 34 { return x.lane(op, lane, a, b, c) }
+    if to_number(op) { return x.about_all(op, a, b) }
+    if is_shift(op) { return x.vector_shift(op, a, b, c) }
+    if op == 13 { return x.shuffle(m, a, b, c, lo(next >> 32)) }
+    let p = x.vector(b)
+    if takes_one(op) {
+        let d = x.dest_vector(a)
+        x.with_one(op, d, p)
+        return x.set_vector(a, d)
+    }
+    let q = if c == b { p } else { x.vector(c) }
+    let z = if op == 82 { x.vector(lo(next >> 32)) } else { 0 }
+    let d = x.dest_vector(a)
+    let (map, both) = x_with_two(op)
+    if map != 0 { x.vex(1, map, false, both, d, p, reg(q)) } else if (op >= 35 && op <= 76) || (op >= 214 && op <= 219) { x.vector_compare(op, d, p, q) } else if op >= 228 { x.vector_floats(op, d, p, q) } else { x.with_two(op, d, p, q, z) }
+    x.set_vector(a, d)
+}
+/// The operations with two or three vectors that take several instructions. d may be one of the operands.
+priv fn X.with_two(mut x: X, op: u32, d: u32, p: u32, q: u32, z: u32) {
+    match op {
+        14 => {
+            // Numbers from 16 on get their upper bit, which gives 0.
+            x.vector_constant(14, 0x7070_7070_7070_7070, 0x7070_7070_7070_7070)
+            x.v1(0xdc, 14, 14, q)
+            x.v2(0x00, d, p, 14)
+        }
+        79 => x.v1(0xdf, d, q, p)
+        82 => {
+            x.v1(0xdb, 14, p, z)
+            x.v1(0xdf, 15, z, q)
+            x.v1(0xeb, d, 14, 15)
+        }
+        130 => {
+            // Only the product of the two smallest numbers doesn't fit.
+            x.v2(0x0b, 14, p, q)
+            x.ones(15)
+            x.shift_floats(0x71, 6, 15, 15, 15)
+            x.v1(0x75, 15, 15, 14)
+            x.v1(0xef, d, 14, 15)
+        }
+        154 => {
+            // The products of the lower bytes, and those of the upper ones.
+            let r = x.take_float()
+            x.shift_floats(0x71, 6, 14, p, 8)
+            x.shift_floats(0x71, 4, 14, 14, 8)
+            x.shift_floats(0x71, 6, 15, q, 8)
+            x.shift_floats(0x71, 4, 15, 15, 8)
+            x.v1(0xd5, 14, 14, 15)
+            x.shift_floats(0x71, 4, r, p, 8)
+            x.shift_floats(0x71, 4, 15, q, 8)
+            x.v1(0xd5, r, r, 15)
+            x.v1(0xfd, d, 14, r)
+        }
+        156 | 157 | 158 | 159 => {
+            let how = widens(0, op <= 157)
+            x.widen(how, 14, p, op % 2 == 1)
+            x.widen(how, 15, q, op % 2 == 1)
+            x.v1(0xd5, d, 14, 15)
+        }
+        188 | 189 | 190 | 191 => {
+            // The lower and the upper halves of the products.
+            x.v1(0xd5, 14, p, q)
+            x.v1(if op <= 189 { 0xe5 } else { 0xe4 }, 15, p, q)
+            x.v1(if op % 2 == 1 { 0x69 } else { 0x61 }, d, 14, 15)
+        }
+        220 | 221 | 222 | 223 => {
+            for (to, from) in [(14u32, p), (15u32, q)] {
+                x.v1(0x70, to, 0, from)
+                x.byte(if op % 2 == 1 { 0xfa } else { 0x50 })
+            }
+            if op <= 221 { x.v2(0x28, d, 14, 15) } else { x.v1(0xf4, d, 14, 15) }
+        }
+        _ => { // 213
+            x.shift_floats(0x73, 2, 14, p, 32)
+            x.v1(0xf4, 14, 14, q)
+            x.shift_floats(0x73, 2, 15, q, 32)
+            x.v1(0xf4, 15, 15, p)
+            x.v1(0xd4, 14, 14, 15)
+            x.shift_floats(0x73, 6, 14, 14, 32)
+            x.v1(0xf4, 15, p, q)
+            x.v1(0xd4, d, 14, 15)
+        }
+    }
+}
+priv const EQUAL: [u32; 4] = [0x74, 0x75, 0x76, 0x29]
+priv const GREATER: [u32; 4] = [0x64, 0x65, 0x66, 0x37]
+priv fn X.lanes_equal(mut x: X, s: u32, d: u32, n: u32, m: u32) { x.vex(1, if s == 3 { 2 } else { 1 }, false, EQUAL[s], d, n, reg(m)) }
+priv fn X.lanes_greater(mut x: X, s: u32, d: u32, n: u32, m: u32) { x.vex(1, if s == 3 { 2 } else { 1 }, false, GREATER[s], d, n, reg(m)) }
+/// The comparisons 35 to 76 and 214 to 219.
+priv fn X.vector_compare(mut x: X, op: u32, d: u32, p: u32, q: u32) {
+    if op >= 65 && op <= 76 {
+        // eq, ne, lt, gt, le, ge. The processor has no greater.
+        let k = (op - 65) % 6
+        let turned = k == 3 || k == 5
+        x.vex(if op >= 71 { 1 } else { 0 }, 1, false, 0xc2, d, if turned { q } else { p }, reg(if turned { p } else { q }))
+        return x.byte(if k == 0 { 0 } else if k == 1 { 4 } else if k <= 3 { 1 } else { 2 })
+    }
+    let s = if op >= 214 { 3u32 } else { (op - 35) / 10 }
+    // eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u
+    let k = if op < 214 { (op - 35) % 10 } else if op <= 215 { op - 214 } else { (op - 215) * 2 }
+    let not = false
+    match k {
+        0 | 1 => {
+            x.lanes_equal(s, d, p, q)
+            not = k == 1
+        }
+        2 | 8 => {
+            x.lanes_greater(s, d, q, p)
+            not = k == 8
+        }
+        4 | 6 => {
+            x.lanes_greater(s, d, p, q)
+            not = k == 6
+        }
+        _ => {
+            // p <= q if the lesser of them is p, and p >= q if the greater is.
+            let (map, how) = x_with_two((if k == 7 || k == 5 { 119 } else { 121 }) + 32 * s)
+            x.vex(1, map, false, how, 14, p, reg(q))
+            x.lanes_equal(s, d, 14, p)
+            not = k == 3 || k == 5
+        }
+    }
+    if not {
+        x.ones(15)
+        x.v1(0xef, d, d, 15)
+    }
+}
+/// The operations 228 to 247.
+priv fn X.vector_floats(mut x: X, op: u32, d: u32, p: u32, q: u32) {
+    let kind: u32 = if op >= 240 { 1 } else { 0 }
+    match (op - 228) % 12 {
+        0 => x.vex(kind, 1, false, 0x58, d, p, reg(q))
+        1 => x.vex(kind, 1, false, 0x5c, d, p, reg(q))
+        2 => x.vex(kind, 1, false, 0x59, d, p, reg(q))
+        3 => x.vex(kind, 1, false, 0x5e, d, p, reg(q))
+        // These give the second for NaN and for 0 and -0, as pmin and pmax want the first one's.
+        6 => x.vex(kind, 1, false, 0x5d, d, q, reg(p))
+        7 => x.vex(kind, 1, false, 0x5f, d, q, reg(p))
+        k => {
+            // Done both ways, so that a NaN is in one of them. Then min has the sign of -0 from either, and max loses it with a
+            // subtraction where the two differ.
+            let how: u32 = if k == 4 { 0x5d } else { 0x5f }
+            x.vex(kind, 1, false, how, 14, p, reg(q))
+            x.vex(kind, 1, false, how, 15, q, reg(p))
+            if k == 4 { x.vex(kind, 1, false, 0x56, 14, 14, reg(15)) } else {
+                x.vex(kind, 1, false, 0x57, 15, 15, reg(14))
+                x.vex(kind, 1, false, 0x56, 14, 14, reg(15))
+                x.vex(kind, 1, false, 0x5c, 14, 14, reg(15))
+            }
+            // A NaN keeps only its upper bits. The subtraction has set the one that says that it is quiet.
+            x.vex(kind, 1, false, 0xc2, 15, 14, reg(14))
+            x.byte(3)
+            if k == 4 { x.vex(kind, 1, false, 0x56, 14, 14, reg(15)) }
+            if kind == 1 { x.shift_floats(0x73, 2, 15, 15, 13) } else { x.shift_floats(0x72, 2, 15, 15, 10) }
+            x.vex(kind, 1, false, 0x55, d, 15, reg(14))
+        }
+    }
+}
+/// d = the vector with x in all lanes of 64 bits.
+priv fn X.all_lanes(mut x: X, d: u32, v: u64) { x.vector_constant(d, v, v) }
+/// The operations with one vector.
+priv fn X.with_one(mut x: X, op: u32, d: u32, p: u32) {
+    match op {
+        77 => {
+            x.ones(15)
+            x.v1(0xef, d, p, 15)
+        }
+        94 => x.vex(1, 1, false, 0x5a, d, 0, reg(p))
+        95 => x.vex(0, 1, false, 0x5a, d, 0, reg(p))
+        96 => x.w2(0x1c, d, p)
+        128 => x.w2(0x1d, d, p)
+        160 => x.w2(0x1e, d, p)
+        192 => {
+            x.zero(15)
+            x.v2(0x37, 14, 15, p)
+            x.v1(0xef, d, p, 14)
+            x.v1(0xfb, d, d, 14)
+        }
+        97 | 129 | 161 | 193 => {
+            x.zero(15)
+            x.v1(0xf8 + (op - 97) / 32, d, 15, p)
+        }
+        98 => {
+            // The ones of each half of a byte come from a table.
+            let r = x.take_float()
+            x.all_lanes(15, 0x0f0f_0f0f_0f0f_0f0f)
+            x.v1(0xdb, 14, p, 15)
+            x.shift_floats(0x71, 2, r, p, 4)
+            x.v1(0xdb, r, r, 15)
+            x.vector_constant(15, 0x0302_0201_0201_0100, 0x0403_0302_0302_0201)
+            x.v2(0x00, 14, 15, 14)
+            x.v2(0x00, r, 15, r)
+            x.v1(0xfc, d, 14, r)
+        }
+        103 | 104 | 105 | 106 | 116 | 117 | 122 | 148 => {
+            x.vex(1, 3, false, if op <= 106 { 0x08 } else { 0x09 }, d, 0, reg(p))
+            // Up, down, to 0, to the nearest.
+            x.byte(match op {
+                103 | 116 => 10
+                104 | 117 => 9
+                105 | 122 => 11
+                _ => 8
+            })
+        }
+        124 => {
+            x.all_lanes(14, 0x0101_0101_0101_0101)
+            x.v2(0x04, d, 14, p)
+        }
+        125 => {
+            x.all_lanes(14, 0x0101_0101_0101_0101)
+            x.v2(0x04, d, p, 14)
+        }
+        126 => {
+            x.all_lanes(14, 0x0001_0001_0001_0001)
+            x.v1(0xf5, d, p, 14)
+        }
+        127 => {
+            x.shift_floats(0x72, 2, 14, p, 16)
+            x.zero(15)
+            x.vex(1, 3, false, 0x0e, 15, p, reg(15))
+            x.byte(0xaa)
+            x.v1(0xfe, d, 14, 15)
+        }
+        135 | 136 | 137 | 138 | 167 | 168 | 169 | 170 | 199 | 200 | 201 | 202 => {
+            let k = (op - 135) % 32
+            x.widen(widens((op - 135) / 32, k < 2), d, p, k % 2 == 1)
+        }
+        224 | 225 | 236 | 237 => {
+            let double = op >= 236
+            x.ones(15)
+            let part: u32 = if double { 0x73 } else { 0x72 }
+            let bits: u32 = if double { 63 } else { 31 }
+            if op % 12 == 8 { x.shift_floats(part, 2, 15, 15, 1) } else { x.shift_floats(part, 6, 15, 15, bits) }
+            x.v1(if op % 12 == 8 { 0xdb } else { 0xef }, d, p, 15)
+        }
+        227 => x.vex(0, 1, false, 0x51, d, 0, reg(p))
+        239 => x.vex(1, 1, false, 0x51, d, 0, reg(p))
+        248 => {
+            // Not a number gives 0. What is too large gives the smallest number, whose bits are turned around.
+            x.vex(0, 1, false, 0xc2, 14, p, reg(p))
+            x.byte(0)
+            x.v1(0xdb, 14, 14, p)
+            x.vex(2, 1, false, 0x5b, 15, 0, reg(14))
+            x.v1(0xdf, 14, 14, 15)
+            x.shift_floats(0x72, 4, 14, 14, 31)
+            x.v1(0xef, d, 14, 15)
+        }
+        249 => {
+            // In two parts: up to 1 << 31, and what is above that.
+            let r = x.take_float()
+            x.zero(15)
+            x.vex(0, 1, false, 0x5f, 14, p, reg(15))
+            x.all_lanes(15, 0x4f00_0000_4f00_0000)
+            x.vex(0, 1, false, 0x5c, r, 14, reg(15))
+            x.vex(0, 1, false, 0xc2, 15, 15, reg(r))
+            x.byte(2)
+            x.vex(2, 1, false, 0x5b, r, 0, reg(r))
+            x.v1(0xef, r, r, 15)
+            x.zero(15)
+            x.v2(0x3d, r, r, 15)
+            x.vex(2, 1, false, 0x5b, 14, 0, reg(14))
+            x.v1(0xfe, d, 14, r)
+        }
+        250 => x.vex(0, 1, false, 0x5b, d, 0, reg(p))
+        251 => {
+            // The lower 16 bits and the rest are exact, so only their sum is rounded.
+            x.zero(15)
+            x.vex(1, 3, false, 0x0e, 15, 15, reg(p))
+            x.byte(0x55)
+            x.v1(0xfa, 14, p, 15)
+            x.vex(0, 1, false, 0x5b, 15, 0, reg(15))
+            x.shift_floats(0x72, 2, 14, 14, 1)
+            x.vex(0, 1, false, 0x5b, 14, 0, reg(14))
+            x.vex(0, 1, false, 0x58, 14, 14, reg(14))
+            x.vex(0, 1, false, 0x58, d, 14, reg(15))
+        }
+        252 => {
+            x.vex(1, 1, false, 0xc2, 14, p, reg(p))
+            x.byte(0)
+            x.all_lanes(15, 0x41df_ffff_ffc0_0000)
+            x.v1(0xdb, 14, 14, 15)
+            x.vex(1, 1, false, 0x5d, 14, p, reg(14))
+            x.vex(1, 1, false, 0xe6, d, 0, reg(14))
+        }
+        253 => {
+            // With 1 << 52 added, the lower half of a number has the integer.
+            x.zero(15)
+            x.vex(1, 1, false, 0x5f, 14, p, reg(15))
+            x.all_lanes(15, 0x41ef_ffff_ffe0_0000)
+            x.vex(1, 1, false, 0x5d, 14, 14, reg(15))
+            x.vex(1, 3, false, 0x09, 14, 0, reg(14))
+            x.byte(11)
+            x.all_lanes(15, 0x4330_0000_0000_0000)
+            x.vex(1, 1, false, 0x58, 14, 14, reg(15))
+            x.zero(15)
+            x.vex(0, 1, false, 0xc6, d, 14, reg(15))
+            x.byte(0x88)
+        }
+        254 => x.vex(2, 1, false, 0xe6, d, 0, reg(p))
+        _ => {
+            x.all_lanes(15, 0x4330_0000_4330_0000)
+            x.v1(0x62, 14, p, 15)
+            x.all_lanes(15, 0x4330_0000_0000_0000)
+            x.vex(1, 1, false, 0x5c, d, 14, reg(15))
+        }
+    }
+}
+/// All lanes are the number.
+priv fn X.splat(mut x: X, op: u32, a: u32, b: u32) {
+    if op >= 19 {
+        let v = x.float(b)
+        let d = x.dest_vector(a)
+        x.spread(if op == 19 { 2 } else { 3 }, d, v)
+        return x.set_vector(a, d)
+    }
+    let s = op - 15
+    let r = x.of(b, s == 3)
+    let d = x.dest_vector(a)
+    x.to_float(14, r)
+    x.spread(s, d, 14)
+    x.set_vector(a, d)
+}
+/// The instructions between a lane and a general register or memory, for lanes of 1 << s bytes: out of a vector and into one.
+priv fn X.lane_out(mut x: X, s: u32, v: u32, lane: u32, l: Loc) {
+    x.vex(1, 3, s == 3, if s == 0 { 0x14 } else if s == 1 { 0x15 } else { 0x16 }, v, 0, l)
+    x.byte(lane)
+}
+priv fn X.lane_in(mut x: X, s: u32, d: u32, v: u32, lane: u32, l: Loc) {
+    if s == 1 { x.vex(1, 1, false, 0xc4, d, v, l) } else { x.vex(1, 3, s == 3, if s == 0 { 0x20 } else { 0x22 }, d, v, l) }
+    x.byte(lane)
+}
+/// One lane as a number, or a vector with another number in a lane.
+priv fn X.lane(mut x: X, op: u32, lane: u32, a: u32, b: u32, c: u32) {
+    let v = x.vector(b)
+    match op {
+        21 | 22 | 24 | 25 | 27 | 29 => {
+            let s: u32 = if op <= 22 { 0 } else if op <= 25 { 1 } else if op == 27 { 2 } else { 3 }
+            let d = x.dest(a)
+            x.lane_out(s, v, lane, reg(d))
+            if op == 21 { x.any(0, false, 0x0fbe, d, reg(d), true) }
+            if op == 24 { x.op(false, 0x0fbf, d, reg(d)) }
+            x.set(a, d, if s == 3 { FULL } else { CLEAN })
+        }
+        31 => {
+            // vinsertps: the other lanes are 0.
+            let d = x.dest_float(a)
+            x.vex(1, 3, false, 0x21, d, v, reg(v))
+            x.byte(lane << 6 | 0x0e)
+            x.set_float(a, d)
+        }
+        33 => {
+            let d = x.dest_float(a)
+            x.half_to_float(d, v + 64 * lane)
+            x.set_float(a, d)
+        }
+        32 | 34 => {
+            let r = x.float(c)
+            let d = x.dest_vector(a)
+            if op == 32 {
+                x.vex(1, 3, false, 0x21, d, v, reg(r))
+                x.byte(lane << 4)
+            } else if lane == 0 { x.vex(3, 1, false, 0x10, d, v, reg(r)) } else { x.v1(0x6c, d, v, r) }
+            x.set_vector(a, d)
+        }
+        _ => {
+            let s: u32 = if op == 23 { 0 } else if op == 26 { 1 } else if op == 28 { 2 } else { 3 }
+            let r = x.of(c, s == 3)
+            let d = x.dest_vector(a)
+            x.lane_in(s, d, v, lane, reg(r))
+            x.set_vector(a, d)
+        }
+    }
+}
+/// any_true, all_true and bitmask.
+priv fn X.about_all(mut x: X, op: u32, a: u32, b: u32) {
+    let v = x.vector(b)
+    if op == 83 {
+        x.w2(0x17, v, v)
+        return x.flag(a, X_NE)
+    }
+    let s = (op - 99) / 32
+    if (op - 99) % 32 == 0 {
+        x.zero(15)
+        x.lanes_equal(s, 14, v, 15)
+        x.w2(0x17, 14, 14)
+        return x.flag(a, X_E)
+    }
+    let d = x.dest(a)
+    match s {
+        0 => x.v1(0xd7, d, 0, v)
+        1 => {
+            x.zero(15)
+            x.v1(0x63, 14, v, 15)
+            x.v1(0xd7, d, 0, 14)
+        }
+        _ => x.vex(if s == 3 { 1 } else { 0 }, 1, false, 0x50, d, 0, reg(v))
+    }
+    x.set(a, d, CLEAN)
+}
+/// Shifts of all lanes by the same number.
+priv fn X.vector_shift(mut x: X, op: u32, a: u32, b: u32, c: u32) {
+    let s = (op - 107) / 32
+    let bits = 8u32 << s
+    // shl, shr_s, shr_u.
+    let k = (op - 107) % 32
+    let right = x.g.right
+    x.g.right = .None
+    let v = x.vector(b)
+    if right is .Some(y) {
+        let n = lo(y) & (bits - 1)
+        let d = x.dest_vector(a)
+        if n == 0 { x.move_vector(d, v) } else { x.shift_by(s, k, d, v, n) }
+        return x.set_vector(a, d)
+    }
+    let r = x.low(c)
+    let d = x.dest_vector(a)
+    x.copy_low(RAX, r)
+    x.with(4, RAX, (bits - 1).to_i64(), false)
+    if s == 0 && k == 1 {
+        // The bytes are the upper halves of lanes of 16 bits.
+        x.with(0, RAX, 8, false)
+        x.to_float(15, RAX)
+        x.v1(0x60, 14, v, v)
+        x.v1(0x68, d, v, v)
+        x.v1(0xe1, 14, 14, 15)
+        x.v1(0xe1, d, d, 15)
+        x.v1(0x63, d, 14, d)
+        return x.set_vector(a, d)
+    }
+    x.to_float(15, RAX)
+    let part = if s == 0 { 1 } else { s }
+    if s == 3 && k == 1 {
+        // The bit where the sign goes to, turned around and taken away, gives the bits above it.
+        x.ones(14)
+        x.shift_floats(0x73, 6, 14, 14, 63)
+        x.v1(0xd3, 14, 14, 15)
+        x.v1(0xd3, d, v, 15)
+        x.v1(0xef, d, d, 14)
+        x.v1(0xfb, d, d, 14)
+        return x.set_vector(a, d)
+    }
+    let how: u32 = (if k == 0 { 0xf0 } else if k == 1 { 0xe0 } else { 0xd0 }) + part
+    x.v1(how, d, v, 15)
+    if s == 0 {
+        // Without the bits from the byte next to it.
+        x.ones(14)
+        x.shift_floats(0x71, 2, 14, 14, 8)
+        x.v1(how, 14, 14, 15)
+        x.spread(0, 14, 14)
+        x.v1(0xdb, d, d, 14)
+    }
+    x.set_vector(a, d)
+}
+/// The same by n, which isn't 0 and less than the lanes' size.
+priv fn X.shift_by(mut x: X, s: u32, k: u32, d: u32, v: u32, n: u32) {
+    let how: u32 = if k == 0 { 6 } else if k == 1 { 4 } else { 2 }
+    if s == 0 && k == 1 {
+        x.v1(0x60, 14, v, v)
+        x.v1(0x68, 15, v, v)
+        x.shift_floats(0x71, 4, 14, 14, 8 + n)
+        x.shift_floats(0x71, 4, 15, 15, 8 + n)
+        return x.v1(0x63, d, 14, 15)
+    }
+    if s == 0 {
+        x.shift_floats(0x71, how, d, v, n)
+        let left: u64 = if k == 0 { (0xff << n.to_u64()) & 0xff } else { 0xff >> n.to_u64() }
+        x.all_lanes(14, left * 0x0101_0101_0101_0101)
+        return x.v1(0xdb, d, d, 14)
+    }
+    if s == 3 && k == 1 {
+        x.ones(15)
+        x.shift_floats(0x73, 6, 15, 15, 63)
+        x.shift_floats(0x73, 2, 15, 15, n)
+        x.shift_floats(0x73, 2, d, v, n)
+        x.v1(0xef, d, d, 15)
+        return x.v1(0xfb, d, d, 15)
+    }
+    x.shift_floats(0x70 + s, how, d, v, n)
+}
+
+/// The lanes of slots b and c that the vector in slot `mask` names.
+priv fn X.shuffle(mut x: X, m: Module, a: u32, b: u32, c: u32, mask: u32) {
+    let from = x.g.pc - 3
+    if x.g.mask != from || x.g.mask_slot != mask || x.g.labels[x.g.pc - x.g.start] != 0 { return x.step() }
+    let y = m.code[from + 1]
+    let z = m.code[from + 2]
+    // With only one vector the numbers of its lanes are below 16.
+    let sixteens: u64 = 0x1010_1010_1010_1010
+    let first = y & sixteens == 0 && z & sixteens == 0
+    let second = y & sixteens == sixteens && z & sixteens == sixteens
+    let one = b == c || first || second
+    if one {
+        y &= ~sixteens
+        z &= ~sixteens
+    }
+    let p = x.vector(if second && !first { c } else { b })
+    let q = if one { p } else { x.vector(c) }
+    let d = x.dest_vector(a)
+    if !x.one_shuffle(d, p, q, one, y, z) && (one || !x.one_shuffle(d, q, p, false, y ^ sixteens, z ^ sixteens)) {
+        if one {
+            x.vector_constant(14, y, z)
+            x.v2(0x00, d, p, 14)
+        } else {
+            // A number with its upper bit gives 0.
+            x.vector_constant(14, others(y), others(z))
+            x.v2(0x00, 14, p, 14)
+            x.vector_constant(15, others(y ^ sixteens), others(z ^ sixteens))
+            x.v2(0x00, 15, q, 15)
+            x.v1(0xeb, d, 14, 15)
+        }
+    }
+    x.set_vector(a, d)
+}
+/// The numbers from 16 on get their upper bit.
+priv fn others(y: u64) -> u64 { y | (y & 0x1010_1010_1010_1010) << 3 }
+/// Shuffles that one instruction does, with p first. False for others.
+priv fn X.one_shuffle(mut x: X, d: u32, p: u32, q: u32, one: bool, y: u64, z: u64) -> bool {
+    let last: u64 = if one { 15 } else { 31 }
+    // The lanes of 4 bytes that the result has, if it is made of such.
+    let words: [u64; 4] = [0, 0, 0, 0]
+    let whole = true
+    for i in 0..16 {
+        let f = from_byte(y, z, i)
+        if i % 4 == 0 { words[i / 4] = f / 4 }
+        if f != words[i / 4] * 4 + i % 4 { whole = false }
+    }
+    if whole && one && words[0] == 0 && words[1] == 1 && words[2] == 2 && words[3] == 3 {
+        x.move_vector(d, p)
+        return true
+    }
+    // vpunpckl and vpunpckh.
+    let low: [u32; 4] = [0x60, 0x61, 0x62, 0x6c]
+    for s in 0..4 {
+        let size: u64 = 1 << s
+        let n = 16 / size
+        for high in [0u64, 1] {
+            let same = true
+            for i in 0..16 {
+                let l = i / size
+                if from_byte(y, z, i) != ((l / 2 + high * n / 2 + l % 2 * n) * size + i % size) & last { same = false }
+            }
+            if !same { continue }
+            x.v1(low[s] + (if high == 0 { 0 } else if s == 3 { 1 } else { 8 }), d, p, q)
+            return true
+        }
+    }
+    if whole && (one || (words[0] < 4 && words[1] < 4 && words[2] >= 4 && words[3] >= 4)) {
+        // vpshufd, vshufps
+        if one { x.v1(0x70, d, 0, p) } else { x.vex(0, 1, false, 0xc6, d, p, reg(q)) }
+        x.byte(lo((words[0] & 3) | (words[1] & 3) << 2 | (words[2] & 3) << 4 | (words[3] & 3) << 6))
+        return true
+    }
+    // A stretch of the two: vpalignr.
+    let start = from_byte(y, z, 0)
+    let same = start < 16
+    for i in 0..16 { if from_byte(y, z, i) != (start + i) & last { same = false } }
+    if same {
+        x.vex(1, 3, false, 0x0f, d, q, reg(p))
+        x.byte(lo(start))
+        return true
+    }
+    if one { return false }
+    // Each lane of 2 bytes stays where it is: vpblendw.
+    let second: u32 = 0
+    for i in 0..16 {
+        let f = from_byte(y, z, i)
+        if f & 15 != i || (i % 2 == 1 && f / 16 != from_byte(y, z, i - 1) / 16) { return false }
+        if f >= 16 { second |= 1 << lo(i / 2) }
+    }
+    x.vex(1, 3, false, 0x0e, d, p, reg(q))
+    x.byte(second)
+    true
+}
+
+/// The loads and stores of memory 0.
+priv fn X.vector_access(mut x: X, m: Module, end: u64, op: u32, lane: u32, a: u32, b: u32, c: u32, offset: u64) {
+    let size = access_bytes(op)
+    let s = lo(size.trailing_zeros())
+    let stores = op == 11 || (op >= 88 && op <= 91)
+    let v = if stores { x.vector(a) } else if op >= 84 && op <= 87 { x.vector(c) } else { 0 }
+    let r = x.low(b)
+    let more = offset + size
+    let far = more
+    if more > x.g.safe[r] {
+        let (most, _) = x.g.farthest(m.code, end, b, more, 0)
+        far = most
+    }
+    let l = x.place(r, x.is_short(b, r), offset, size, far)
+    if op == 11 { return x.vex(0, 1, false, 0x11, v, 0, l) }
+    if stores { return x.lane_out(s, v, lane, l) }
+    let d = x.dest_vector(a)
+    match op {
+        0 => x.vex(0, 1, false, 0x10, d, 0, l)
+        1 | 2 | 3 | 4 | 5 | 6 => x.vex(1, 2, false, widens((op - 1) / 2, op % 2 == 1), d, 0, l)
+        7 | 8 | 9 | 10 => x.vex(1, 2, false, SPREAD[s], d, 0, l)
+        92 => x.vex(1, 1, false, 0x6e, d, 0, l)
+        93 => x.vex(2, 1, false, 0x7e, d, 0, l)
+        _ => x.lane_in(s, d, v, lane, l)
+    }
+    x.set_vector(a, d)
+}

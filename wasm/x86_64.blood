@@ -24,8 +24,8 @@ namespace wasm
 // The block has the context, the stack and its end, how many bytes the memory has, the instance's globals and all, table 0,
 // how many elements that has, `funcs`, the reference to function 0, the start of this code and that of the return addresses.
 priv const B_END: i64 = 16
-priv const B_MEMORY: i64 = 24
-priv const B_GLOBALS: i64 = 32
+const B_MEMORY: i64 = 24
+const B_GLOBALS: i64 = 32
 priv const B_ALL: i64 = 40
 priv const B_TABLE: i64 = 48
 priv const B_ELEMENTS: i64 = 56
@@ -33,16 +33,16 @@ priv const B_FUNCS: i64 = 64
 priv const B_FIRST: i64 = 72
 priv const B_CODE: i64 = 80
 
-priv const RAX: u32 = 0
-priv const RCX: u32 = 1
-priv const RDX: u32 = 2
-priv const RBX: u32 = 3
+const RAX: u32 = 0
+const RCX: u32 = 1
+const RDX: u32 = 2
+const RBX: u32 = 3
 priv const RSP: u32 = 4
-priv const RBP: u32 = 5
+const RBP: u32 = 5
 priv const RSI: u32 = 6
 priv const RDI: u32 = 7
 priv const FUEL_LEFT: u32 = 14
-priv const MEMORY_START: u32 = 15
+const MEMORY_START: u32 = 15
 priv const X_INTS: [u32; 8] = [6, 7, 8, 9, 10, 11, 12, 13]
 priv const X_FLOATS: u32 = 14
 /// The first of the registers for arguments. The others follow it.
@@ -51,15 +51,15 @@ priv const X_ARGUMENT: u32 = 6
 // Conditions.
 priv const X_B: u32 = 2
 priv const X_AE: u32 = 3
-priv const X_E: u32 = 4
-priv const X_NE: u32 = 5
-priv const X_A: u32 = 7
+const X_E: u32 = 4
+const X_NE: u32 = 5
+const X_A: u32 = 7
 priv const X_O: u32 = 0
 priv const X_S: u32 = 8
 priv const X_P: u32 = 10
 priv const X_L: u32 = 12
 priv const X_GE: u32 = 13
-priv const X_NONE: u32 = 99
+const X_NONE: u32 = 99
 /// WebAssembly's ten comparisons, in its order.
 priv const X_CONDITIONS: [u32; 10] = [4, 5, 12, 2, 15, 7, 14, 6, 13, 3]
 
@@ -69,7 +69,7 @@ priv const DEEP: u8 = 3
 
 /// What an instruction works on besides a register: another register, or memory at base + index * scale + disp.
 @derive(Copy)
-priv struct Loc {
+struct Loc {
     base: u32
     /// NO_REG for none.
     index: u32 = 255
@@ -79,12 +79,12 @@ priv struct Loc {
 }
 priv const NO_REG: u32 = 255
 @inline(always)
-priv fn reg(r: u32) -> Loc { Loc { base: r, memory: false } }
+fn reg(r: u32) -> Loc { Loc { base: r, memory: false } }
 @inline(always)
-priv fn at(base: u32, disp: i64) -> Loc { Loc { base, disp } }
+fn at(base: u32, disp: i64) -> Loc { Loc { base, disp } }
 /// `scale`: the index counts 1 << scale bytes.
 @inline(always)
-priv fn sum(base: u32, index: u32, scale: u32, disp: i64) -> Loc { Loc { base, index, scale, disp } }
+fn sum(base: u32, index: u32, scale: u32, disp: i64) -> Loc { Loc { base, index, scale, disp } }
 @inline(always)
 priv fn slot_at(slot: u32) -> Loc { at(RBX, slot.to_i64() * 8) }
 
@@ -106,12 +106,12 @@ struct X {
 // ---- bytes out ----
 
 @inline(always)
-priv fn X.here(x: X) -> u64 { x.g.base + x.code.len() }
+fn X.here(x: X) -> u64 { x.g.base + x.code.len() }
 @inline(always)
-priv fn X.byte(mut x: X, b: u32) { x.code.push((b & 0xff).to_u8()) }
-priv fn X.word32(mut x: X, v: u32) { for k in 0..4 { x.byte(v >> (8 * lo(k))) } }
+fn X.byte(mut x: X, b: u32) { x.code.push((b & 0xff).to_u8()) }
+fn X.word32(mut x: X, v: u32) { for k in 0..4 { x.byte(v >> (8 * lo(k))) } }
 /// Replaces the four bytes at `at`.
-priv fn X.patch(mut x: X, at: u64, v: u32) { for k in 0..4 { x.code[at - x.g.base + k] = ((v >> (8 * lo(k))) & 0xff).to_u8() } }
+fn X.patch(mut x: X, at: u64, v: u32) { for k in 0..4 { x.code[at - x.g.base + k] = ((v >> (8 * lo(k))) & 0xff).to_u8() } }
 /// The four bytes at `at` are the distance to `to`.
 priv fn X.reach(mut x: X, at: u64, to: u64) { x.patch(at, x_far(at, to)) }
 @overflow(wrap)
@@ -136,7 +136,7 @@ priv fn X.modrm(mut x: X, reg: u32, l: Loc) {
 }
 /// An instruction: a prefix or 0, the operation of one to three bytes, a register or a part of the operation, and the rest.
 /// `bytes`: the registers are those of 8 bits.
-priv fn X.any(mut x: X, prefix: u32, wide: bool, op: u32, r: u32, l: Loc, bytes: bool) {
+fn X.any(mut x: X, prefix: u32, wide: bool, op: u32, r: u32, l: Loc, bytes: bool) {
     if prefix != 0 { x.byte(prefix) }
     let high = if l.index != NO_REG { l.index >> 3 } else { 0 }
     let rex = (if wide { 8u32 } else { 0 }) | (r >> 3) << 2 | high << 1 | l.base >> 3
@@ -147,10 +147,10 @@ priv fn X.any(mut x: X, prefix: u32, wide: bool, op: u32, r: u32, l: Loc, bytes:
     x.modrm(r, l)
 }
 @inline(always)
-priv fn X.op(mut x: X, wide: bool, op: u32, r: u32, l: Loc) { x.any(0, wide, op, r, l, false) }
+fn X.op(mut x: X, wide: bool, op: u32, r: u32, l: Loc) { x.any(0, wide, op, r, l, false) }
 /// An instruction of AVX or BMI with three operands. `prefix`: 0, 1, 2 or 3 for none, 66, f3 or f2; `map`: 1, 2 or 3 for
 /// 0f, 0f38 or 0f3a.
-priv fn X.vex(mut x: X, prefix: u32, map: u32, wide: bool, op: u32, d: u32, n: u32, l: Loc) {
+fn X.vex(mut x: X, prefix: u32, map: u32, wide: bool, op: u32, d: u32, n: u32, l: Loc) {
     let high = if l.index != NO_REG { l.index >> 3 } else { 0 }
     let last = (n ^ 15) << 3 | prefix
     if map == 1 && !wide && high == 0 && l.base < 8 {
@@ -165,14 +165,14 @@ priv fn X.vex(mut x: X, prefix: u32, map: u32, wide: bool, op: u32, d: u32, n: u
     x.modrm(d, l)
 }
 /// d = n. Leaves the flags alone, as all moves do.
-priv fn X.move_int(mut x: X, d: u32, n: u32) { x.op(true, 0x8b, d, reg(n)) }
+fn X.move_int(mut x: X, d: u32, n: u32) { x.op(true, 0x8b, d, reg(n)) }
 /// The same for the lower half, with 0 above it.
-priv fn X.copy_low(mut x: X, d: u32, n: u32) { x.op(false, 0x8b, d, reg(n)) }
-priv fn X.copy_float(mut x: X, d: u32, n: u32) { if n < 8 { x.vex(0, 1, false, 0x28, d, 0, reg(n)) } else { x.vex(0, 1, false, 0x29, n, 0, reg(d)) } }
+fn X.copy_low(mut x: X, d: u32, n: u32) { x.op(false, 0x8b, d, reg(n)) }
+fn X.copy_float(mut x: X, d: u32, n: u32) { if n < 8 { x.vex(0, 1, false, 0x28, d, 0, reg(n)) } else { x.vex(0, 1, false, 0x29, n, 0, reg(d)) } }
 /// From a floating-point register to a general one, and back.
-priv fn X.to_int(mut x: X, d: u32, n: u32) { x.vex(1, 1, true, 0x7e, n, 0, reg(d)) }
-priv fn X.to_float(mut x: X, d: u32, n: u32) { x.vex(1, 1, true, 0x6e, d, 0, reg(n)) }
-priv fn X.constant(mut x: X, d: u32, v: u64) {
+fn X.to_int(mut x: X, d: u32, n: u32) { x.vex(1, 1, true, 0x7e, n, 0, reg(d)) }
+fn X.to_float(mut x: X, d: u32, n: u32) { x.vex(1, 1, true, 0x6e, d, 0, reg(n)) }
+fn X.constant(mut x: X, d: u32, v: u64) {
     if v >> 32 == 0 {
         if d >= 8 { x.byte(0x41) }
         x.byte(0xb8 | d & 7)
@@ -189,7 +189,7 @@ priv fn X.constant(mut x: X, d: u32, v: u64) {
 }
 priv fn fits(v: i64) -> bool { v >= -0x8000_0000 && v <= 0x7fff_ffff }
 /// d = d op v: `k` is 0 for add, 1 or, 4 and, 5 sub, 6 xor, 7 compare.
-priv fn X.with(mut x: X, k: u32, d: u32, v: i64, wide: bool) {
+fn X.with(mut x: X, k: u32, d: u32, v: i64, wide: bool) {
     if v >= -128 && v <= 127 {
         x.op(wide, 0x83, k, reg(d))
         return x.byte(lo(ul(v)))
@@ -221,7 +221,7 @@ priv fn X.both(mut x: X, op: u32, d: u32, a: u32, b: u32, wide: bool, turns: boo
     x.op(wide, op, d, reg(b))
 }
 /// Shifts d by n bits: `k` is 4 to the left, 5 to the right, 7 with the sign.
-priv fn X.shift(mut x: X, k: u32, d: u32, n: u32, wide: bool) {
+fn X.shift(mut x: X, k: u32, d: u32, n: u32, wide: bool) {
     x.op(wide, 0xc1, k, reg(d))
     x.byte(n)
 }
@@ -302,6 +302,9 @@ priv fn X.write_float(mut x: X, r: u32, slot: u32) {
     x.g.top = std.num.max(x.g.top, slot)
     x.vex(1, 1, false, 0xd6, r, 0, slot_at(slot))
 }
+/// Loads or stores the entry's floating-point register.
+priv fn X.load_held(mut x: X, h: Held) { if h.kind == VEC { x.load_vector(h.reg, h.slot) } else { x.read_float(h.reg, h.slot) } }
+priv fn X.store_held(mut x: X, h: Held) { if h.kind == VEC { x.store_vector(h.reg, h.slot) } else { x.write_float(h.reg, h.slot) } }
 priv fn X.forget(mut x: X) {
     x.g.held.clear()
     x.g.floats.clear()
@@ -310,16 +313,16 @@ priv fn X.forget(mut x: X) {
 /// See `Gen.flush`.
 priv fn X.flush(mut x: X, pc: u64) {
     for i in 0..x.g.held.len() { if x.g.held[i].owed && x.g.live.at(pc, x.g.held[i].slot) { x.pay(i) } }
-    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && x.g.live.at(pc, x.g.floats[i].slot) { x.pay_float(i) } }
+    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && x.g.needs(pc, x.g.floats[i]) { x.pay_float(i) } }
 }
-priv fn X.pay(mut x: X, i: u64) {
+fn X.pay(mut x: X, i: u64) {
     let h = x.g.held[i]
     x.write(h.reg, h.slot)
     x.g.held[i].owed = false
 }
-priv fn X.pay_float(mut x: X, i: u64) {
+fn X.pay_float(mut x: X, i: u64) {
     let h = x.g.floats[i]
-    x.write_float(h.reg, h.slot)
+    x.store_held(h)
     x.g.floats[i].owed = false
 }
 /// See `Gen.enter`.
@@ -330,14 +333,14 @@ priv fn X.enter(mut x: X, zone: u32, pc: u64) {
     let loads: Vec<Pin> = []
     for i in e.first..e.first + e.count {
         let p = x.g.pins[i]
-        if !x.g.live.at(pc, p.slot) { continue }
+        if !x.g.needs(pc, p.held()) { continue }
         let found = false
         if p.reg >= 32 {
             for k in 0..x.g.floats.len() {
                 let h = x.g.floats[k]
-                if h.slot != p.slot || found { continue }
+                if !h.same(p.held()) || found { continue }
                 found = true
-                floats.push(Move { from: h.reg, to: p.reg - 32 })
+                floats.push(Move { from: h.reg, to: p.held().reg })
                 if p.written { x.g.floats[k].owed = false }
             }
         } else {
@@ -354,7 +357,7 @@ priv fn X.enter(mut x: X, zone: u32, pc: u64) {
     x.flush(pc)
     x.move_all(mut ints, false)
     x.move_all(mut floats, true)
-    for p in loads { if p.reg >= 32 { x.read_float(p.reg - 32, p.slot) } else { x.read(p.reg, p.slot) } }
+    for p in loads { if p.reg >= 32 { x.load_held(p.held()) } else { x.read(p.reg, p.slot) } }
     x.forget()
 }
 /// Moves values between registers as if all at once. Uses rax or xmm14.
@@ -390,8 +393,8 @@ priv fn X.write_back(mut x: X, zone: u32, pc: u64) {
     let e = x.g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = x.g.pins[i]
-        if !p.written || !x.g.live.at(pc, p.slot) { continue }
-        if p.reg >= 32 { x.write_float(p.reg - 32, p.slot) } else { x.write(p.reg, p.slot) }
+        if !p.written || !x.g.needs(pc, p.held()) { continue }
+        if p.reg >= 32 { x.store_held(p.held()) } else { x.write(p.reg, p.slot) }
     }
 }
 /// Loads the pins that are live at pc.
@@ -399,26 +402,26 @@ priv fn X.load_pins(mut x: X, zone: u32, pc: u64) {
     let e = x.g.regions[zone - 1]
     for i in e.first..e.first + e.count {
         let p = x.g.pins[i]
-        if !x.g.live.at(pc, p.slot) { continue }
-        if p.reg >= 32 { x.read_float(p.reg - 32, p.slot) } else {
+        if !x.g.needs(pc, p.held()) { continue }
+        if p.reg >= 32 { x.load_held(p.held()) } else {
             x.read(p.reg, p.slot)
             x.g.safe[p.reg] = 0
         }
     }
 }
 /// See `Gen.dest`.
-priv fn X.dest(mut x: X, slot: u32) -> u32 {
+fn X.dest(mut x: X, slot: u32) -> u32 {
     let p = x.g.pin(slot)
     if p >= 32 { return x.take() }
     x.g.safe[p] = 0
     p
 }
-priv fn X.dest_float(mut x: X, slot: u32) -> u32 {
+fn X.dest_float(mut x: X, slot: u32) -> u32 {
     let p = x.g.pin(slot)
     if p >= 32 && p != NO_PIN { p - 32 } else { x.take_float() }
 }
 /// A register for a new value. An instruction can have three at a time: a region leaves that many.
-priv fn X.take(mut x: X) -> u32 {
+fn X.take(mut x: X) -> u32 {
     let used = x.g.busy | x.g.pinned
     for h in x.g.held { if x.g.live.at(x.g.pc, h.slot) { used |= 1 << h.reg } }
     for i in 0..X_INTS.len() {
@@ -455,6 +458,12 @@ priv fn X.get(mut x: X, slot: u32, kind: u8) -> u32 {
         x.to_int(r, p - 32)
         return r
     }
+    let v = x.g.vector_pin(slot)
+    if v != NO_PIN {
+        let r = x.take()
+        x.half_to_int(r, v)
+        return r
+    }
     for h in x.g.held {
         if h.slot == slot && (kind == LOW || h.kind != LOW) {
             x.g.busy |= 1 << h.reg
@@ -465,8 +474,8 @@ priv fn X.get(mut x: X, slot: u32, kind: u8) -> u32 {
     let r = x.take()
     drop_slot(mut x.g.held, slot)
     for h in x.g.floats {
-        if h.slot != slot || !h.owed { continue }
-        x.to_int(r, h.reg)
+        if !h.covers(slot) || !h.owed { continue }
+        x.half_to_int(r, if h.slot == slot { h.reg } else { h.reg + 64 })
         x.g.held.push(Held { slot, reg: r })
         return r
     }
@@ -479,22 +488,27 @@ priv fn X.operand(mut x: X, r: u32, slot: u32) {
     let p = x.g.pin(slot)
     if p < 32 { return x.copy_low(r, p) }
     if p != NO_PIN { return x.vex(1, 1, false, 0x7e, p - 32, 0, reg(r)) }
+    let v = x.g.vector_pin(slot)
+    if v != NO_PIN {
+        x.half_to_int(r, v)
+        return x.copy_low(r, r)
+    }
     x.g.saw(slot, false, AS_INT)
     x.read_low(r, slot)
 }
 @inline(always)
-priv fn X.full(mut x: X, slot: u32) -> u32 { x.get(slot, FULL) }
+fn X.full(mut x: X, slot: u32) -> u32 { x.get(slot, FULL) }
 @inline(always)
-priv fn X.low(mut x: X, slot: u32) -> u32 { x.get(slot, LOW) }
+fn X.low(mut x: X, slot: u32) -> u32 { x.get(slot, LOW) }
 @inline(always)
-priv fn X.of(mut x: X, slot: u32, wide: bool) -> u32 { x.get(slot, if wide { FULL } else { LOW }) }
+fn X.of(mut x: X, slot: u32, wide: bool) -> u32 { x.get(slot, if wide { FULL } else { LOW }) }
 /// Whether register r, which has the slot, has 0 in its upper half.
-priv fn X.is_short(x: X, slot: u32, r: u32) -> bool {
+fn X.is_short(x: X, slot: u32, r: u32) -> bool {
     for h in x.g.held { if h.slot == slot && h.reg == r { return h.kind != FULL } }
     false
 }
 /// See `Gen.set`.
-priv fn X.set(mut x: X, slot: u32, r: u32, kind: u8) {
+fn X.set(mut x: X, slot: u32, r: u32, kind: u8) {
     let p = x.g.pin(slot)
     if p < 32 {
         if p != r {
@@ -504,6 +518,13 @@ priv fn X.set(mut x: X, slot: u32, r: u32, kind: u8) {
         return
     }
     if p != NO_PIN { return x.to_float(p - 32, r) }
+    let v = x.g.vector_pin(slot)
+    if v != NO_PIN {
+        x.outdated(slot)
+        // vpinsrq
+        x.vex(1, 3, true, 0x22, v & 31, v & 31, reg(r))
+        return x.byte(v >> 6)
+    }
     x.g.saw(slot, true, AS_INT)
     let own = r
     if x.g.pinned >> r & 1 != 0 {
@@ -512,24 +533,44 @@ priv fn X.set(mut x: X, slot: u32, r: u32, kind: u8) {
         x.move_int(own, r)
     }
     x.g.top = std.num.max(x.g.top, slot)
-    drop_slot(mut x.g.held, slot)
-    drop_slot(mut x.g.floats, slot)
+    x.outdated(slot)
     x.g.held.push(Held { slot, reg: own, kind, owed: true })
 }
-priv fn X.take_float(mut x: X) -> u32 {
-    for _ in 0..X_FLOATS {
-        let r = lo(x.g.next_float)
-        x.g.next_float = (x.g.next_float + 1) % X_FLOATS.to_u64()
-        if (x.g.busy_floats | x.g.pinned_floats) >> r & 1 != 0 { continue }
-        x.g.busy_floats |= 1 << r
-        for i in 0..x.g.floats.len() { if x.g.floats[i].reg == r && x.g.floats[i].owed && x.g.live.at(x.g.pc, x.g.floats[i].slot) { x.pay_float(i) } }
-        drop_reg(mut x.g.floats, r)
-        return r
+/// See `Gen.outdated`.
+fn X.outdated(mut x: X, slot: u32) {
+    drop_slot(mut x.g.held, slot)
+    let i: u64 = 0
+    while i < x.g.floats.len() {
+        let h = x.g.floats[i]
+        if !h.covers(slot) {
+            i += 1
+            continue
+        }
+        if h.kind == VEC && h.owed && x.g.live.at(x.g.pc, if h.slot == slot { slot + 1 } else { h.slot }) { x.pay_float(i) }
+        remove_at(mut x.g.floats, i)
+    }
+}
+/// An instruction can have five at a time: a region leaves that many.
+fn X.take_float(mut x: X) -> u32 {
+    let used = x.g.busy_floats | x.g.pinned_floats
+    // The first time around only those that have nothing that is needed.
+    let needed = used
+    for h in x.g.floats { if x.g.needs(x.g.pc, h) { needed |= 1 << h.reg } }
+    for not in [needed, used] {
+        for _ in 0..X_FLOATS {
+            let r = lo(x.g.next_float)
+            x.g.next_float = (x.g.next_float + 1) % X_FLOATS.to_u64()
+            if not >> r & 1 != 0 { continue }
+            x.g.busy_floats |= 1 << r
+            for i in 0..x.g.floats.len() { if x.g.floats[i].reg == r && x.g.floats[i].owed && x.g.needs(x.g.pc, x.g.floats[i]) { x.pay_float(i) } }
+            drop_reg(mut x.g.floats, r)
+            return r
+        }
     }
     x.failed = true
     14
 }
-priv fn X.float(mut x: X, slot: u32) -> u32 {
+fn X.float(mut x: X, slot: u32) -> u32 {
     x.g.top = std.num.max(x.g.top, slot)
     let p = x.g.pin(slot)
     if p < 32 {
@@ -538,6 +579,12 @@ priv fn X.float(mut x: X, slot: u32) -> u32 {
         return r
     }
     if p != NO_PIN { return p - 32 }
+    let v = x.g.vector_pin(slot)
+    if v != NO_PIN {
+        let r = x.take_float()
+        x.half_to_float(r, v)
+        return r
+    }
     for h in x.g.floats {
         if h.slot == slot {
             x.g.busy_floats |= 1 << h.reg
@@ -552,11 +599,17 @@ priv fn X.float(mut x: X, slot: u32) -> u32 {
         x.g.floats.push(Held { slot, reg: r })
         return r
     }
+    for h in x.g.floats {
+        if !h.covers(slot) || !h.owed { continue }
+        x.half_to_float(r, h.reg + 64)
+        x.g.floats.push(Held { slot, reg: r })
+        return r
+    }
     x.read_float(r, slot)
     x.g.floats.push(Held { slot, reg: r })
     r
 }
-priv fn X.set_float(mut x: X, slot: u32, r: u32) {
+fn X.set_float(mut x: X, slot: u32, r: u32) {
     let p = x.g.pin(slot)
     if p < 32 {
         x.g.safe[p] = 0
@@ -566,6 +619,13 @@ priv fn X.set_float(mut x: X, slot: u32, r: u32) {
         if p - 32 != r { x.copy_float(p - 32, r) }
         return
     }
+    let v = x.g.vector_pin(slot)
+    if v != NO_PIN {
+        x.outdated(slot)
+        let d = v & 31
+        // vmovsd, vpunpcklqdq
+        return if v < 64 { x.vex(3, 1, false, 0x10, d, d, reg(r)) } else { x.vex(1, 1, false, 0x6c, d, d, reg(r)) }
+    }
     x.g.saw(slot, true, AS_FLOAT)
     let own = r
     if x.g.pinned_floats >> r & 1 != 0 {
@@ -573,8 +633,7 @@ priv fn X.set_float(mut x: X, slot: u32, r: u32) {
         x.copy_float(own, r)
     }
     x.g.top = std.num.max(x.g.top, slot)
-    drop_slot(mut x.g.held, slot)
-    drop_slot(mut x.g.floats, slot)
+    x.outdated(slot)
     x.g.floats.push(Held { slot, reg: own, owed: true })
 }
 
@@ -606,7 +665,7 @@ priv fn X.conform(mut x: X, pc: u64) {
 priv fn X.conform_held(mut x: X, pc: u64) {
     if pc <= x.g.pc || x.g.labels[pc - x.g.start] == BACK || x.g.starts_region(pc) {
         for h in x.g.held { if h.owed && x.g.live.at(pc, h.slot) { x.write(h.reg, h.slot) } }
-        for h in x.g.floats { if h.owed && x.g.live.at(pc, h.slot) { x.write_float(h.reg, h.slot) } }
+        for h in x.g.floats { if h.owed && x.g.needs(pc, h) { x.store_held(h) } }
         return
     }
     let k = x.g.waiting[pc - x.g.start]
@@ -622,8 +681,8 @@ priv fn X.conform_held(mut x: X, pc: u64) {
         let middle = x.g.kept.len()
         for owed in [true, false] {
             for h in x.g.floats {
-                if h.owed != owed || !x.g.live.at(pc, h.slot) { continue }
-                if !in_use(x.g.kept, middle, h.reg) { x.g.kept.push(h) } else if owed { x.write_float(h.reg, h.slot) }
+                if h.owed != owed || !x.g.needs(pc, h) { continue }
+                if !in_use(x.g.kept, middle, h.reg) { x.g.kept.push(h) } else if owed { x.store_held(h) }
             }
         }
         x.g.states.push(State { first, ints: middle - first, middle, floats: x.g.kept.len() - middle })
@@ -638,9 +697,9 @@ priv fn X.conform_held(mut x: X, pc: u64) {
         if !taken || x.g.lacks(t, h) { x.write(h.reg, h.slot) }
     }
     for h in x.g.floats {
-        if !h.owed || !x.g.live.at(pc, h.slot) { continue }
+        if !h.owed || !x.g.needs(pc, h) { continue }
         let taken = takes(mut x.g.kept, t.middle, t.floats, h)
-        if !taken || x.g.lacks(t, h) { x.write_float(h.reg, h.slot) }
+        if !taken || x.g.lacks(t, h) { x.store_held(h) }
     }
     t.ints = common(mut x.g.kept, t.first, t.ints, x.g.held)
     t.floats = common(mut x.g.kept, t.middle, t.floats, x.g.floats)
@@ -679,14 +738,14 @@ priv fn X.bring(mut x: X, ints: [Held], floats: [Held]) {
     for h in floats {
         let found = false
         for o in x.g.floats {
-            if found || o.slot != h.slot { continue }
+            if found || !o.same(h) { continue }
             found = true
             moves.push(Move { from: o.reg, to: h.reg })
         }
         if !found { loads.push(h) }
     }
     x.move_all(mut moves, true)
-    for h in loads { x.read_float(h.reg, h.slot) }
+    for h in loads { x.load_held(h) }
 }
 /// See `Gen.bring_back`.
 priv fn X.bring_back(mut x: X, pc: u64) -> bool {
@@ -723,16 +782,16 @@ priv fn X.away(mut x: X) {
     x.g.outside = true
 }
 /// Leaves the instruction to the interpreter if the condition holds.
-priv fn X.leave_if(mut x: X, cond: u32) {
+fn X.leave_if(mut x: X, cond: u32) {
     x.jumps(cond)
     let first = lo(x.g.owing.len())
     for h in x.g.held { if h.owed && x.g.live.at(x.g.pc, h.slot) { x.g.owing.push(h) } }
-    for h in x.g.floats { if h.owed && x.g.live.at(x.g.pc, h.slot) { x.g.owing.push(Held { slot: h.slot, reg: h.reg + 32 }) } }
+    for h in x.g.floats { if h.owed && x.g.needs(x.g.pc, h) { x.g.owing.push(Held { slot: h.slot, reg: h.reg + 32, kind: h.kind }) } }
     x.g.exits.push(Fix { at: x.here(), pc: x.g.pc, how: 0, zone: x.g.zone, first, owes: lo(x.g.owing.len()) - first })
     x.word32(0)
 }
 /// Leaves the instruction to the interpreter. The next one can be entered.
-priv fn X.step(mut x: X) {
+fn X.step(mut x: X) {
     x.flush(x.g.pc)
     x.away()
     x.constant(RCX, x.g.pc)
@@ -788,7 +847,7 @@ priv fn X.place_exits(mut x: X) {
         x.reach(e.at, here)
         for i in e.first..e.first + e.owes {
             let h = x.g.owing[i]
-            if h.reg >= 32 { x.write_float(h.reg - 32, h.slot) } else { x.write(h.reg, h.slot) }
+            if h.reg >= 32 { x.store_held(Held { slot: h.slot, reg: h.reg - 32, kind: h.kind }) } else { x.write(h.reg, h.slot) }
         }
         x.constant(RCX, e.pc)
         x.goes_to(if e.zone == 0 { AT_LEAVE } else { common })
@@ -905,7 +964,7 @@ priv fn X.flush_call(mut x: X, t: Sig, a: u32) {
         if h.slot >= a && h.slot < a + lo(ARGUMENTS) && which >> (h.slot - a) & 1 != 0 { continue }
         x.pay(i)
     }
-    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && x.g.live.at(x.g.pc, x.g.floats[i].slot) { x.pay_float(i) } }
+    for i in 0..x.g.floats.len() { if x.g.floats[i].owed && x.g.needs(x.g.pc, x.g.floats[i]) { x.pay_float(i) } }
 }
 /// See `Gen.arguments`. Uses rax.
 priv fn X.arguments(mut x: X, t: Sig, a: u32) {
@@ -964,13 +1023,9 @@ priv fn X.address(mut x: X, r: u32, short: bool) -> u32 {
     x.copy_low(RAX, r)
     RAX
 }
-/// `value` of a store: the number that `access` has. For a load: whether it is to a floating-point register.
-priv const NUMBER: u32 = 100
-/// The load or store `op`, one of those that `plain` gives, of slot a. The address without the offset is in the lower half
-/// of r, and the upper half is 0 if `short`. The accesses after this one may go up to `far` from there. For a store,
-/// `value` is the register, or a float's and 32 more, or NUMBER for the number n.
-priv fn X.access(mut x: X, op: u8, r: u32, short: bool, offset: u64, far: u64, a: u32, value: u32, n: u64) {
-    let size = size_of(op)
+/// Where the `size` bytes are at an address plus `offset`, after a check. The address is in the lower half of r, and the upper
+/// half is 0 if `short`. The accesses after this one may go up to `far` from there.
+fn X.place(mut x: X, r: u32, short: bool, offset: u64, size: u64, far: u64) -> Loc {
     // rax has a sum that is only for this instruction.
     let known = r != RAX && offset + size <= x.g.safe[r]
     let i = x.address(r, short)
@@ -983,12 +1038,18 @@ priv fn X.access(mut x: X, op: u8, r: u32, short: bool, offset: u64, far: u64, a
         x.leave_if(X_A)
         if r != RAX { x.g.safe[r] = std.num.max(x.g.safe[r], far) }
     }
-    let l = sum(MEMORY_START, i, 0, offset.to_i64())
-    if offset >= 0x8000_0000 {
-        x.constant(RCX, offset)
-        x.op(true, 0x03, RCX, reg(i))
-        l = sum(MEMORY_START, RCX, 0, 0)
-    }
+    if offset < 0x8000_0000 { return sum(MEMORY_START, i, 0, offset.to_i64()) }
+    x.constant(RCX, offset)
+    x.op(true, 0x03, RCX, reg(i))
+    sum(MEMORY_START, RCX, 0, 0)
+}
+/// `value` of a store: the number that `access` has. For a load: whether it is to a floating-point register.
+priv const NUMBER: u32 = 100
+/// The load or store `op`, one of those that `plain` gives, of slot a. The address without the offset is in the lower half
+/// of r, and the upper half is 0 if `short`. The accesses after this one may go up to `far` from there. For a store,
+/// `value` is the register, or a float's and 32 more, or NUMBER for the number n.
+priv fn X.access(mut x: X, op: u8, r: u32, short: bool, offset: u64, far: u64, a: u32, value: u32, n: u64) {
+    let l = x.place(r, short, offset, size_of(op), far)
     if op >= 0x36 {
         if value == NUMBER {
             match op {
@@ -1001,7 +1062,7 @@ priv fn X.access(mut x: X, op: u8, r: u32, short: bool, offset: u64, far: u64, a
             }
             return x.word32(lo(n))
         }
-        if value >= 32 { return if size == 8 { x.vex(1, 1, false, 0xd6, value - 32, 0, l) } else { x.vex(2, 1, false, 0x11, value - 32, 0, l) } }
+        if value >= 32 { return if op == 0x37 { x.vex(1, 1, false, 0xd6, value - 32, 0, l) } else { x.vex(2, 1, false, 0x11, value - 32, 0, l) } }
         return match op {
             0x36 => x.op(false, 0x89, value, l)
             0x37 => x.op(true, 0x89, value, l)
@@ -1009,6 +1070,7 @@ priv fn X.access(mut x: X, op: u8, r: u32, short: bool, offset: u64, far: u64, a
             _ => x.any(0x66, false, 0x89, value, l, false)
         }
     }
+    let size = size_of(op)
     if value == 1 {
         let d = x.dest_float(a)
         if size == 8 { x.vex(2, 1, false, 0x7e, d, 0, l) } else { x.vex(2, 1, false, 0x10, d, 0, l) }
@@ -1177,7 +1239,7 @@ priv fn X.with_right(mut x: X, k: u8, wide: bool, a: u32, b: u32, p: u32, v: u64
     }
     true
 }
-priv fn X.flag(mut x: X, a: u32, cond: u32) {
+fn X.flag(mut x: X, a: u32, cond: u32) {
     let d = x.dest(a)
     x.flag_from = x.here()
     x.any(0, false, 0x0f90 | cond, 0, reg(d), true)
@@ -1282,7 +1344,7 @@ priv fn X.unary(mut x: X, op: u8, a: u32, b: u32) {
     x.set(a, d, kind)
 }
 /// d = the parts of f, of 64 bits for 0x73 and of 32 for 0x72, shifted by n bits: `k` is 2 to the right, 6 to the left.
-priv fn X.shift_floats(mut x: X, op: u32, k: u32, d: u32, f: u32, n: u32) {
+fn X.shift_floats(mut x: X, op: u32, k: u32, d: u32, f: u32, n: u32) {
     x.vex(1, 1, false, op, k, d, reg(f))
     x.byte(n)
 }
@@ -1497,16 +1559,40 @@ priv fn X.instruction(mut x: X, m: Module, w: u64, end: u64) {
             }
         }
         OP_MOVE2 => {
-            let p = x.full(b)
-            let q = x.full(b + 1)
-            if q == x.g.pin(a) {
-                let own = x.take()
-                x.move_int(own, q)
-                q = own
-            }
-            x.set(a, p, FULL)
-            x.set(a + 1, q, FULL)
+            let v = x.vector(b)
+            x.set_vector(a, v)
         }
+        OP_CONST128 => {
+            x.g.mask = pc
+            x.g.mask_slot = a
+            if x.g.goes_to_shuffle(m, end, a) { return }
+            let d = x.dest_vector(a)
+            x.vector_constant(d, next, m.code[pc + 2])
+            x.set_vector(a, d)
+        }
+        OP_SELECT2 => {
+            let r = x.low(b)
+            let p = x.vector(c)
+            let q = x.vector(lo(next))
+            let d = x.dest_vector(a)
+            // All ones if the condition is 0.
+            x.copy_low(RAX, r)
+            x.with(7, RAX, 1, false)
+            x.op(false, 0x1b, RAX, reg(RAX))
+            x.vex(1, 1, false, 0x6e, 14, 0, reg(RAX))
+            x.vex(1, 2, false, 0x58, 14, 0, reg(14))
+            x.vex(1, 3, false, 0x4c, d, p, reg(q))
+            x.byte(14 << 4)
+            x.set_vector(a, d)
+        }
+        OP_GLOBAL_GET2 | OP_GLOBAL_SET2 => {
+            if n >= 0x100_0000 { return x.step() }
+            let v = if op == OP_GLOBAL_GET2 { x.dest_vector(a) } else { x.vector(a) }
+            x.op(true, 0x8b, RAX, at(RBP, B_GLOBALS))
+            x.vex(0, 1, false, if op == OP_GLOBAL_GET2 { 0x10 } else { 0x11 }, v, 0, at(RAX, n.to_i64() * 8))
+            if op == OP_GLOBAL_GET2 { x.set_vector(a, v) }
+        }
+        OP_SIMD => x.vectors(m, end, w, next)
         OP_CONST32 | OP_CONST64 => {
             let v = if op == OP_CONST32 { n.to_u64() } else { next }
             if x.g.goes_right(m, pc + length(w), end, a, v) {
@@ -1840,7 +1926,7 @@ priv fn X.pass(mut x: X, m: Module, end: u64) {
             x.g.zone = lo(r)
             for i in e.first..e.first + e.count {
                 let p = x.g.pins[i].reg
-                if p >= 32 { x.g.pinned_floats |= 1 << (p - 32) } else { x.g.pinned |= 1 << p }
+                if p >= 32 { x.g.pinned_floats |= 1 << (p & 31) } else { x.g.pinned |= 1 << p }
             }
             if !direct { x.load_pins(x.g.zone, pc) }
         } else if x.g.zone != 0 {
@@ -1876,6 +1962,7 @@ priv fn X.pass(mut x: X, m: Module, end: u64) {
         let _ = x.bring_back(f.pc)
         x.goes_to(x.g.labels[f.pc - start].to_u64())
     }
+    x.place_pool()
 }
 /// One function, whose code starts at `start` and ends before `end`.
 priv fn X.function(mut x: X, m: Module, start: u64, end: u64) -> bool {

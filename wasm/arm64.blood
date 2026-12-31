@@ -1668,7 +1668,7 @@ fn Gen.goes_right(g: Gen, m: Module, pc: u64, end: u64, a: u32, v: u64) -> bool 
     if pc >= end || g.labels[pc - g.start] != 0 { return false }
     let w = m.code[pc]
     let op = byte_of(w)
-    if op == OP_SIMD { return !g.x86_64 && is_shift(lo(m.code[pc + 1]) & 0xff) && lo(w >> 48) == a && !g.live.at(pc + 2, a) }
+    if op == OP_SIMD { return is_shift(lo(m.code[pc + 1]) & 0xff) && lo(w >> 48) == a && !g.live.at(pc + 2, a) }
     let compares = op >= 0x46 && op <= 0x5a && op != 0x50
     // Not the divisions that may trap.
     let divides = (op >= 0x6d && op <= 0x70 && v & 0xffff_ffff != 0 && v & 0xffff_ffff != 0xffff_ffff) || (op >= 0x7f && op <= 0x82 && v != 0 && v != std.u64.MAX)
