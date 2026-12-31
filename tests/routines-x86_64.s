@@ -33,7 +33,7 @@ end:
     test r14, r14
     cmovs r14, rcx
     mov [rax + 24], r14
-    lea rsp, [rbp + 96]
+    lea rsp, [rbp + 112]
     pop r15
     pop r14
     pop r13
@@ -187,7 +187,7 @@ entry:
     push r13
     push r14
     push r15
-    sub rsp, 96
+    sub rsp, 112
     mov rbp, rsp
     mov [rbp], rdi
     mov [rbp + 8], rsi
@@ -209,6 +209,8 @@ entry:
     mov [rbp + 72], rax
     lea rax, [rip + start]
     mov [rbp + 80], rax
+    mov rax, [rdi + 136]
+    mov [rbp + 96], rax
     mov rax, [rdi + 8]
     lea rbx, [rsi + rax * 8]
     mov r14, [rdi + 24]

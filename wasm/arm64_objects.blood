@@ -4,7 +4,7 @@ namespace wasm
 // between CTX_AT and CTX_END. When that is used up, the interpreter does the instruction, and the store looks for more room.
 
 /// The most values or words that an object is made of with an instruction for each, and the elements that a loop sets.
-priv const MOST_VALUES: u32 = 32
+const MOST_VALUES: u32 = 32
 /// An instruction with slots from here on could need x16 for them.
 priv const FAR_SLOT: u32 = 4000
 
@@ -227,7 +227,7 @@ priv fn Gen.matches(mut g: Gen, m: Module, r: u32, want: u32) {
     g.r3(0x6b00_0000, 31, 17, 30)
 }
 /// Whether `matches` can look for the type.
-priv fn easy(m: Module, want: u32) -> bool {
+fn easy(m: Module, want: u32) -> bool {
     if is_defined(want) { return type_index(want) < 4096 && m.defs[type_index(want)].depth.to_u64() + 1 < ROW }
     want == STRUCTREF || want == ARRAYREF
 }

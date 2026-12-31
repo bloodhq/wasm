@@ -1,0 +1,325 @@
+namespace wasm
+
+// The x86-64 machine code for OP_GC, see arm64_objects.blood. The block has where the heap is.
+
+priv const X_NS: u32 = 9
+
+fn X.object(mut x: X, m: Module, end: u64, w: u64, next: u64) {
+    let a = lo(w >> 16) & 0xffff
+    let b = lo(w >> 32) & 0xffff
+    let c = lo(w >> 48)
+    let how = byte_of(next >> 8)
+    let n = lo(next >> 32)
+    let sub = byte_of(next)
+    let sure = next & SURE != 0
+    x.g.objects = true
+    match sub {
+        GC_GET => {
+            if how == VECTOR || n >= 0x7fff_0000 { return x.step() }
+            let r = x.full(b)
+            x.not_null(r, sure)
+            let l = x.object_at(r)
+            l.disp = n.to_i64()
+            x.load_part(m, end, how, a, l)
+        }
+        GC_SET => {
+            if how == VECTOR || n >= 0x7fff_0000 { return x.step() }
+            let v = x.part(how, a)
+            let r = x.full(b)
+            x.not_null(r, sure)
+            let l = x.object_at(r)
+            l.disp = n.to_i64()
+            x.store_part(how, v, l)
+        }
+        GC_ELEMENT | GC_SET_ELEMENT => {
+            if how == VECTOR { return x.step() }
+            let v = if sub == GC_ELEMENT { 0 } else { x.part(how, a) }
+            let i = x.low(c)
+            let r = x.full(b)
+            x.not_null(r, sure)
+            let l = x.object_at(r)
+            x.op(true, 0x8d, RAX, l)
+            x.op(false, 0x3b, i, at(RAX, 4))
+            x.leave_if(X_AE)
+            x.copy_low(RCX, i)
+            l = sum(RAX, RCX, lo(scale(how)), 8)
+            if sub == GC_ELEMENT { x.load_part(m, end, how, a, l) } else { x.store_part(how, v, l) }
+        }
+        GC_LENGTH => {
+            let r = x.full(b)
+            x.not_null(r, sure)
+            let l = x.object_at(r)
+            l.disp = 4
+            let d = x.dest(a)
+            x.op(false, 0x8b, d, l)
+            x.set(a, d, CLEAN)
+        }
+        GC_NON_NULL => {
+            let r = x.full(b)
+            x.not_null(r, false)
+            if a != b { x.set(a, r, FULL) }
+        }
+        GC_I31 => {
+            let r = x.low(b)
+            let d = x.dest(a)
+            x.copy_low(d, r)
+            x.bit(6, d, 31, false)
+            x.bit(5, d, 62, true)
+            x.g.sure |= 1 << d
+            x.set(a, d, FULL)
+        }
+        GC_I31_S | GC_I31_U => {
+            let r = x.full(b)
+            x.not_null(r, sure)
+            let d = x.dest(a)
+            x.copy_low(d, r)
+            if sub == GC_I31_U { x.bit(6, d, 31, false) } else {
+                x.shift(4, d, 1, false)
+                x.shift(7, d, 1, false)
+            }
+            x.set(a, d, CLEAN)
+        }
+        GC_NARROW | GC_WIDEN => {
+            let r = x.full(b)
+            let d = x.dest(a)
+            x.move_int(RAX, r)
+            x.constant(RCX, 0xffff_ffff)
+            x.op(true, 0x3b, RAX, reg(RCX))
+            if sub == GC_WIDEN { x.constant(RCX, std.u64.MAX) }
+            // cmova, cmove
+            x.op(true, if sub == GC_NARROW { 0x0f47 } else { 0x0f44 }, RAX, reg(RCX))
+            x.move_int(d, RAX)
+            x.set(a, d, if sub == GC_NARROW { CLEAN } else { FULL })
+        }
+        GC_CAST => x.cast(m, a, b, n, next & 0x1_0000 != 0)
+        GC_TEST => x.test(m, a, b, n, next & 0x1_0000 != 0)
+        GC_STRUCT | GC_STRUCT_DEFAULT => {
+            let words = m.defs[n].words
+            let fields = m.defs[n].fields
+            if words > MOST_VALUES || fields.len() > MOST_VALUES.to_u64() { return x.step() }
+            for f in fields { if f.typ == V128 && sub == GC_STRUCT { return x.step() } }
+            x.constant(RDX, words.to_u64())
+            let d = x.fresh(n, NO_REG, 0)
+            if sub == GC_STRUCT_DEFAULT { x.zeros(words) } else {
+                for i in 0..fields.len() {
+                    let how = how_stored(fields[i].typ, false)
+                    x.g.busy = 1 << d
+                    x.g.busy_floats = 0
+                    let v = x.part(how, a + lo(i))
+                    x.store_part(how, v, at(RAX, fields[i].offset.to_i64()))
+                }
+            }
+            x.made(a, d)
+        }
+        GC_ARRAY_FIXED => {
+            if b > MOST_VALUES || how == VECTOR { return x.step() }
+            x.constant(RDX, array_words(b.to_u64(), how))
+            let d = x.fresh(n, NO_REG, b)
+            for i in 0..b {
+                x.g.busy = 1 << d
+                x.g.busy_floats = 0
+                let v = x.part(how, a + i)
+                x.store_part(how, v, at(RAX, 8 + (i << lo(scale(how))).to_i64()))
+            }
+            x.made(a, d)
+        }
+        _ => { // GC_ARRAY, GC_ARRAY_DEFAULT
+            if how == VECTOR { return x.step() }
+            let s = lo(scale(how))
+            if sub == GC_ARRAY {
+                // xmm14 has it in all lanes.
+                let v = x.of(a, s == 3)
+                x.to_float(14, v)
+                x.spread(s, 14, 14)
+            } else { x.zero(14) }
+            // Loops leave only three registers, so this needs no more than two at a time, and `fresh` one more.
+            x.g.busy = 0
+            let from = x.low(if sub == GC_ARRAY { a + 1 } else { a })
+            // Longer ones cost fuel.
+            x.with(7, from, 4096, false)
+            x.leave_if(X_AE)
+            let len = x.take()
+            x.copy_low(len, from)
+            x.g.busy = 1 << len
+            x.words_of(RDX, len, s, 15)
+            let d = x.fresh(n, len, 0)
+            // An odd word first, then pairs.
+            x.words_of(RCX, len, s, 7)
+            x.with(0, RAX, 8, true)
+            x.shift(5, RCX, 1, true)
+            let even = x.skip(X_AE)
+            x.vex(1, 1, false, 0xd6, 14, 0, at(RAX, 0))
+            x.with(0, RAX, 8, true)
+            x.ends(even)
+            x.op(true, 0x85, RCX, reg(RCX))
+            let done = x.skip(X_E)
+            let again = x.code.len()
+            x.vex(0, 1, false, 0x11, 14, 0, at(RAX, 0))
+            x.with(0, RAX, 16, true)
+            x.with(5, RCX, 1, true)
+            x.byte(0x70 | X_NE)
+            x.byte(lo(ul(again.to_i64() - x.code.len().to_i64() - 1)))
+            x.ends(done)
+            x.made(a, d)
+        }
+    }
+}
+/// r = how many words `len` elements of 1 << s bytes take, and `more` bytes.
+priv fn X.words_of(mut x: X, r: u32, len: u32, s: u32, more: i64) {
+    x.copy_low(r, len)
+    if s != 0 { x.shift(4, r, s, true) }
+    x.with(0, r, more, true)
+    x.shift(5, r, 3, true)
+}
+/// Bit n of d: `k` is 5 to set it and 6 to clear it.
+priv fn X.bit(mut x: X, k: u32, d: u32, n: u32, wide: bool) {
+    x.op(wide, 0x0fba, k, reg(d))
+    x.byte(n)
+}
+/// Leaves the instruction to the interpreter if the reference is null.
+priv fn X.not_null(mut x: X, r: u32, sure: bool) {
+    if sure || x.g.sure >> r & 1 != 0 { return }
+    x.op(true, 0x85, r, reg(r))
+    x.leave_if(X_E)
+    x.g.sure |= 1 << r
+}
+/// The object that r refers to. Uses rax and rcx.
+priv fn X.object_at(mut x: X, r: u32) -> Loc {
+    x.copy_low(RAX, r)
+    x.op(true, 0x8b, RCX, at(RBP, B_HEAP))
+    sum(RCX, RAX, 3, 0)
+}
+/// The register with a value to store, or a float's and 32 more.
+priv fn X.part(mut x: X, how: u8, a: u32) -> u32 {
+    match how {
+        DOUBLE => x.stored(0x37, a)
+        WORD => x.stored(0x36, a)
+        _ => x.low(a)
+    }
+}
+priv fn X.store_part(mut x: X, how: u8, v: u32, l: Loc) {
+    if v >= 32 { return if how == WORD { x.vex(2, 1, false, 0x11, v - 32, 0, l) } else { x.vex(1, 1, false, 0xd6, v - 32, 0, l) } }
+    match how {
+        SMALL_S | SMALL_U => x.any(0, false, 0x88, v, l, true)
+        SHORT_S | SHORT_U => x.any(0x66, false, 0x89, v, l, false)
+        _ => x.op(how == DOUBLE, 0x89, v, l)
+    }
+}
+/// Slot a = the value there.
+priv fn X.load_part(mut x: X, m: Module, end: u64, how: u8, a: u32, l: Loc) {
+    if how >= WORD && x.g.for_float(m.code, end, a) {
+        let d = x.dest_float(a)
+        if how == WORD { x.vex(2, 1, false, 0x10, d, 0, l) } else { x.vex(2, 1, false, 0x7e, d, 0, l) }
+        return x.set_float(a, d)
+    }
+    let d = x.dest(a)
+    x.op(how == DOUBLE, match how {
+        SMALL_S => 0x0fbe
+        SMALL_U => 0x0fb6
+        SHORT_S => 0x0fbf
+        SHORT_U => 0x0fb7
+        _ => 0x8b
+    }, d, l)
+    x.set(a, d, if how == DOUBLE { FULL } else { CLEAN })
+}
+/// r = the word of the context.
+priv fn X.context(mut x: X, r: u32, i: u64) {
+    x.op(true, 0x8b, r, at(RBP, 0))
+    x.op(true, 0x8b, r, at(r, i.to_i64() * 8))
+}
+
+/// The flags say X_E if the object in r is of the type. Uses rax and rcx.
+priv fn X.matches(mut x: X, m: Module, r: u32, want: u32) {
+    // The number of its type.
+    x.move_int(RAX, r)
+    x.shift(4, RAX, 1, true)
+    x.shift(5, RAX, 33, true)
+    let t = type_index(want)
+    if !is_defined(want) || m.defs[t].open {
+        x.context(RCX, CTX_LINES)
+        x.shift(4, RAX, 5, true)
+        x.op(false, 0x8b, RAX, sum(RCX, RAX, 0, (if is_defined(want) { m.defs[t].depth.to_i64() + 1 } else { 0 }) * 4))
+    }
+    if !is_defined(want) { return x.with(7, RAX, (if want == STRUCTREF { STRUCT } else { ARRAY }).to_i64(), false) }
+    x.context(RCX, CTX_IDS)
+    x.op(false, 0x3b, RAX, at(RCX, t.to_i64() * 4))
+}
+priv fn X.cast(mut x: X, m: Module, a: u32, b: u32, want: u32, null: bool) {
+    if !easy(m, want) { return x.step() }
+    let r = x.full(b)
+    let sure = x.g.sure >> r & 1 != 0
+    // An object is negative.
+    x.op(true, 0x85, r, reg(r))
+    let may = null && !sure
+    let over = if may { x.skip(X_E) } else { 0 }
+    x.leave_if(X_NS)
+    x.matches(m, r, want)
+    x.leave_if(X_NE)
+    if may { x.ends(over) } else { x.g.sure |= 1 << r }
+    if a != b { x.set(a, r, FULL) }
+}
+priv fn X.test(mut x: X, m: Module, a: u32, b: u32, want: u32, null: bool) {
+    if !easy(m, want) { return x.step() }
+    let r = x.full(b)
+    // For what isn't an object the flags say X_E only if it is null and that passes.
+    if null { x.op(true, 0x85, r, reg(r)) } else { x.with(7, r, -1, true) }
+    let over = x.skip(X_NS)
+    x.matches(m, r, want)
+    x.ends(over)
+    x.flag(a, X_E)
+}
+
+/// A new object of type `typ`, with as many words as rdx says. `len` is the register with an array's length, or NO_REG, and
+/// then it is `n`. The result has the reference, and rax the object's address.
+priv fn X.fresh(mut x: X, typ: u32, len: u32, n: u32) -> u32 {
+    let d = x.take()
+    x.op(true, 0x8b, RCX, at(RBP, 0))
+    x.op(true, 0x8b, RAX, at(RCX, CTX_AT.to_i64() * 8))
+    x.op(true, 0x03, RDX, reg(RAX))
+    x.op(true, 0x3b, RDX, at(RCX, CTX_END.to_i64() * 8))
+    x.leave_if(X_A)
+    x.op(true, 0x89, RDX, at(RCX, CTX_AT.to_i64() * 8))
+    // Its bit in `starts`.
+    x.op(true, 0x8b, RDX, at(RCX, CTX_STARTS.to_i64() * 8))
+    x.move_int(RCX, RAX)
+    x.shift(5, RCX, 6, true)
+    x.op(true, 0x8b, d, sum(RDX, RCX, 3, 0))
+    // bts
+    x.op(true, 0x0fab, RAX, reg(d))
+    x.op(true, 0x89, d, sum(RDX, RCX, 3, 0))
+    x.context(RCX, CTX_IDS)
+    x.op(false, 0x8b, RCX, at(RCX, typ.to_i64() * 4))
+    x.move_int(d, RCX)
+    x.shift(4, d, 32, true)
+    x.op(true, 0x0b, d, reg(RAX))
+    x.bit(5, d, 63, true)
+    if len != NO_REG {
+        x.move_int(RDX, len)
+        x.shift(4, RDX, 32, true)
+        x.op(true, 0x0b, RCX, reg(RDX))
+    } else if n != 0 {
+        x.constant(RDX, n.to_u64() << 32)
+        x.op(true, 0x0b, RCX, reg(RDX))
+    }
+    x.op(true, 0x8b, RDX, at(RBP, B_HEAP))
+    x.op(true, 0x8d, RAX, sum(RDX, RAX, 3, 0))
+    x.op(true, 0x89, RCX, at(RAX, 0))
+    d
+}
+/// The object that `fresh` made is the slot's.
+priv fn X.made(mut x: X, a: u32, d: u32) {
+    x.g.busy = 1 << d
+    x.g.sure |= 1 << d
+    x.set(a, d, FULL)
+}
+/// All but the first of `words` words are 0.
+priv fn X.zeros(mut x: X, words: u32) {
+    if words <= 1 { return }
+    x.zero(15)
+    let i: u32 = 1
+    while i + 1 < words {
+        x.vex(0, 1, false, 0x11, 15, 0, at(RAX, i.to_i64() * 8))
+        i += 2
+    }
+    if i < words { x.vex(1, 1, false, 0xd6, 15, 0, at(RAX, i.to_i64() * 8)) }
+}

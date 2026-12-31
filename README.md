@@ -140,8 +140,8 @@ has passed. It is asked every few thousand instructions.
 
 The package `native` compiles a module to machine code for arm64 Macs and for Linux on arm64 and x86-64. It works on the same
 stack as the interpreter, and leaves memories other than the first, atomic instructions, vectors in objects, calls to the host,
-most bulk operations and every trap to it, one instruction at a time. On x86-64 it also leaves all objects and calls
-through references to it. So results, traps, stack traces and time limits are the same.
+most bulk operations and every trap to it, one instruction at a time. So results, traps, stack traces and
+time limits are the same.
 
 It isn't in v0.1.0. Until there is a release with it, name a commit of `main`, for `wasm` too:
 
