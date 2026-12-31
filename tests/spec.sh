@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs WebAssembly's own tests. The first run fetches them (the commits named below) and turns them into JSON and
-# .wasm files with wast2json, from the package wabt, and those of version 3 with wasm-tools. They are kept in
+# .wasm files with wast2json, from the package wabt, and those of version 3 and of threads with wasm-tools. They are kept in
 # $BLOOD_WASM_SPEC, or build/spec.
 #
 #   tests/spec.sh             the counts for each set and file with a failure or skip
@@ -18,7 +18,8 @@ tail-call tail-call a6003d06aefef41e20a3e36fe2e500062555c895 return_call* --enab
 extended-const extended-const 8d4f6aa2b00a8e7c0174410028625c6a176db8a1 {global,data,elem} --enable-extended-const
 page-sizes custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b custom-page-sizes/custom-page-sizes* --enable-custom-page-sizes --enable-multi-memory
 exceptions custom-page-sizes 61c873a1860acad2772539164f284cc5110f1b1b exceptions/* --enable-exceptions
-v3 spec 7296ef2a49f97948933a429d754ef3beb4a132ac *"
+v3 spec 7296ef2a49f97948933a429d754ef3beb4a132ac *
+threads threads cc535ada1aa21cfaa3cabf3ac73b89acef78a0a0 threads/*"
 
 known=$(wast2json --help)
 fetch() {
@@ -35,8 +36,8 @@ fetch() {
     timeout 300 git -C "$dir/$set.src" fetch -q --depth 1 --filter=blob:none origin "$commit"
     timeout 300 git -C "$dir/$set.src" -c advice.detachedHead=false checkout -q "$commit"
     mkdir -p "$dir/$set"
-    if [ "$set" = v3 ]; then
-        version_3
+    if [ "$set" = v3 ] || [ "$set" = threads ]; then
+        by_wasm_tools "$set" "$files"
         touch "$dir/$set/done"
         return
     fi
@@ -60,13 +61,14 @@ fetch() {
     touch "$dir/$set/done"
 }
 # Files of the same name are in different folders, so each one's name gets that of its folder.
-version_3() {
-    (cd "$dir/v3.src/test/core" && find . -name '*.wast' | sort) | while read -r f; do
+by_wasm_tools() { # the set and its files
+    local set=$1
+    (cd "$dir/$set.src/test/core" && find . -path "./${2%\*}*" -name '*.wast' | sort) | while read -r f; do
         name=${f#./} name=${name%.wast} name=${name//\//_}
-        if ! wasm-tools json-from-wast "$dir/v3.src/test/core/$f" -o "$dir/v3/$name.json" --wasm-dir "$dir/v3" >"$dir/v3/$name.log" 2>&1; then echo "$name" >>"$dir/v3/unconverted"; fi
+        if ! wasm-tools json-from-wast "$dir/$set.src/test/core/$f" -o "$dir/$set/$name.json" --wasm-dir "$dir/$set" >"$dir/$set/$name.log" 2>&1; then echo "$name" >>"$dir/$set/unconverted"; fi
     done
     # The modules that are written as text and are valid become binary ones.
-    python3 - "$dir/v3" <<'END'
+    python3 - "$dir/$set" <<'END'
 import glob, json, os, subprocess, sys
 for f in glob.glob(sys.argv[1] + "/*.json"):
     j = json.load(open(f))

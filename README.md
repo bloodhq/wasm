@@ -245,7 +245,7 @@ tests/wasi.sh
 ```
 
 `tests/spec.sh` fetches WebAssembly's own tests at fixed commits and runs them. It needs `wast2json` from wabt and `wasm-tools`.
-Results on 2026-12-30:
+Results on 2026-12-31:
 
 | Tests | Files | Passed | Failed | Skipped |
 |---|---|---|---|---|
@@ -256,6 +256,7 @@ Results on 2026-12-30:
 | Extended constant expressions | 3 | 281 | 0 | 9 |
 | Custom page sizes | 2 | 65 | 0 | 3 |
 | Exceptions | 4 | 90 | 0 | 2 |
+| Threads | 13 | 551 | 0 | 0 |
 
 The skipped ones test the text format, which the runtime doesn't read, except for 50 that a later version of
 WebAssembly changed: see `changed` in [spec/main.blood](spec/main.blood).

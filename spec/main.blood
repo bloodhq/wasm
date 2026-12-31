@@ -38,6 +38,7 @@ fn Tally.add(mut t: Tally, x: Tally) {
 /// A file's state: the store, and the instances by name.
 struct Run {
     s: wasm.Store = wasm.Store {}
+    /// Those of the thread whose turn it is.
     names: Map<str, u32> = Map.new()
     last: Option<u32> = .None
     /// The files of modules that were defined and not instantiated yet, by name.
@@ -48,6 +49,37 @@ struct Run {
     /// Whether to make machine code, and that of the modules.
     compile: bool = false
     codes: native.Codes = native.Codes {}
+    /// How many threads there were.
+    threads: u64 = 0
+}
+
+/// Something that a file's commands and those of each `thread` have for themselves. The store is the same, and a thread sees
+/// only the instances that its command names.
+struct Thread {
+    id: u64 = 0
+    name: str = ""
+    /// The number of the one that has the command `thread`.
+    from: u64 = 0
+    commands: Vec<std.json.Value> = []
+    at: u64 = 0
+    names: Map<str, u32> = Map.new()
+    last: Option<u32> = .None
+    /// The call that a command made, while it runs, and what it waits for.
+    call: Option<Call> = .None
+    wait: Option<Wait> = .None
+}
+struct Call {
+    task: wasm.Task
+    types: Vec<u32>
+    ticks: u64 = 0
+}
+/// `to` is the slot for how it ended.
+@derive(Copy)
+struct Wait { memory: u32, at: u64, timeout: i64, to: u64, woken: bool = false }
+enum Turn {
+    Over(Result<Vec<u64>, str>)
+    More
+    Waits(Wait)
 }
 
 const HOST: [(str, str); 7] = [("print", ""), ("print_i32", "i"), ("print_i64", "I"), ("print_f32", "f"), ("print_f64", "F"), ("print_i32_f32", "if"), ("print_f64_f64", "FF")]
@@ -137,7 +169,7 @@ fn Run.make(mut r: Run, file: str) -> Made needs { native.Machine, std.sys.Fs } 
     let (inst, trap) = r.s.instantiate(m, given)
     if trap != 0 { return .Trapped(wasm.trap_text(trap)) }
     if r.s.module(m).start is .Some(f) {
-        match r.call(r.s.reference(inst, f), []) {
+        match r.call(r.s.reference(inst, f)) {
             .Ok(_) => {}
             .Err(why) => return .Trapped(why)
         }
@@ -145,31 +177,52 @@ fn Run.make(mut r: Run, file: str) -> Made needs { native.Machine, std.sys.Fs } 
     .Instance(inst)
 }
 
-/// Runs a function. The answer is its stack, whose first slots have the results.
-fn Run.call(mut r: Run, f: u64, args: [u64]) -> Result<Vec<u64>, str> needs { native.Machine } {
+/// Runs a function while nothing else runs. The answer is its stack, whose first slots have the results.
+fn Run.call(mut r: Run, f: u64) -> Result<Vec<u64>, str> needs { native.Machine } {
     let .Some(t) = r.s.begin(f) else { return .Err("the instance is closed") }
-    for _ in t.stack.len()..args.len { t.stack.push(0) }
-    for i in 0..args.len { t.stack[i] = args[i] }
-    let codes = std.mem.replace(mut r.codes, native.Codes {})
-    let ticks: u64 = 0
+    let c = Call { task: move t, types: [] }
+    let none: Vec<Thread> = []
     let out: Result<Vec<u64>, str> = loop {
-        match r.s.run_with(mut t, { k, c, st, m, g, t, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut t, mut h, ids) }) {
-            .Done => break .Ok(t.stack.clone())
-            .Trap(why) => break .Err(wasm.trap_text(why))
-            .Tick => {
-                ticks += 1
-                if ticks > 20_000 { break .Err("it takes too long") }
-            }
-            .Host { .. } | .Notify { .. } => {}
+        match r.turn(mut c, mut none) {
+            .Over(x) => break x.clone()
+            .More => {}
             // Nothing else runs that could notify it.
-            .Wait { to, .. } => t.stack[to] = 2
-            .Memory(_) => break .Err("no memory")
-            .Thrown(_) => break .Err(THROWN)
-            .Grow { memory, pages, to } => t.stack[to] = r.s.grow_memory(memory, pages) ?? 0xffff_ffff
+            .Waits(w) => c.task.stack[w.to] = 2
+        }
+    }
+    r.s.finish(mut c.task)
+    out
+}
+/// Lets a call run until the next tick, or until it waits.
+fn Run.turn(mut r: Run, mut y: Call, mut others: Vec<Thread>) -> Turn needs { native.Machine } {
+    let codes = std.mem.replace(mut r.codes, native.Codes {})
+    let out: Turn = loop {
+        match r.s.run_with(mut y.task, { k, c, st, m, g, t, h, ids => codes.run(k, mut c, mut st, mut m, mut g, mut t, mut h, ids) }) {
+            .Done => break .Over(.Ok(y.task.stack.clone()))
+            .Trap(why) => break .Over(.Err(wasm.trap_text(why)))
+            .Tick => {
+                y.ticks += 1
+                break if y.ticks > 20_000 { .Over(.Err("it takes too long")) } else { .More }
+            }
+            .Host { .. } => {}
+            .Notify { memory, at, count, to } => {
+                let woken: u32 = 0
+                for i in 0..others.len() {
+                    let .Some(w) = others[i].wait else { continue }
+                    if woken == count || w.woken || w.memory != memory || w.at != at { continue }
+                    w.woken = true
+                    others[i].wait = .Some(w)
+                    woken += 1
+                }
+                y.task.stack[to] = woken.to_u64()
+            }
+            .Wait { memory, at, timeout, to } => break .Waits(Wait { memory, at, timeout, to })
+            .Memory(_) => break .Over(.Err("no memory"))
+            .Thrown(_) => break .Over(.Err(THROWN))
+            .Grow { memory, pages, to } => y.task.stack[to] = r.s.grow_memory(memory, pages) ?? 0xffff_ffff
         }
     }
     r.codes = move codes
-    r.s.finish(mut t)
     out
 }
 
@@ -271,18 +324,22 @@ fn same(want: std.json.Value, typ: u32, got: [u64], at: u64) -> bool {
     }
 }
 
-/// What an action gives: its slots with their types, or the trap.
-fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u32>), str> needs { native.Machine } {
+/// What an action gives at once, or the call it makes.
+enum Act {
+    Now(Result<(Vec<u64>, Vec<u32>), str>)
+    Later(Call)
+}
+fn Run.act(mut r: Run, a: std.json.Value) -> Act {
     let name = text(a, "module")
     let found = if name == "" { r.last } else { r.names.lookup(name) }
-    let .Some(inst) = found else { return .Err("no instance") }
+    let .Some(inst) = found else { return .Now(.Err("no instance")) }
     let field = text(a, "field")
-    let .Some(item) = r.s.exported(inst, field) else { return .Err("no export $field") }
+    let .Some(item) = r.s.exported(inst, field) else { return .Now(.Err("no export $field")) }
     match item {
         .Global { place, typ, .. } => {
             let g: Vec<u64> = [r.s.globals[place]]
             if typ == wasm.V128 { g.push(r.s.globals[place + 1]) }
-            .Ok((move g, [typ]))
+            .Now(.Ok((move g, [typ])))
         }
         .Function(f) => {
             let args: Vec<u64> = []
@@ -295,12 +352,12 @@ fn Run.act(mut r: Run, a: std.json.Value) -> Result<(Vec<u64>, Vec<u32>), str> n
             }
             let types: Vec<u32> = []
             if r.s.resolve(f) is .Some((to, k)) { types = r.s.module(r.s.instances[to].module).sig(k).results.clone() }
-            match r.call(f, args) {
-                .Ok(got) => .Ok((move got, move types))
-                .Err(why) => .Err(why.clone())
-            }
+            let .Some(t) = r.s.begin(f) else { return .Now(.Err("the instance is closed")) }
+            for _ in t.stack.len()..args.len() { t.stack.push(0) }
+            for k in 0..args.len() { t.stack[k] = args[k] }
+            .Later(Call { task: move t, types: move types })
         }
-        _ => .Err("$field can't be called")
+        _ => .Now(.Err("$field can't be called"))
     }
 }
 
@@ -317,6 +374,8 @@ fn same_trap(want: str, got: str) -> bool {
         "illegal cast" => "cast failure"
         "array element access out of bounds" => "out of bounds array access"
         "Maximum call stack size exceeded" => "call stack exhausted"
+        "operation does not support unaligned accesses" => "unaligned atomic"
+        "atomic wait on a memory that isn't shared" => "expected shared memory"
         _ => got
     }
     // "uninitialized element 2" names the element.
@@ -324,7 +383,38 @@ fn same_trap(want: str, got: str) -> bool {
     false
 }
 
-/// One command: "" when it passes, else what went wrong.
+/// Whether an action went as its command says: "" or what went wrong.
+fn verdict(c: std.json.Value, got: Result<(Vec<u64>, Vec<u32>), str>) -> str {
+    let kind = text(c, "type")
+    if kind == "assert_exception" {
+        return match got {
+            .Err(why) => if why == THROWN { "" } else { "trap: $why, wanted an exception" }
+            .Ok(_) => "no exception"
+        }
+    }
+    let traps = kind == "assert_trap" || kind == "assert_exhaustion"
+    match got {
+        .Err(why) => {
+            if !traps { return "trap: $why" }
+            if same_trap(text(c, "text"), why) { "" } else { "trap: $why, wanted: ${text(c, "text")}" }
+        }
+        .Ok((got, types)) => {
+            if traps { return "no trap, wanted: ${text(c, "text")}" }
+            if kind == "action" { return "" }
+            let .Some(want) = c.get_view("expected") else { return "nothing expected" }
+            let at: u64 = 0
+            for i in 0..types.len() {
+                let t = types[i]
+                let .Some(w) = want.at_view(i) else { return "more results than expected" }
+                if !same(w, t, got, at) { return "result $i is ${got[at]}, wanted ${w.encode()}" }
+                at += if t == wasm.V128 { 2 } else { 1 }
+            }
+            if want.at_view(types.len()) is .Some(_) { "fewer results than expected" } else { "" }
+        }
+    }
+}
+
+/// One command that calls nothing: "" when it passes, else what went wrong.
 fn Run.command(mut r: Run, c: std.json.Value) -> str needs { native.Machine, std.sys.Fs } fails { std.sys.IoError } {
     let kind = text(c, "type")
     match kind {
@@ -358,36 +448,6 @@ fn Run.command(mut r: Run, c: std.json.Value) -> str needs { native.Machine, std
             r.names.insert(text(c, "as"), i)
             ""
         }
-        "action" | "assert_return" | "assert_trap" | "assert_exhaustion" => {
-            let .Some(a) = c.get_view("action") else { return "no action" }
-            let traps = kind == "assert_trap" || kind == "assert_exhaustion"
-            match r.act(a) {
-                .Err(why) => {
-                    if !traps { return "trap: $why" }
-                    if same_trap(text(c, "text"), why) { "" } else { "trap: $why, wanted: ${text(c, "text")}" }
-                }
-                .Ok((got, types)) => {
-                    if traps { return "no trap, wanted: ${text(c, "text")}" }
-                    if kind == "action" { return "" }
-                    let .Some(want) = c.get_view("expected") else { return "nothing expected" }
-                    let at: u64 = 0
-                    for i in 0..types.len() {
-                        let t = types[i]
-                        let .Some(w) = want.at_view(i) else { return "more results than expected" }
-                        if !same(w, t, got, at) { return "result $i is ${got[at]}, wanted ${w.encode()}" }
-                        at += if t == wasm.V128 { 2 } else { 1 }
-                    }
-                    if want.at_view(types.len()) is .Some(_) { "fewer results than expected" } else { "" }
-                }
-            }
-        }
-        "assert_exception" => {
-            let .Some(a) = c.get_view("action") else { return "no action" }
-            match r.act(a) {
-                .Err(why) => if why == THROWN { "" } else { "trap: $why, wanted an exception" }
-                .Ok(_) => "no exception"
-            }
-        }
         "assert_invalid" | "assert_malformed" => match r.make(text(c, "filename"))? {
             .Refused(_) => ""
             _ => "accepted, wanted: ${text(c, "text")}"
@@ -412,16 +472,30 @@ priv fn run_file(dir: str, set: str, name: str, compile: bool, reserve: bool, mu
     defer r.codes.drop()
     r.compile = compile
     r.s.reserve = reserve
-    let i: u64 = 0
-    let .Some(all) = json.get_view("commands") else { return t }
-    while all.at_view(i) is .Some(c) {
-        i += 1
+    // Threads take turns: one command, or a call until the next tick.
+    if set == "threads" { r.s.between = 1 }
+    let threads: Vec<Thread> = [Thread { commands: commands(json) }]
+    // How many turns in a row nothing went on.
+    let idle: u64 = 0
+    while threads.try_remove(0) is .Some(x) {
+        if x.at >= x.commands.len() { continue }
+        let c = x.commands[x.at].clone()
+        let why: Option<str> = .Some("")
+        if text(c, "module_type") != "text" {
+            r.names = std.mem.replace(mut x.names, Map.new())
+            r.last = x.last
+            why = r.step(mut x, c, mut threads, mut idle)?
+            x.names = std.mem.replace(mut r.names, Map.new())
+            x.last = r.last
+        }
+        if why is .Some(_) { x.at += 1 }
+        threads.push(move x)
+        let .Some(said) = why else { continue }
         if text(c, "module_type") == "text" {
             t.text += 1
             continue
         }
-        let why = r.command(c)?
-        if why == "" {
+        if said == "" {
             t.pass += 1
             continue
         }
@@ -432,9 +506,90 @@ priv fn run_file(dir: str, set: str, name: str, compile: bool, reserve: bool, mu
             continue
         }
         t.fail += 1
-        failures.push("$place ${text(c, "type")}: $why")
+        failures.push("$place ${text(c, "type")}: $said")
     }
     t
+}
+fn commands(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    if v.get_view("commands") is .Some(all) {
+        while all.at_view(i) is .Some(c) {
+            out.push(c.to_owned())
+            i += 1
+        }
+    }
+    out
+}
+
+/// A thread's turn, at command `c`: none if that goes on, "" if it passes, else what went wrong.
+fn Run.step(mut r: Run, mut x: Thread, c: std.json.Value, mut others: Vec<Thread>, mut idle: u64) -> Option<str> needs { native.Machine, std.sys.Fs } fails { std.sys.IoError } {
+    // When everyone waits, the time of those is over that have one.
+    let stuck = idle > others.len()
+    if x.wait is .Some(w) {
+        if !w.woken && !stuck {
+            idle += 1
+            return .None
+        }
+        if !w.woken && w.timeout < 0 { return .Some("nothing notifies it") }
+    }
+    match move std.mem.replace(mut x.call, .None) {
+      .Some(y) => {
+        idle = 0
+        if x.wait is .Some(w) { y.task.stack[w.to] = if w.woken { 0 } else { 2 } }
+        x.wait = .None
+        match r.turn(mut y, mut others) {
+            .More => x.call = .Some(move y)
+            .Waits(w) => {
+                x.wait = .Some(w)
+                x.call = .Some(move y)
+            }
+            .Over(got) => {
+                r.s.finish(mut y.task)
+                return .Some(verdict(c, match got {
+                    .Ok(slots) => .Ok((slots.clone(), y.types.clone()))
+                    .Err(why) => .Err(why.clone())
+                }))
+            }
+        }
+        return .None
+      }
+      .None => {}
+    }
+    if text(c, "type") == "wait" {
+        for t in others {
+            if t.from != x.id || t.name != text(c, "thread") || t.at >= t.commands.len() { continue }
+            if stuck { return .Some("the thread never ends") }
+            idle += 1
+            return .None
+        }
+        return .Some("")
+    }
+    idle = 0
+    match text(c, "type") {
+        "thread" => {
+            r.threads += 1
+            let t = Thread { id: r.threads, name: text(c, "name"), from: x.id, commands: commands(c) }
+            let shared = text(c, "shared_module")
+            if shared != "" {
+                let .Some(i) = r.names.lookup(shared) else { return .Some("no instance") }
+                t.names.insert(shared, i)
+            }
+            others.push(move t)
+            .Some("")
+        }
+        "action" | "assert_return" | "assert_trap" | "assert_exhaustion" | "assert_exception" => {
+            let .Some(a) = c.get_view("action") else { return .Some("no action") }
+            match move r.act(a) {
+                .Now(got) => .Some(verdict(c, got))
+                .Later(y) => {
+                    x.call = .Some(move y)
+                    .None
+                }
+            }
+        }
+        _ => .Some(r.command(c)?)
+    }
 }
 
 /// --compile to make machine code or --unchecked for code without checks, the folder of the converted tests, then a set and a part of a file's name if only those are wanted.
@@ -446,7 +601,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
         if compile { let _ = args.try_remove(0) }
         let root = args[0]
         let failed = false
-        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes", "exceptions", "v3"] {
+        for set in ["v1", "v2", "tail-call", "extended-const", "page-sizes", "exceptions", "v3", "threads"] {
             if args.len() > 1 && args[1] != set { continue }
             let dir = std.path.join(root, set)
             let names: Vec<str> = []
