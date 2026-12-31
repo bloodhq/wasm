@@ -2,7 +2,7 @@
 
 A WebAssembly runtime written in Blood: a package for other Blood programs, and a command that runs `.wasm` files.
 
-The runtime is an interpreter, with a compiler to machine code for arm64 Macs as an option. It runs WebAssembly 3.0, which has
+The runtime is an interpreter, with a compiler to machine code for arm64 Macs and arm64 Linux as an option. It runs WebAssembly 3.0, which has
 SIMD, tail calls, exceptions, garbage-collected objects, 64-bit addresses and several memories, [custom page
 sizes](https://github.com/WebAssembly/custom-page-sizes) and the atomic instructions and shared memories of
 [threads](https://github.com/WebAssembly/threads). It started as a copy of `src/wasm` in the Blood port of PocketOne, branch `bloodbase`, commit
@@ -138,9 +138,9 @@ has passed. It is asked every few thousand instructions.
 
 ### The package `native`
 
-The package `native` compiles a module to machine code for arm64 Macs. It works on the same stack as the interpreter, and leaves
-SIMD, objects, memories other than the first, calls to the host, bulk memory and every trap to it, one instruction at a time. So results, traps, stack traces and
-time limits are the same.
+The package `native` compiles a module to machine code for arm64 Macs and arm64 Linux. It works on the same stack as the interpreter,
+and leaves memories other than the first, atomic instructions, vectors in objects, calls to the host, most bulk operations and
+every trap to it, one instruction at a time. So results, traps, stack traces and time limits are the same.
 
 It isn't in v0.1.0. Until there is a release with it, name a commit of `main`, for `wasm` too:
 
@@ -169,7 +169,8 @@ back. The caller provides `native.Machine`. An app that is signed with the harde
 entitlement `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are
 part of what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
-`native.compile_unchecked` leaves the checks out, which is faster, and the command uses it. The store has to be made with
+`native.compile_unchecked` leaves the checks out on Macs, which is faster, and the command uses it. On Linux it makes the same
+code as `native.compile`, and `native.protects()` is false: a store needs no `reserve` there. On Macs the store has to be made with
 `wasm.Store { reserve: true }`, so that each memory gets 8 GB of address space, of which it takes only what it uses. What
 follows the memory is protected there, and a handler of SIGBUS turns an access to it into a trap. The handler is installed for
 the whole process and passes on every other SIGBUS to the handler there was. In such a store only `grow_memory` may make a
@@ -220,7 +221,7 @@ It runs programs compiled for WASI preview 1, such as those of `zig cc -target w
 | `--env NAME[=VALUE]` | a variable; without a value, the one of the shell |
 | `--max-memory MIB` | the most memory it may have (default 4096) |
 | `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
-| `--compile` | make machine code of the program first, on arm64 Macs; elsewhere it is interpreted |
+| `--compile` | make machine code of the program first, on arm64 Macs and arm64 Linux; elsewhere it is interpreted |
 
 It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
 134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
@@ -267,12 +268,16 @@ a Rust program and `gofmt` with what they do elsewhere, and tries 163 ways out o
 `tests/wasi-suite.sh` fetches the [WASI test suite](https://github.com/WebAssembly/wasi-testsuite) at a fixed commit and runs its
 72 programs for preview 1. All pass, as they do in wasmtime with the same script.
 
-`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 21,000 generated
+`tests/fuzz.sh [seed]` needs wasm-tools, node and the files that `tests/spec.sh` makes. It calls the functions of 24,000 generated
 modules here and in V8 and compares the results, compiles and runs 300,000 damaged modules, and compares which of 2,000 damaged
 modules are valid with `wasm-tools`.
 
 With `COMPILE=1` before them, `tests/spec.sh`, `tests/wasi.sh`, `tests/wasi-suite.sh` and `tests/slow.sh` run everything as machine
 code, with the same results. `tests/fuzz.sh` always does both.
+
+`tests/linux.sh` builds for arm64 Linux on a Mac and runs these there as machine code, in Docker: the tests of `native`,
+WebAssembly's own tests, with the results above, and generated modules, which it compares with the interpreter. It needs zig,
+and what `tests/spec.sh` and `tests/fuzz.sh` need.
 
 `tests/other.sh` builds [a project](tests/other/main.blood) that gets `wasm` and `native` through git, as another repository does. It
 shares a memory with a module and calls in both directions. It needs wat2wasm. With `tests/other.sh times` it also measures the calls.
