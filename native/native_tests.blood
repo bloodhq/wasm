@@ -434,6 +434,8 @@ test "native: exceptions" {
 const ARRAYS: str = "0061736d010000000109025e7e0160017e017e03020101070501016600000a77017503087e017f016300410321090340200120087c210120022001852102200320027c210320042003852104200520047c210520062005852106200720067c2107200742037e20092008a76afb0600210a2007200a2008a7fb0b007c2107200842017c22082000540d000b200720067c200afb0fad7c0b"
 /// The same with vectors: sums, products, a shuffle, and loads and stores of memory 0.
 const VECTORS: str = "0061736d0100000001060160017e017e030201000503010001070501016600000a7e017c02027b017ffd0c0100000002000000030000000400000021010340200220012003fd11fdb501fdae01210220012002fd0d0405060708090a0b0c0d0e0f10111213210120034104742002fd0b041020022003410474fd000400fd512102200341016a22032000a7490d000b2002fd1d0020014103fdab01fd1d01850b"
+/// The same with calls of a function that has 72 locals, so its start costs more than 1 fuel.
+const LOCALS: str = "0061736d0100000001060160017e017e0303020000070501016600010a37021301467e200042037e213c203c20002040857c0b2101017e03402001421f7e200010007c2101200042017d22004200520d000b20010b"
 priv fn the_same_as_elsewhere(code: str, want: [(u64, u64)], unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
     if !supported() { return }
     let b: Vec<u8> = []
@@ -463,4 +465,8 @@ test "native: arrays made in a loop that keeps many registers" {
 test "native: vectors in a loop" {
     let want: [(u64, u64); 3] = [(1, 32), (20, 112103598532766056), (1000, 9433039401235158948)]
     provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(VECTORS, want, unchecked)? } }
+}
+test "native: a function with many locals that stops often" {
+    let want: [(u64, u64); 3] = [(1, 4), (20, 6969165694801089496), (1000, 5708455754096551984)]
+    provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(LOCALS, want, unchecked)? } }
 }
