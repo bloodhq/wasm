@@ -14,6 +14,7 @@ pub shareable extern service Machine {
     priv fn handler(signal: i32, new: u64, @ptr mut old: [u64]) -> i32 = "sigaction";
     priv fn handle(signal: i32, @ptr new: [u64], old: u64) -> i32 = "sigaction";
     priv fn symbol(of: i64, @ptr name: [u8]) -> u64 = "dlsym";
+    priv fn enough() -> i32 = "blood_wasm_enough";
     priv fn flush(at: u64, len: u64) = "blood_wasm_flush";
     priv fn objects(@ptr mut context: [u64], @ptr mut heap: [u8], @ptr mut starts: [u64], @ptr lines: [u32], @ptr ids: [u32]) = "blood_wasm_objects";
     priv fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]) = "blood_wasm_call";
@@ -29,11 +30,12 @@ pub struct Code {
 }
 
 /// Whether there is machine code for this system: macOS, where Blood programs are always for 64-bit ARM, and Linux on such a
-/// processor.
-pub fn supported() -> bool { std.os.target_os() == 1 || linux_arm64() }
+/// processor or an x86-64 one. `compile` still gives none if an x86-64 processor has no AVX2, BMI1, BMI2, LZCNT or POPCNT.
+pub fn supported() -> bool { std.os.target_os() == 1 || linux_arm64() || linux_x86_64() }
 /// Whether `compile_unchecked` leaves out checks here. Only then is `reserve` of use to a store.
 pub fn protects() -> bool { std.os.target_os() == 1 }
 priv fn linux_arm64() -> bool { std.os.target_os() == 0 && std.os.host_cpu() == .Aarch64 }
+priv fn linux_x86_64() -> bool { std.os.target_os() == 0 && std.os.host_cpu() == .X86_64 }
 
 /// Makes machine code for the module, as long as `go_on` says so. None if that isn't possible: use the interpreter.
 pub fn compile(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } { make(m, false, go_on) }
@@ -48,7 +50,7 @@ pub fn compile_unchecked(m: wasm.Module, go_on: () -> bool from { go_on }) -> Op
     make(m, true, go_on)
 }
 priv fn make(m: wasm.Module, unchecked: bool, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
-    if linux_arm64() { return make_linux(m, go_on) }
+    if linux_arm64() || linux_x86_64() { return make_linux(m, go_on) }
     if !supported() { return .None }
     // Memory to read, write and execute, private, of no file, MAP_JIT. A thread may either write to it or execute it. This
     // is room for the most code there may be, and for its list. It takes no memory until it is written to.
@@ -75,11 +77,14 @@ priv fn make(m: wasm.Module, unchecked: bool, go_on: () -> bool from { go_on }) 
 /// For Linux: memory to read and write, private, of no file, without a reservation of swap space. Once the code is there,
 /// it can be read and executed, and not written to. Pages have up to 64 KB there.
 priv fn make_linux(m: wasm.Module, go_on: () -> bool from { go_on }) -> Option<Code> needs { Machine } {
+    if linux_x86_64() && Machine.enough() == 0 { return .None }
     let most = wasm.MOST_CODE * 4
     let at = Machine.map(0, most, 3, 0x4022, -1, 0)
     if at == std.u64.MAX { return .None }
-    let made = wasm.generate(m, false, go_on) { to, words =>
-        let _ = Machine.copy(at + to * 4, words, words.len * 4)
+    let made: Option<wasm.Machine> = if linux_x86_64() {
+        wasm.generate_x86_64(m, go_on) { to, words => let _ = Machine.copy(at + to * 4, words, words.len * 4) }
+    } else {
+        wasm.generate(m, false, go_on) { to, words => let _ = Machine.copy(at + to * 4, words, words.len * 4) }
     }
     let .Some(x) = made else {
         let _ = Machine.unmap(at, most)

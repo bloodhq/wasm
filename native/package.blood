@@ -1,11 +1,11 @@
-/// Runs WebAssembly as machine code, on Macs with Apple's processors and on arm64 Linux. It needs memory that code can be put in and called.
+/// Runs WebAssembly as machine code, on Macs with Apple's processors and on arm64 and x86-64 Linux. It needs memory that code can be put in and called.
 Package {
     name: "native"
     version: "0.1.0"
     caps: []
     deps: [Dep { name: "wasm", caps: [] }]
     ffi: Ffi {
-        symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "blood_wasm_call", "blood_wasm_objects", "blood_wasm_protect", "blood_wasm_flush"]
+        symbols: ["mmap", "munmap", "mprotect", "sigaction", "dlsym", "memmove", "blood_wasm_call", "blood_wasm_objects", "blood_wasm_enough", "blood_wasm_protect", "blood_wasm_flush"]
         common: Link { c_sources: ["call.c"], c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"] }
     }
 }
