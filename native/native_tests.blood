@@ -70,7 +70,7 @@ fn made(m: wasm.Module, unchecked: bool) -> Option<Code> needs { Machine } {
 }
 priv fn two_modules_of_a_store_with_traps(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
     if !supported() { return }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let insts: Vec<u32> = []
@@ -114,7 +114,7 @@ priv fn loops_with_slots_in_registers(unchecked: bool) needs { Machine } fails {
     let _ = b.push_hex_decoded(LOOPS)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -141,7 +141,7 @@ priv fn copies_fills_arguments_and_results(unchecked: bool) needs { Machine } fa
     let _ = b.push_hex_decoded(CALLS)?
     let m = wasm.compile(b, 10)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -170,7 +170,7 @@ priv fn values_only_in_registers_when_it_stops(unchecked: bool) needs { Machine 
     let _ = b.push_hex_decoded(JOINS)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -206,7 +206,7 @@ priv fn a_join_with_a_value_in_registers_of_both_kinds(unchecked: bool) needs { 
     let _ = b.push_hex_decoded(BOTH)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -227,7 +227,7 @@ priv fn the_first_and_last_bytes_of_memories(unchecked: bool) needs { Machine } 
         for i in 0..b.len() - 4 { if b[i] == 5 && b[i + 1] == 3 && b[i + 2] == 1 && b[i + 3] == 0 { b[i + 4] = pages.to_u8() } }
         let m = wasm.compile(b, 0)?
         let .Some(code) = made(m, unchecked) else { assert false }
-        let s = wasm.Store { reserve: unchecked }
+        let s = wasm.Store { reserve: unchecked && protects() }
         let codes = Codes {}
         defer codes.drop()
         let k = s.add_module(move m)
@@ -253,7 +253,7 @@ priv fn loads_near_each_other_with_one_check(unchecked: bool) needs { Machine } 
     let _ = b.push_hex_decoded(SHARED)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -403,7 +403,7 @@ priv fn exceptions(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malf
     let _ = b.push_hex_decoded(THROWS)?
     let m = wasm.compile(b, 0)?
     let .Some(code) = made(m, unchecked) else { assert false }
-    let s = wasm.Store { reserve: unchecked }
+    let s = wasm.Store { reserve: unchecked && protects() }
     let codes = Codes {}
     defer codes.drop()
     let k = s.add_module(move m)
@@ -428,4 +428,39 @@ priv fn exceptions(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malf
 }
 test "native: exceptions" {
     provide { Machine } { for unchecked in [false, true] { exceptions(unchecked)? } }
+}
+
+/// (func (export "f") (param i64) (result i64) a loop with more numbers than registers, which makes an array each time.
+const ARRAYS: str = "0061736d010000000109025e7e0160017e017e03020101070501016600000a77017503087e017f016300410321090340200120087c210120022001852102200320027c210320042003852104200520047c210520062005852106200720067c2107200742037e20092008a76afb0600210a2007200a2008a7fb0b007c2107200842017c22082000540d000b200720067c200afb0fad7c0b"
+/// The same with vectors: sums, products, a shuffle, and loads and stores of memory 0.
+const VECTORS: str = "0061736d0100000001060160017e017e030201000503010001070501016600000a7e017c02027b017ffd0c0100000002000000030000000400000021010340200220012003fd11fdb501fdae01210220012002fd0d0405060708090a0b0c0d0e0f10111213210120034104742002fd0b041020022003410474fd000400fd512102200341016a22032000a7490d000b2002fd1d0020014103fdab01fd1d01850b"
+priv fn the_same_as_elsewhere(code: str, want: [(u64, u64)], unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let b: Vec<u8> = []
+    let _ = b.push_hex_decoded(code)?
+    let m = wasm.compile(b, 10)?
+    let .Some(code) = made(m, unchecked) else { assert false }
+    let s = wasm.Store { reserve: unchecked && protects() }
+    let codes = Codes {}
+    defer codes.drop()
+    let k = s.add_module(move m)
+    codes.set(k, move code)
+    for between in [1u64, 7, 5000] {
+        s.between = between
+        for (n, x) in want {
+            // Each time in new instances, as the memory stays.
+            let inst = s.instantiate(k, []).0
+            assert answer(mut s, codes, inst, n) is .Ok(y) && y == x
+            let other = s.instantiate(k, []).0
+            assert answer(mut s, Codes {}, other, n) is .Ok(y) && y == x
+        }
+    }
+}
+test "native: arrays made in a loop that keeps many registers" {
+    let want: [(u64, u64); 3] = [(1, 3), (20, 699275526252), (1000, 15161221761801416120)]
+    provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(ARRAYS, want, unchecked)? } }
+}
+test "native: vectors in a loop" {
+    let want: [(u64, u64); 3] = [(1, 32), (20, 112103598532766056), (1000, 9433039401235158948)]
+    provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(VECTORS, want, unchecked)? } }
 }

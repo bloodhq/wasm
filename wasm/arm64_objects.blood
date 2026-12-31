@@ -265,28 +265,28 @@ priv const PL: u32 = 5
 /// A new object of type `typ`, with `words` words, or as many as that register says if `len` is one with an array's length.
 /// If not, `n` is the length. The result has the reference, and x16 the object's address.
 priv fn Gen.fresh(mut g: Gen, typ: u32, words: u32, len: u32, n: u32) -> u32 {
+    // Loops leave only 5 registers, and a new array needs 4 others.
     let d = g.take()
-    let t = g.take()
     g.put(0xa940_0000 | lo(CTX_AT) << 15 | 30 << 10 | 16)
     if len == 32 { g.r2(0x9100_0000 | words << 10, 17, 16) } else { g.r3(0x8b00_0000, 17, 16, words) }
     g.r3(0xeb00_0000, 31, 17, 30)
     g.leave_if(HI)
     g.context(0xf900_0000, 17, CTX_AT)
-    g.context(0xf940_0000, 17, CTX_IDS)
-    g.r2(0xb940_0000 | typ << 10, 17, 17)
-    g.r3(0xaa00_0000 | 32 << 10, d, 16, 17)
-    g.r2(0xb241_0000, d, d)
-    if len != 32 { g.r3(0xaa00_0000 | 32 << 10, 17, 17, len) } else if n != 0 { g.put(0xf2c0_0000 | n << 5 | 17) }
-    g.r3(0xf820_7800, 17, 6, 16)
     // Its bit in `starts`.
     g.context(0xf940_0000, 30, CTX_STARTS)
     g.r2(0xd346_fc00, 17, 16)
     g.r3(0x8b00_0000 | 3 << 10, 30, 30, 17)
     g.put(0xd280_0031)
     g.r3(0x9ac0_2000, 17, 17, 16)
-    g.r2(0xf940_0000, t, 30)
-    g.r3(0xaa00_0000, t, t, 17)
-    g.r2(0xf900_0000, t, 30)
+    g.r2(0xf940_0000, d, 30)
+    g.r3(0xaa00_0000, d, d, 17)
+    g.r2(0xf900_0000, d, 30)
+    g.context(0xf940_0000, 17, CTX_IDS)
+    g.r2(0xb940_0000 | typ << 10, 17, 17)
+    g.r3(0xaa00_0000 | 32 << 10, d, 16, 17)
+    g.r2(0xb241_0000, d, d)
+    if len != 32 { g.r3(0xaa00_0000 | 32 << 10, 17, 17, len) } else if n != 0 { g.put(0xf2c0_0000 | n << 5 | 17) }
+    g.r3(0xf820_7800, 17, 6, 16)
     g.r3(0x8b00_0000 | 3 << 10, 16, 6, 16)
     d
 }
