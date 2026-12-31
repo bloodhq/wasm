@@ -14,6 +14,37 @@ void blood_wasm_call(uint64_t at, uint64_t *context, uint64_t *stack, uint8_t *m
     ((code *)(uintptr_t)at)(context, stack, memory, globals, table, funcs);
 }
 
+// What a call needs, for machine code that has none of the store at hand: `Way` in native.blood. The words that differ from
+// those of a new call are set each time, see CTX_PC and those after it in wasm/arm64.blood.
+struct way {
+    uint64_t context[21];
+    uint64_t code, stack, memory, globals, table, funcs;
+    uint64_t pc, entry, fuel;
+    uint64_t call, self;
+};
+// Calls the function with the arguments in the stack's first slots. Whether it ran to its end; its result is in slot 0 then.
+int32_t blood_wasm_go(struct way *w) {
+    w->context[0] = w->pc;
+    w->context[1] = 0;
+    w->context[2] = 0;
+    w->context[3] = w->fuel;
+    w->context[4] = 0;
+    w->context[14] = w->entry;
+    ((code *)(uintptr_t)w->code)(w->context, (uint64_t *)(uintptr_t)w->stack, (uint8_t *)(uintptr_t)w->memory,
+                                 (uint64_t *)(uintptr_t)w->globals, (uint64_t *)(uintptr_t)w->table, (const uint64_t *)(uintptr_t)w->funcs);
+    return w->context[4] == 0;
+}
+// Notes the addresses.
+void blood_wasm_way(struct way *w, uint64_t *stack, uint8_t *memory, uint64_t *globals, uint64_t *table, const uint64_t *funcs) {
+    w->stack = (uint64_t)(uintptr_t)stack;
+    w->memory = (uint64_t)(uintptr_t)memory;
+    w->globals = (uint64_t)(uintptr_t)globals;
+    w->table = (uint64_t)(uintptr_t)table;
+    w->funcs = (uint64_t)(uintptr_t)funcs;
+    w->call = (uint64_t)(uintptr_t)&blood_wasm_go;
+    w->self = (uint64_t)(uintptr_t)w;
+}
+
 // Has the context tell where the objects are: from word 17 on, see CTX_HEAP in wasm/arm64.blood.
 void blood_wasm_objects(uint64_t *context, uint8_t *heap, uint64_t *starts, const uint32_t *lines, const uint32_t *ids) {
     context[17] = (uint64_t)(uintptr_t)heap;

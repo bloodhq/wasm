@@ -762,6 +762,38 @@ pub fn Store.run_quick(mut s: Store, mut t: Task, native: (u32, mut [u64], mut [
     // If not, it stopped before an instruction that it doesn't have, and can begin there again.
     byte_of(c[CTX_WHY]) == WHY_DONE
 }
+/// Hands `note` what machine code needs for calls of the function that a reference is to, with a task that is over: a
+/// module's number, the context of a new call, the stack, the memory, the globals and table 0. False if that is not possible.
+/// See `Codes.way` in the package `native`, whose answer this returns.
+pub fn Store.prepare(mut s: Store, mut t: Task, r: u64, note: (u32, [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { note }) -> bool {
+    let .Some((inst, f)) = s.resolve(r) else { return false }
+    let module = s.instances[inst].module
+    if !t.resting || f < s.modules[module].m.imported_funcs { return false }
+    let d = s.instances[inst].memory
+    if d != NONE && !s.memories[d].here { return false }
+    for k in s.instances[inst].memories { if k != d { return false } }
+    let typ = s.modules[module].m.funcs[f]
+    if t.stack.len() < std.num.max(widths(s.modules[module].m.types[typ].params), widths(s.modules[module].m.types[typ].results)).to_u64() + 2 { return false }
+    let mem: Vec<u8> = if d == NONE { [] } else { std.mem.take(mut s.memories[d].data) }
+    let open = if d == NONE { 0 } else if mem.cap() >= ROOM { s.memories[d].open } else { NO_ROOM }
+    let table = if s.instances[inst].tables.is_empty() { NONE } else { s.instances[inst].tables[0] }
+    let elements: Vec<u64> = if table == NONE { [] } else { std.mem.take(mut s.tables[table].elems) }
+    let c: [u64; 21] = [s.modules[module].m.entries[f].to_u64(), 0, 0, s.between, 0, mem.len(), t.stack.len(), s.instances[inst].globals.to_u64(), s.instances[inst].first, elements.len(), open, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let can = note(module, c, mut t.stack[0..t.stack.len()], mut mem[0..mem.len()], mut s.globals[0..s.globals.len()], mut elements[0..elements.len()])
+    if table != NONE { s.tables[table].elems = move elements }
+    if d != NONE { s.memories[d].data = move mem }
+    can
+}
+/// The machine code of a call that `prepare` made possible stopped before its end, with this context. `run_with` goes on with
+/// the task then. False if the function's instance is closed.
+pub fn Store.resume(mut s: Store, mut t: Task, r: u64, context: [u64]) -> bool {
+    if !s.restart(mut t, r) { return false }
+    t.place.pc = context[CTX_PC]
+    t.place.fp = context[CTX_FP]
+    t.place.link = context[CTX_LINK]
+    t.place.fuel = context[CTX_FUEL]
+    true
+}
 @inline(always)
 priv fn Store.go(mut s: Store, mut t: Task, d: u32, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64], mut Heap, [u32]) -> bool from { native }) -> u8 {
     let module = s.instances[t.inst].module

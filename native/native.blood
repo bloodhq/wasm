@@ -18,6 +18,8 @@ pub shareable extern service Machine {
     priv fn flush(at: u64, len: u64) = "blood_wasm_flush";
     priv fn objects(@ptr mut context: [u64], @ptr mut heap: [u8], @ptr mut starts: [u64], @ptr lines: [u32], @ptr ids: [u32]) = "blood_wasm_objects";
     priv fn call(code: u64, @ptr mut context: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]) = "blood_wasm_call";
+    priv fn way(@ptr mut words: [u64], @ptr mut stack: [u64], @ptr mut memory: [u8], @ptr mut globals: [u64], @ptr mut table: [u64], @ptr funcs: [u64]) = "blood_wasm_way";
+    priv fn go(@ptr mut words: [u64]) -> i32 = "blood_wasm_go";
 }
 
 /// A module's machine code in executable memory. `drop` gives the memory back.
@@ -180,6 +182,46 @@ pub fn Codes.run(c: Codes, k: u32, mut context: [u64], mut stack: [u64], mut mem
         Machine.call(c.list[k].at + c.list[k].made.entry, mut context, mut stack, mut memory, mut globals, mut table, c.list[k].made.funcs.view_of())
         if context[wasm.CTX_WHY] != wasm.WHY_AGAIN.to_u64() { return true }
     }
+}
+/// A way to call one function from other machine code, without the store. It is made by `Codes.way` and good until something
+/// else is done with the store than to run its code: what grows, or is added, can be elsewhere afterwards.
+pub struct Way {
+    /// `struct way` in call.c. It never moves.
+    words: Vec<u64> = Vec.filled<u64>(WAY_WORDS, 0)
+}
+priv const WAY_CODE: u64 = 21
+priv const WAY_STACK: u64 = 22
+priv const WAY_PC: u64 = 27
+priv const WAY_ENTRY: u64 = 28
+priv const WAY_FUEL: u64 = 29
+priv const WAY_CALL: u64 = 30
+priv const WAY_SELF: u64 = 31
+priv const WAY_WORDS: u64 = 32
+/// The address of a C function, `int32_t call(void *data)`. Its result is 0 if the function did not run to its end. Then
+/// `wasm.Store.resume` and `run_with` go on with it.
+pub fn Way.call(w: Way) -> u64 { w.words[WAY_CALL] }
+/// The argument for that function.
+pub fn Way.data(w: Way) -> u64 { w.words[WAY_SELF] }
+/// Where the arguments go, 8 bytes for each, and where the result is afterwards.
+pub fn Way.slots(w: Way) -> u64 { w.words[WAY_STACK] }
+/// For `resume`: where the function has stopped.
+pub fn Way.context(w: Way) -> [u64] { w.words[0..wasm.CTX_WORDS] }
+/// The call itself, for programs that have no machine code of their own.
+pub fn Way.go(mut w: Way) -> bool needs { Machine } { Machine.go(mut w.words[0..WAY_WORDS]) != 0 }
+/// For `wasm.Store.prepare`. False if module `k` has no machine code for the function, makes objects, or has a memory that
+/// isn't protected yet.
+pub fn Codes.way(c: Codes, mut w: Way, k: u32, context: [u64], mut stack: [u64], mut memory: [u8], mut globals: [u64], mut table: [u64]) -> bool needs { Machine } {
+    if k.to_u64() >= c.list.len() || c.list[k].size == 0 || c.list[k].made.objects { return false }
+    if c.list[k].unchecked && context[wasm.CTX_OPEN] != context[wasm.CTX_MEMORY] { return false }
+    let entry = c.list[k].made.place(context[wasm.CTX_PC])
+    if entry == 0 { return false }
+    for i in 0..wasm.CTX_WORDS { w.words[i] = context[i] }
+    w.words[WAY_CODE] = c.list[k].at + c.list[k].made.entry
+    w.words[WAY_PC] = context[wasm.CTX_PC]
+    w.words[WAY_ENTRY] = entry
+    w.words[WAY_FUEL] = context[wasm.CTX_FUEL]
+    Machine.way(mut w.words[0..WAY_WORDS], mut stack, mut memory, mut globals, mut table, c.list[k].made.funcs.view_of())
+    true
 }
 /// Protects what follows the memory, or opens as much of it as CTX_WHY says.
 priv fn protect(mut context: [u64], mut memory: [u8]) -> bool needs { Machine } {

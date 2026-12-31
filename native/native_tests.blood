@@ -478,3 +478,68 @@ test "native: stops at branches that use what was just compared" {
     let want: [(u64, u64); 3] = [(1, 35), (20, 12086914363722745846), (1000, 11086618161853629916)]
     provide { Machine } { for unchecked in [false, true] { the_same_as_elsewhere(FLAGS, want, unchecked)? } }
 }
+
+/// Calls with `Codes.way`, and what goes on when they stop.
+priv fn calls_without_the_store(unchecked: bool) needs { Machine } fails { wasm.Bad, std.Malformed } {
+    if !supported() { return }
+    let s = wasm.Store { reserve: unchecked && protects() }
+    let codes = Codes {}
+    defer codes.drop()
+    let list: Vec<u64> = []
+    for hex in [SUM, DIVIDE, LOOPS] {
+        let b: Vec<u8> = []
+        let _ = b.push_hex_decoded(hex)?
+        let m = wasm.compile(b, 0)?
+        let .Some(code) = made(m, unchecked) else { assert false }
+        let k = s.add_module(move m)
+        codes.set(k, move code)
+        let .Some(.Function(f)) = s.exported(s.instantiate(k, []).0, "f") else { assert false }
+        list.push(f)
+    }
+    // A function that runs to its end, traps, and stops now and then for the interpreter or the time
+    let calls: [(u64, u64, Result<u64, u8>); 8] = [(0, 3, .Ok(21)), (0, 65536, .Ok(65536 * 7)), (0, 65537, .Err(wasm.TRAP_MEMORY)), (1, 7, .Ok(14)), (1, 0, .Err(wasm.TRAP_DIVIDE)), (2, 9, .Ok(4433312113924019630)), (2, 1000, .Ok(518422660279802580)), (0, 1, .Ok(7))]
+    for between in [1_000_000u64, 50, 3] {
+        s.between = between
+        let ended: u64 = 0
+        for (k, x, want) in calls {
+            let f = list[k]
+            let .Some(t) = s.begin(f) else { assert false }
+            let way = Way {}
+            // Not while the task is in use.
+            assert !s.prepare(mut t, f) { i, c, st, m, g, e => codes.way(mut way, i, c, mut st, mut m, mut g, mut e) }
+            t.stack[0] = if k == 1 { 50 } else { 2 }
+            assert go_on(mut s, codes, mut t) is .Ok(_)
+            s.rest(mut t)
+            assert s.prepare(mut t, f) { i, c, st, m, g, e => codes.way(mut way, i, c, mut st, mut m, mut g, mut e) }
+            for _ in 0..3 {
+                t.stack[0] = x
+                let got: Result<u64, u8> = if way.go() {
+                    ended += 1
+                    .Ok(t.stack[0])
+                } else {
+                    assert s.resume(mut t, f, way.context())
+                    let r = go_on(mut s, codes, mut t)
+                    s.rest(mut t)
+                    r
+                }
+                match want {
+                    .Ok(v) => assert got is .Ok(w) && w == v
+                    .Err(v) => assert got is .Err(w) && w == v
+                }
+            }
+            s.finish(mut t)
+        }
+        // The two traps never end there, and with much time the three others that need nothing always do.
+        assert ended <= 18 && (between < 1000 || ended >= 12)
+    }
+    // Nothing for a module without machine code, or for a closed instance
+    let .Some(t) = s.begin(list[1]) else { assert false }
+    s.rest(mut t)
+    let way = Way {}
+    let none = Codes {}
+    assert !s.prepare(mut t, list[1]) { i, c, st, m, g, e => none.way(mut way, i, c, mut st, mut m, mut g, mut e) }
+    s.finish(mut t)
+}
+test "native: calls from other machine code" {
+    provide { Machine } { for unchecked in [false, true] { calls_without_the_store(unchecked)? } }
+}
