@@ -17,9 +17,11 @@ pub struct Heap {
     /// Where the next object goes and where that free part ends, in words.
     at: u64 = 0
     end: u64 = 0
-    /// The other free parts, and how many of them were used.
+    /// The other free parts of less than LARGE_PART words, and how many of them were used.
     parts: Vec<(u32, u32)> = []
     used: u64 = 0
+    /// The larger ones. The next one to use is the last.
+    large: Vec<(u32, u32)> = []
     starts: Vec<u64> = []
     /// How many words were given out since the last collection, and how many it found in use.
     since: u64 = 0
@@ -34,6 +36,7 @@ struct Parked {
 
 /// Free parts of less than this many words aren't used.
 priv const TINY: u64 = 4
+priv const LARGE_PART: u64 = 1024
 
 @inline(always)
 fn place_of(r: u64) -> u64 { (r & 0xffff_ffff) << 3 }
@@ -110,36 +113,58 @@ fn Heap.make(mut h: Heap, kind: u32, length: u64, size: u64) -> u64 {
 }
 fn Heap.is_empty(h: Heap) -> bool { h.bytes.is_empty() }
 fn Heap.size(h: Heap) -> u64 { h.bytes.len() >> 3 }
+priv fn Heap.add_free(mut h: Heap, from: u64, end: u64) {
+    if end - from >= LARGE_PART { h.large.push((lo(from), lo(end))) } else if end - from >= TINY { h.parts.push((lo(from), lo(end))) }
+}
 /// Goes on to a free part that has room for `size` words. False if there is none.
 priv fn Heap.next(mut h: Heap, size: u64) -> bool {
     let k = h.used
-    while k < h.parts.len() {
+    // Looking through many small ones takes longer than it is worth.
+    let last = if size < LARGE_PART { std.num.min(h.parts.len(), k + 64) } else { k }
+    while k < last {
         let (from, end) = h.parts[k]
         if (end - from).to_u64() >= size {
             // Those before it stay for smaller objects, if this one is large.
             if k > h.used { h.parts[k] = h.parts[h.used] }
             h.used += 1
-            h.at = from.to_u64()
-            h.end = end.to_u64()
-            h.since += h.end - h.at
+            h.go_on(from.to_u64(), end.to_u64())
             return true
         }
         k += 1
-        // Looking through many takes longer than it is worth.
-        if k - h.used > 64 { return false }
+    }
+    let k = h.large.len()
+    while k > 0 {
+        k -= 1
+        let (from, end) = h.large[k]
+        if (end - from).to_u64() >= size {
+            let _ = try h.large.remove(k)
+            h.go_on(from.to_u64(), end.to_u64())
+            return true
+        }
     }
     false
 }
-/// Makes the heap larger, but not beyond `most` words.
-priv fn Heap.extend(mut h: Heap, size: u64, most: u64) -> bool {
+/// New objects go here from now on. What was left of the part before is used later, if it is large.
+priv fn Heap.go_on(mut h: Heap, from: u64, end: u64) {
+    h.since += end - from
+    if h.end - h.at >= LARGE_PART {
+        h.since -= h.end - h.at
+        h.large.push((lo(h.at), lo(h.end)))
+    }
+    h.at = from
+    h.end = end
+}
+/// Makes the heap larger, but not beyond `most` words. The next collection is after `wanted` more words.
+priv fn Heap.extend(mut h: Heap, size: u64, most: u64, wanted: u64) -> bool {
     let had = h.size()
     if size > most || had + size > most { return false }
-    let more = std.num.min(std.num.max(size, std.num.clamp(had, 8192, 16_777_216)), most - had)
+    let more = std.num.min(std.num.max(size, std.num.clamp(std.num.min(had, wanted), 8192, 16_777_216)), most - had)
     h.bytes.resize_u8((had + more) << 3, 0)
     while h.starts.len() < (had + more) / 64 + 1 { h.starts.push(0) }
-    if h.end != had { h.at = had }
-    h.end = had + more
-    h.since += more
+    if h.end == had {
+        h.end = had + more
+        h.since += more
+    } else { h.go_on(had, had + more) }
     true
 }
 @inline(always)
@@ -160,14 +185,15 @@ pub fn Store.heap_bytes(s: Store) -> u64 { s.heap.bytes.len() }
 fn Store.room(mut s: Store, size: u64, t: Option<view Task>) -> bool {
     if s.heap.next(size) { return true }
     let most = std.num.min(s.heap_most >> 3, 0xffff_ffff)
+    let enough = std.num.max(s.heap_least >> 3, s.heap.live)
     if t is .Some(x) && s.begun == s.parked.len() + 1 {
-        if s.heap.since >= std.num.max(s.heap_least >> 3, s.heap.live) || s.heap.size() + size > most {
+        if s.heap.since >= enough || s.heap.size() + size > most {
             let end = s.frame_end(x)
             s.collect(x.stack[0..std.num.min(end, x.stack.len())])
             if s.heap.next(size) { return true }
         }
     }
-    s.heap.extend(size, most)
+    s.heap.extend(size, most, enough - std.num.min(enough, s.heap.since))
 }
 /// A new object for something other than OP_GC, or 0.
 fn Store.new_object(mut s: Store, kind: u32, length: u64, size: u64, t: Option<view Task>) -> u64 {
@@ -249,10 +275,13 @@ priv fn Heap.shrink(mut h: Heap) {
     let size = h.size()
     if h.live > 0 {
         end = size
-        if h.parts.len() > 0 && h.parts[h.parts.len() - 1].1.to_u64() == size { end = h.parts[h.parts.len() - 1].0.to_u64() }
+        if h.large.len() > 0 && h.large[0].1.to_u64() == size { end = h.large[0].0.to_u64() }
     }
     if size == 0 || end > size / 2 { return }
-    if end > 0 { let _ = h.parts.try_pop() } else { h.parts.clear() }
+    if end > 0 { let _ = try h.large.remove(0) } else {
+        h.parts.clear()
+        h.large.clear()
+    }
     h.bytes = h.bytes[0..end << 3].to_vec()
     h.starts.truncate(end / 64 + 1)
 }
@@ -330,6 +359,7 @@ priv fn Store.free_unmarked(mut s: Store, move k: Marks) {
     s.collections += 1
     s.heap.starts = std.mem.take(mut k.bits)
     s.heap.parts.clear()
+    s.heap.large.clear()
     s.heap.used = 0
     s.heap.live = 0
     let free: u64 = 0
@@ -338,7 +368,7 @@ priv fn Store.free_unmarked(mut s: Store, move k: Marks) {
         while bits != 0 {
             let at = w * 64 + bits.trailing_zeros()
             bits &= bits - 1
-            if at - free >= TINY { s.heap.parts.push((lo(free), lo(at))) }
+            s.heap.add_free(free, at)
             let n = s.object_words(at)
             free = at + n
             s.heap.live += n
@@ -347,7 +377,9 @@ priv fn Store.free_unmarked(mut s: Store, move k: Marks) {
         }
     }
     let size = s.heap.size()
-    if size - free >= TINY { s.heap.parts.push((lo(free), lo(size))) }
+    s.heap.add_free(free, size)
+    // Those at the start are used first, so that the end can be given back.
+    s.heap.large.reverse()
     s.heap.at = 0
     s.heap.end = 0
     s.heap.since = 0

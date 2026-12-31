@@ -247,3 +247,15 @@ test "wasm: a collection together with a host's" {
     assert left == [true, true, false, true]
     assert s.collections == 1
 }
+
+test "wasm: large objects find room between small ones" {
+    let (s, inst) = objects()?
+    s.heap_most = 268_435_456
+    // Gaps of 6 words between objects that stay: too small for most arrays.
+    for _ in 0..40_000 {
+        s.keep_object(ask(mut s, inst, "make", [1], 0).ok() ?? 0)
+        assert ask(mut s, inst, "make", [2], 0).is_ok()
+    }
+    for _ in 0..40 { assert ask(mut s, inst, "junk", [200_000], 0) == .Ok(1) }
+    assert s.heap_bytes() < 16_000_000
+}
